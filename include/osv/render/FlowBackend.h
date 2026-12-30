@@ -77,6 +77,10 @@ enum class FlowBackendKind : int {
     /// (tests/unit/test_disflow_cuda.cpp), so that choice changes timing and
     /// never the picture; an explicit Classical stays on the CPU.
     ClassicalCuda = 3,
+    /// Dense Inverse Search on an AMD GPU via native HIP (osv_render_hip,
+    /// HipAnalysis.h).  Same algorithm and bit-identical arithmetic order as
+    /// Classical / ClassicalCuda; available once installHipAnalyses() runs.
+    ClassicalHip = 4,
     Count
 };
 
@@ -193,5 +197,12 @@ void setCudaFlowBackendFactory(FlowBackendFactory factory) noexcept;
 
 /// The factory currently installed for ClassicalCuda, or nullptr.
 [[nodiscard]] FlowBackendFactory cudaFlowBackendFactory() noexcept;
+
+/// Install (or, with nullptr, remove) the factory behind
+/// FlowBackendKind::ClassicalHip (osv_render_hip, HipAnalysis.h).
+void setHipFlowBackendFactory(FlowBackendFactory factory) noexcept;
+
+/// The factory currently installed for ClassicalHip, or nullptr.
+[[nodiscard]] FlowBackendFactory hipFlowBackendFactory() noexcept;
 
 }  // namespace osv::render

@@ -186,7 +186,7 @@ void addPipelineOptions(CLI::App* sub, PipelineOptions& opt) {
 #if defined(__APPLE__)
     backendGroup->add_option("--device", opt.device, "Renderer: cpu|metal|opencl|auto")->default_str("auto");
 #else
-    backendGroup->add_option("--device", opt.device, "Renderer: cpu|cuda|opencl|auto")->default_str("auto");
+    backendGroup->add_option("--device", opt.device, "Renderer: cpu|cuda|hip|opencl|auto")->default_str("auto");
 #endif
     backendGroup->add_option("--cl-device", opt.clDevice,
                              "OpenCL device index (0, 1, ...) or name/vendor substring (e.g. 'arc', 'amd'); "

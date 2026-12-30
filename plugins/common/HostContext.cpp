@@ -25,7 +25,7 @@ HostContext* g_instance = nullptr;
 #if defined(__APPLE__)
 constexpr const char* kBackendNames[3] = {"metal", "opencl", "cpu"};
 #else
-constexpr const char* kBackendNames[3] = {"cuda", "opencl", "cpu"};
+constexpr const char* kBackendNames[4] = {"cuda", "hip", "opencl", "cpu"};
 #endif
 
 std::string lowerCopy(std::string_view s) {
@@ -95,16 +95,19 @@ const char* HostContext::preferenceName(RenderDevicePreference pref) noexcept {
     // Metal on macOS, so a project moved between the two keeps meaning
     // "render on the GPU" (the Source Settings popup names it accordingly).
     case RenderDevicePreference::Cuda: return "metal";
+#elif defined(OSV_HAVE_HIP) && !defined(OSV_HAVE_CUDA)
+    case RenderDevicePreference::Cuda: return "hip";
 #else
     case RenderDevicePreference::Cuda: return "cuda";
 #endif
     case RenderDevicePreference::OpenCl: return "opencl";
+    case RenderDevicePreference::Hip: return "hip";
     }
     return "auto";
 }
 
 int HostContext::slotFor(std::string_view name) noexcept {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kBackendSlotCount; ++i) {
         if (name == kBackendNames[i]) {
             return i;
         }

@@ -24,9 +24,9 @@
 #ifndef OSV_COLOR_COLORMATH_H
 #define OSV_COLOR_COLORMATH_H
 
-// Host build: pull the C math intrinsics.  nvcc provides them as builtins and
-// the OpenCL / Metal wrappers map them onto their own functions with macros.
-#if !defined(__CUDACC__) && !defined(__OPENCL_VERSION__) && !defined(__METAL_VERSION__)
+// Host build: pull the C math intrinsics.  nvcc / hipcc provide them as
+// builtins and the OpenCL / Metal wrappers map them onto their own functions.
+#if !defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__OPENCL_VERSION__) && !defined(__METAL_VERSION__)
 #include <math.h>
 #endif
 

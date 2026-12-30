@@ -277,11 +277,19 @@ Result<WorkspaceLease> acquireWorkspace(void* externalStream) {
     // Key by the context's process-unique ID rather than its handle: a
     // destroyed context's handle value can be reused by a new one, and a
     // workspace must never be handed to a context it was not created in.
-    unsigned long long id = 0;
+    // Under ZLUDA 3.9.x, cuCtxGetId (CUDA 12.0+) may not be exported by
+    // nvcuda.dll, so fall back to the context handle value directly.
+    unsigned long long id = reinterpret_cast<unsigned long long>(ctx);
+#if !defined(OSV_CUDA_ZLUDA)
     const CUresult res = cuCtxGetId(ctx, &id);
     if (res != CUDA_SUCCESS) {
-        return Error{ErrorCode::Gpu, driverMessage("cuCtxGetId", res)};
+        if (res == CUDA_ERROR_NOT_SUPPORTED) {
+            id = reinterpret_cast<unsigned long long>(ctx);
+        } else {
+            return Error{ErrorCode::Gpu, driverMessage("cuCtxGetId", res)};
+        }
     }
+#endif
     int device = -1;
     const cudaError_t err = cudaGetDevice(&device);
     if (err != cudaSuccess || device < 0) {

@@ -45,6 +45,11 @@
 #include "osv/render/FlareCuda.h"  // [WP-FLARE]
 #include "osv/render/CudaRenderer.h"
 #endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipAnalysis.h"
+#include "osv/render/FlareHip.h"
+#include "osv/render/HipRenderer.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -285,21 +290,41 @@ private:
 /// so the equirect path gets faster and not different.  A machine without a
 /// usable CUDA device simply stays on the CPU, which is logged once.
 void ensureGpuAnalyses() noexcept {
-#if defined(OSV_HAVE_CUDA)
+#if defined(OSV_HAVE_CUDA) || defined(OSV_HAVE_HIP)
     try {
         static std::once_flag once;
         std::call_once(once, [] {
+            bool installedAny = false;
+#if defined(OSV_HAVE_CUDA)
             const Status installed = render::installCudaAnalyses();
             if (installed.ok()) {
-                PluginLog::info("analyses: GPU band shading and GPU flow installed (bit-identical to the CPU solver)");
+                installedAny = true;
+                PluginLog::info("analyses: CUDA GPU band shading and GPU flow installed (bit-identical to CPU)");
             } else {
-                PluginLog::info("analyses: staying on the CPU ({})", installed.error().message);
+                PluginLog::info("analyses: CUDA unavailable ({})", installed.error().message);
             }
-            // [WP-FLARE] the ghost analysis's working images from frames in VRAM
             const Status flare = render::installCudaFlareSampler();
             if (!flare.ok()) {
-                PluginLog::info("flare: no GPU sampler ({}); direct-path frames render without ghost removal",
-                                flare.error().message);
+                PluginLog::info("flare: no CUDA GPU sampler ({})", flare.error().message);
+            }
+#endif
+#if defined(OSV_HAVE_HIP)
+            if (!installedAny) {
+                const Status hipInstalled = render::installHipAnalyses();
+                if (hipInstalled.ok()) {
+                    installedAny = true;
+                    PluginLog::info("analyses: AMD HIP GPU band shading and GPU flow installed (bit-identical to CPU)");
+                } else {
+                    PluginLog::info("analyses: AMD HIP unavailable ({})", hipInstalled.error().message);
+                }
+                const Status hipFlare = render::installHipFlareSampler();
+                if (!hipFlare.ok()) {
+                    PluginLog::info("flare: no AMD HIP GPU sampler ({})", hipFlare.error().message);
+                }
+            }
+#endif
+            if (!installedAny) {
+                PluginLog::info("analyses: staying on the CPU");
             }
         });
     } catch (...) {
@@ -4525,7 +4550,9 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
     }
 
     // ---- renderer lease ----------------------------------------------------
-    auto lease = HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()));
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
     if (!lease.ok()) {
         return lease.error();
     }
@@ -4534,8 +4561,8 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
         return Error{ErrorCode::Internal, "HostContext returned an empty renderer lease"};
     }
     m_rendererName = renderer.backend;
-    // A CUDA renderer means a usable device: let the analyses use it too.
-    if (renderer.backend == "cuda") {
+    // A CUDA or HIP renderer means a usable GPU: let the analyses use it too.
+    if (renderer.backend == "cuda" || renderer.backend == "hip") {
         ensureGpuAnalyses();
     }
 

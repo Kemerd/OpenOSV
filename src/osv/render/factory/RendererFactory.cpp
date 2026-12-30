@@ -10,6 +10,9 @@
 #if defined(OSV_HAVE_CUDA)
 #include "osv/render/CudaRenderer.h"
 #endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipRenderer.h"
+#endif
 #if defined(OSV_HAVE_OPENCL)
 #include "osv/render/OpenClRenderer.h"
 #endif
@@ -59,6 +62,28 @@ Result<std::unique_ptr<IRenderer>> makeRenderer(const std::string& deviceIn, Thr
 #else
         if (device == "cuda") {
             return Error{ErrorCode::Unsupported, "CUDA backend not compiled in (OSV_ENABLE_CUDA=OFF)"};
+        }
+#endif
+    }
+
+    // Native AMD HIP before OpenCL when compiled in: runs the direct HIP
+    // stitcher alongside the GPU DIS optical-flow analyses.
+    if (device == "hip" || device == "auto") {
+#if defined(OSV_HAVE_HIP)
+        auto r = HipRenderer::create(0);
+        if (r.ok()) {
+            if (chosen) {
+                *chosen = "hip";
+            }
+            return std::unique_ptr<IRenderer>(std::move(r).value());
+        }
+        if (device == "hip") {
+            return Error(r.error());
+        }
+        log::debug("auto renderer: HIP unavailable ({})", r.error().message);
+#else
+        if (device == "hip") {
+            return Error{ErrorCode::Unsupported, "HIP backend not compiled in (OSV_ENABLE_HIP=OFF)"};
         }
 #endif
     }
@@ -118,7 +143,7 @@ Result<std::unique_ptr<IRenderer>> makeRenderer(const std::string& deviceIn, Thr
 #if defined(__APPLE__)
     return Error{ErrorCode::InvalidArgument, "unknown renderer device '" + deviceIn + "' (cpu|metal|opencl|auto)"};
 #else
-    return Error{ErrorCode::InvalidArgument, "unknown renderer device '" + deviceIn + "' (cpu|cuda|opencl|auto)"};
+    return Error{ErrorCode::InvalidArgument, "unknown renderer device '" + deviceIn + "' (cpu|cuda|hip|opencl|auto)"};
 #endif
 }
 

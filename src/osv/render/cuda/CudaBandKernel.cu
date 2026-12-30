@@ -29,8 +29,8 @@ constexpr unsigned kBandBlockX = 64;
 constexpr unsigned kBandBlockY = 4;
 
 /// One thread per band pixel, full RGBA out.
-__global__ void osvBandRgbaKernel(const __grid_constant__ OsvRenderParams params,
-                                  const __grid_constant__ OsvPlanePair planes, const float* __restrict__ seam,
+__global__ void osvBandRgbaKernel(const OSV_GRID_CONSTANT OsvRenderParams params,
+                                  const OSV_GRID_CONSTANT OsvPlanePair planes, const float* __restrict__ seam,
                                   const float* __restrict__ warp, int row0, int rows, float* __restrict__ out) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
@@ -49,8 +49,8 @@ __global__ void osvBandRgbaKernel(const __grid_constant__ OsvRenderParams params
 }
 
 /// One thread per band pixel, reduced to luma + coverage on the spot.
-__global__ void osvBandLumaAlphaKernel(const __grid_constant__ OsvRenderParams params,
-                                       const __grid_constant__ OsvPlanePair planes, const float* __restrict__ seam,
+__global__ void osvBandLumaAlphaKernel(const OSV_GRID_CONSTANT OsvRenderParams params,
+                                       const OSV_GRID_CONSTANT OsvPlanePair planes, const float* __restrict__ seam,
                                        const float* __restrict__ warp, int row0, int rows, float* __restrict__ luma,
                                        float* __restrict__ alpha) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);

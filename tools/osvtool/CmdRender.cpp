@@ -52,6 +52,12 @@
 #include "osv/render/LensShading.h"
 #include "osv/render/MeshWarp.h"  // [WP-M] the one correction field
 #include "osv/render/ParallaxWarp.h"
+#if defined(OSV_HAVE_CUDA)
+#include "osv/render/CudaAnalysis.h"
+#endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipAnalysis.h"
+#endif
 #include "osv/render/PhotoSeam.h"
 #include "osv/render/SeamCarve.h"
 #include "osv/render/SeamTools.h"
@@ -966,6 +972,10 @@ int runRender(const RenderOptions& o) {
         parallaxBackend = render::FlowBackendKind::Classical;
     } else if (o.flowBackend == "neural") {
         parallaxBackend = render::FlowBackendKind::Neural;
+    } else if (o.flowBackend == "cuda" || o.flowBackend == "classical-cuda") {
+        parallaxBackend = render::FlowBackendKind::ClassicalCuda;
+    } else if (o.flowBackend == "hip" || o.flowBackend == "classical-hip") {
+        parallaxBackend = render::FlowBackendKind::ClassicalHip;
     } else {
         std::fprintf(stderr, "error: unknown --flow-backend '%s'\n", log::safe(o.flowBackend).c_str());
         return kExitUsage;
@@ -973,6 +983,20 @@ int runRender(const RenderOptions& o) {
     // Only a parallax render runs a flow solver, so only then is the choice
     // worth a line; a plain stitch would mislead with it.
     if (o.parallax) {
+        if (parallaxBackend != render::FlowBackendKind::Classical) {
+#if defined(OSV_HAVE_CUDA)
+            if (parallaxBackend == render::FlowBackendKind::Auto ||
+                parallaxBackend == render::FlowBackendKind::ClassicalCuda) {
+                (void)render::installCudaAnalyses();
+            }
+#endif
+#if defined(OSV_HAVE_HIP)
+            if ((parallaxBackend == render::FlowBackendKind::Auto && render::cudaFlowBackendFactory() == nullptr) ||
+                parallaxBackend == render::FlowBackendKind::ClassicalHip) {
+                (void)render::installHipAnalyses();
+            }
+#endif
+        }
         logFlowBackendChoice(o.flowBackend);
     }
 
@@ -1539,11 +1563,17 @@ int enginePrefs(const RenderOptions& o, const CLI::App& sub, premiere::PrefsBlob
 #endif
             devToken = "opencl";
         }
-        const int index = tokenIndex(kCliDevice, devToken);
-        if (index < 0) {
-            return usage("unknown --device '" + o.pipeline.device + "' (" + tokenList(kCliDevice) + ")");
+        if (devToken == "hip") {
+            // Handled via ImporterInstance::setRenderDeviceOverride("hip") in
+            // runPluginEngine so PrefsBlob keeps its binary 4-entry enum.
+            out.renderDevice = static_cast<std::uint8_t>(pr::PrefsRenderDevice::Auto);
+        } else {
+            const int index = tokenIndex(kCliDevice, devToken);
+            if (index < 0) {
+                return usage("unknown --device '" + o.pipeline.device + "' (" + tokenList(kCliDevice) + "|hip)");
+            }
+            out.renderDevice = static_cast<std::uint8_t>(index);
         }
-        out.renderDevice = static_cast<std::uint8_t>(index);
     } else if (given("--cl-device")) {
         // An explicit `--cl-device` without `--device` selects the OpenCL backend.
         out.renderDevice = static_cast<std::uint8_t>(pr::PrefsRenderDevice::OpenCl);
@@ -1746,6 +1776,9 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     // otherwise.
     auto clip = std::make_unique<pr::ImporterInstance>(o.pipeline.input);
     clip->setEngineOwned(true);
+    if (sub.count("--device") > 0 && o.pipeline.device == "hip") {
+        clip->setRenderDeviceOverride("hip");
+    }
     clip->seedStartingPrefs(prefs, std::string());
     const Status opened = clip->open();
     if (!opened.ok()) {

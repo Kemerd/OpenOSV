@@ -19,7 +19,12 @@
 #include "osv/render/RenderParamsBuilder.h"
 #include "osv/render/SeamAnalysis.h"
 #if defined(OSV_HAVE_CUDA)
+#include "osv/render/CudaAnalysis.h"
 #include "osv/render/CudaRenderer.h"
+#endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipAnalysis.h"
+#include "osv/render/HipRenderer.h"
 #endif
 #if defined(OSV_HAVE_OPENCL)
 #include "osv/render/OpenClRenderer.h"
@@ -182,8 +187,38 @@ void checkClip(const PipelineOptions& po) {
             } else {
                 report("cuda create", false, r.error().toString());
             }
+            std::string analysisReason;
+            const bool analysisOk = render::cudaAnalysesAvailable(&analysisReason);
+            report("cuda analysis kernels loadable", analysisOk,
+                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
         } else {
             std::printf("[SKIP] cuda: %s\n", log::safe(reason).c_str());
+        }
+    }
+#endif
+#if defined(OSV_HAVE_HIP)
+    {
+        std::string reason;
+        if (render::HipRenderer::available(&reason)) {
+            auto r = render::HipRenderer::create(0);
+            if (r.ok()) {
+                auto img = r.value()->render(job.value());
+                if (img.ok()) {
+                    const auto stats = render::compareImages16(ref.value(), img.value());
+                    report("hip parity PSNR >= 60 dB", stats.psnrDb >= 60.0,
+                           std::to_string(stats.psnrDb) + " dB (" + render::HipRenderer::deviceName(0) + ")");
+                } else {
+                    report("hip render", false, img.error().toString());
+                }
+            } else {
+                report("hip create", false, r.error().toString());
+            }
+            std::string analysisReason;
+            const bool analysisOk = render::hipAnalysesAvailable(&analysisReason);
+            report("hip analysis kernels loadable", analysisOk,
+                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
+        } else {
+            std::printf("[SKIP] hip: %s\n", log::safe(reason).c_str());
         }
     }
 #endif

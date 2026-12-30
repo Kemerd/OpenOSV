@@ -99,6 +99,7 @@ private:
 /// destructor to run at process exit, where the CUDA library may already be
 /// gone.
 std::atomic<FlowBackendFactory> g_cudaFactory{nullptr};
+std::atomic<FlowBackendFactory> g_hipFactory{nullptr};
 
 }  // namespace
 
@@ -108,12 +109,19 @@ void setCudaFlowBackendFactory(FlowBackendFactory factory) noexcept {
 
 FlowBackendFactory cudaFlowBackendFactory() noexcept { return g_cudaFactory.load(std::memory_order_acquire); }
 
+void setHipFlowBackendFactory(FlowBackendFactory factory) noexcept {
+    g_hipFactory.store(factory, std::memory_order_release);
+}
+
+FlowBackendFactory hipFlowBackendFactory() noexcept { return g_hipFactory.load(std::memory_order_acquire); }
+
 const char* flowBackendName(FlowBackendKind kind) noexcept {
     switch (kind) {
         case FlowBackendKind::Auto:          return "auto";
         case FlowBackendKind::Classical:     return "classical";
         case FlowBackendKind::Neural:        return "neural";
         case FlowBackendKind::ClassicalCuda: return "classical-cuda";
+        case FlowBackendKind::ClassicalHip:  return "classical-hip";
         case FlowBackendKind::Count:         break;
     }
     // Unreachable for any enumerator; a value from a corrupt preferences
@@ -168,6 +176,21 @@ std::unique_ptr<FlowBackend> makeFlowBackend(FlowBackendKind kind, const FlowBac
                 "the CUDA analyses are not installed in this process (osv::render::installCudaAnalyses)");
         }
 
+        case FlowBackendKind::ClassicalHip: {
+            const FlowBackendFactory factory = hipFlowBackendFactory();
+            if (factory != nullptr) {
+                std::unique_ptr<FlowBackend> gpu = factory(params);
+                if (gpu) {
+                    return gpu;
+                }
+                return std::make_unique<UnavailableFlowBackend>(FlowBackendKind::ClassicalHip,
+                                                                "the HIP flow backend could not be constructed");
+            }
+            return std::make_unique<UnavailableFlowBackend>(
+                FlowBackendKind::ClassicalHip,
+                "the HIP analyses are not installed in this process (osv::render::installHipAnalyses)");
+        }
+
         case FlowBackendKind::Auto: {
             // Prefer the neural path when it can actually run, but only then:
             // "Auto" must never fail on a machine where "Classical" would
@@ -178,14 +201,15 @@ std::unique_ptr<FlowBackend> makeFlowBackend(FlowBackendKind kind, const FlowBac
                 return neural;
             }
 #endif
-            // Next the CUDA port of the classical solver, but only in a
-            // process whose host opted in with installCudaAnalyses() (the
-            // Premiere importer does; the CLI and the tests do not unless
-            // they ask).  It is the SAME algorithm and produces the SAME
-            // field bit for bit (tests/unit/test_disflow_cuda.cpp compares
-            // them with ==), ~20x faster, so choosing it changes timing and
-            // nothing else.  An explicit "Classical" stays on the CPU.
+            // Next the CUDA port of the classical solver, when installed.
             if (const FlowBackendFactory factory = cudaFlowBackendFactory()) {
+                std::unique_ptr<FlowBackend> gpu = factory(params);
+                if (gpu && gpu->isAvailable()) {
+                    return gpu;
+                }
+            }
+            // Next the native AMD HIP port of the classical solver, when installed.
+            if (const FlowBackendFactory factory = hipFlowBackendFactory()) {
                 std::unique_ptr<FlowBackend> gpu = factory(params);
                 if (gpu && gpu->isAvailable()) {
                     return gpu;

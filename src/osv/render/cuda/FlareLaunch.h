@@ -17,6 +17,14 @@
 
 #include <cuda_runtime.h>
 
+#ifndef OSV_GRID_CONSTANT
+#if defined(OSV_CUDA_ZLUDA)
+#define OSV_GRID_CONSTANT
+#else
+#define OSV_GRID_CONSTANT __grid_constant__
+#endif
+#endif
+
 namespace osv::render::gpu {
 
 /// Downsample one lens plane (DEVICE pointers) into `out`, a tightly packed

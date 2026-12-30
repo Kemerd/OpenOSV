@@ -693,6 +693,7 @@ public:
     /// Mark this instance as the engine's own (not one Premiere opened), so
     /// its prefs changes are not published back to the engine registry.
     void setEngineOwned(bool owned) noexcept { m_engineOwned = owned; }
+    void setRenderDeviceOverride(std::string device) { m_renderDeviceOverride = std::move(device); }
     [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned; }
 
     /// Record or query the opaque host prefs buffer address (`info->prefs` in
@@ -1511,6 +1512,7 @@ private:
 
     RenderedFrame m_lastFrame;
     std::string m_rendererName;
+    std::string m_renderDeviceOverride;
     // Atomic because both are touched by selectors that do NOT hold m_mutex
     // (imGetSourceVideo bumps the counter and reads the id before it takes
     // the lock), and Premiere runs those on several threads for one clip.

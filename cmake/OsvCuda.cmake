@@ -15,23 +15,42 @@
 #  The machine used for development has a stale CUDA 10.1 nvcc first on PATH;
 #  CMakePresets.json therefore forces CMAKE_CUDA_COMPILER from CUDA_PATH.
 # =============================================================================
+option(OSV_CUDA_ZLUDA
+  "Build CUDA kernels with compute_75/compute_86 PTX and ZLUDA 3.9.x compatibility guards"
+  OFF)
+
 if(NOT CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;89-real;120-real;120-virtual")
+  if(OSV_CUDA_ZLUDA)
+    # ZLUDA 3.9.x JIT-compiles PTX targeting Turing/Ampere (compute_75/compute_86)
+    # to AMD gfx1032 without emitting PTX 8.7+ from sm_120.
+    set(CMAKE_CUDA_ARCHITECTURES "75-virtual;86-virtual")
+  else()
+    set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;89-real;120-real;120-virtual")
+  endif()
 endif()
 
 enable_language(CUDA)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-find_package(CUDAToolkit 12.8 REQUIRED)
-
-if(CUDAToolkit_VERSION VERSION_LESS 12.8)
-  message(FATAL_ERROR
-    "CUDA ${CUDAToolkit_VERSION} found but sm_120 (RTX 50 series) needs CUDA 12.8 or newer. "
-    "Point CMAKE_CUDA_COMPILER at a newer nvcc.")
+# sm_120 (RTX 50 series) needs CUDA >= 12.8; ZLUDA / Turing-Ampere builds
+# only need CUDA >= 11.8.
+string(FIND "${CMAKE_CUDA_ARCHITECTURES}" "120" _osv_cuda_has_sm120)
+if(_osv_cuda_has_sm120 GREATER_EQUAL 0)
+  find_package(CUDAToolkit 12.8 REQUIRED)
+  if(CUDAToolkit_VERSION VERSION_LESS 12.8)
+    message(FATAL_ERROR
+      "CUDA ${CUDAToolkit_VERSION} found but sm_120 (RTX 50 series) needs CUDA 12.8 or newer. "
+      "Point CMAKE_CUDA_COMPILER at a newer nvcc or remove 120 from CMAKE_CUDA_ARCHITECTURES.")
+  endif()
+else()
+  find_package(CUDAToolkit 11.8 REQUIRED)
 endif()
 
 add_library(osv_cuda_flags INTERFACE)
+if(OSV_CUDA_ZLUDA)
+  target_compile_definitions(osv_cuda_flags INTERFACE OSV_CUDA_ZLUDA=1)
+endif()
 target_compile_options(osv_cuda_flags INTERFACE
   $<$<COMPILE_LANGUAGE:CUDA>:
     -fmad=false
@@ -53,4 +72,4 @@ if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER "19.44.99999")
                   "building with -allow-unsupported-compiler.")
 endif()
 
-message(STATUS "CUDA toolkit ${CUDAToolkit_VERSION} (${CMAKE_CUDA_COMPILER}), archs: ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "CUDA toolkit ${CUDAToolkit_VERSION} (${CMAKE_CUDA_COMPILER}), archs: ${CMAKE_CUDA_ARCHITECTURES}, ZLUDA: ${OSV_CUDA_ZLUDA}")

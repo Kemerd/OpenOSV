@@ -62,7 +62,7 @@
 #ifndef OSV_PRIVATE
 #define OSV_PRIVATE thread
 #endif
-#elif defined(__CUDACC__)
+#elif defined(__CUDACC__) || defined(__HIPCC__)
 #define OSV_KERNEL_CUDA 1
 #ifndef OSV_HD
 #define OSV_HD __host__ __device__ __forceinline__
