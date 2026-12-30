@@ -49,6 +49,22 @@ struct GpuDeviceInfo {
     std::string name;
 };
 
+/// Hardware-verified encoder capabilities probed on the active GPU at startup
+/// (and whenever the user switches Encoder or Encoder GPU).
+struct EncoderCaps {
+    bool probedAmf = false;
+    bool amfUsageHq = true;      ///< -usage high_quality accepted on 10-bit p010le
+    bool amfPreanalysis = true;  ///< -preanalysis true accepted on 10-bit p010le
+    bool amfQvbr = true;         ///< -rc qvbr actually responds to -qvbr_quality_level (RDNA3+ / VCN 4.0+)
+    bool amfHqvbr = true;        ///< -rc hqvbr actually responds to -b:v (RDNA3+ / VCN 4.0+)
+    bool amfBFrames = true;      ///< -bf 2 accepted on hevc_amf
+
+    bool probedNvenc = false;
+    bool nvencTuneUhq = true;     ///< -tune uhq accepted (Ada / Blackwell, RTX 40/50)
+    bool nvencBFrames = true;     ///< -bf 2 + -b_ref_mode middle accepted (Turing+, RTX 20+)
+    bool nvencTemporalAq = true;  ///< -temporal-aq 1 accepted on HEVC
+};
+
 /// What the osvtool (and ffmpeg) at hand can do - found by probing them
 /// once at start-up (Toolchain in the app).
 struct ToolCaps {
@@ -66,6 +82,8 @@ struct ToolCaps {
     std::vector<GpuDeviceInfo> openclDevices;
     /// Windows DXGI hardware adapters in ordinal order (empty on non-Windows).
     std::vector<DxgiAdapterInfo> dxgiAdapters;
+    /// Hardware-verified AMF / NVENC feature support for the active GPU.
+    EncoderCaps encoder;
     /// The encoder the probe found working with this ffmpeg ("" = unknown:
     /// --codec is then left to osvtool's default).
     std::string autoCodec;

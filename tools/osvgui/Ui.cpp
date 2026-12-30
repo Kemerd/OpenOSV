@@ -499,6 +499,46 @@ void App::pollToolchain() {
     if (!m_tools.encoderCache.ffmpegPath.empty()) {
         m_settings.encoderCache = m_tools.encoderCache;
     }
+    // Auto-clear any saved encoder options that the active GPU does not support.
+    const EncoderCaps& ec = m_tools.caps.encoder;
+    if (ec.probedAmf) {
+        if (!ec.amfUsageHq && m_settings.amfUsage == "high_quality") {
+            m_settings.amfUsage.clear();
+            appendLog("AMF: reset Usage from High Quality to Default (unsupported on this GPU for 10-bit HEVC).",
+                      kLogNote);
+        }
+        if (!ec.amfPreanalysis && m_settings.amfPreanalysis == "true") {
+            m_settings.amfPreanalysis.clear();
+            m_settings.amfPaLookahead = 0;
+            appendLog("AMF: disabled Pre-analysis (unsupported on this GPU for 10-bit HEVC).", kLogNote);
+        }
+        if ((!ec.amfQvbr && m_settings.amfRc == "qvbr") || (!ec.amfHqvbr && m_settings.amfRc == "hqvbr")) {
+            const std::string prev = m_settings.amfRc;
+            m_settings.amfRc = "vbr_peak";
+            appendLog("AMF: switched Rate control from " + prev +
+                          " to VBR Peak (this GPU ignores bitrate/quality caps in " + prev + ").",
+                      kLogNote);
+        }
+        if (!ec.amfBFrames && !m_settings.amfBFrames.empty() && m_settings.amfBFrames != "0") {
+            m_settings.amfBFrames = "0";
+            appendLog("AMF: set B-frames to 0 (unsupported on this GPU for HEVC).", kLogNote);
+        }
+    }
+    if (ec.probedNvenc) {
+        if (!ec.nvencTuneUhq && m_settings.nvencTune == "uhq") {
+            m_settings.nvencTune = "hq";
+            appendLog("NVENC: switched Tune from UHQ to HQ (UHQ requires RTX 40/50).", kLogNote);
+        }
+        if (!ec.nvencBFrames && m_settings.nvencBFrames != "0") {
+            m_settings.nvencBFrames = "0";
+            m_settings.nvencBRefMode.clear();
+            appendLog("NVENC: disabled HEVC B-frames (unsupported on this GPU).", kLogNote);
+        }
+        if (!ec.nvencTemporalAq && m_settings.nvencTemporalAq) {
+            m_settings.nvencTemporalAq = false;
+            appendLog("NVENC: disabled Temporal AQ (unsupported on this GPU for HEVC).", kLogNote);
+        }
+    }
     if (m_reprobe) {
         m_reprobe = false;
         m_toolchain.start(m_settings);
@@ -1592,7 +1632,14 @@ void App::drawEncodingCard(float) {
             }
             ImGui::PushStyleColor(ImGuiCol_Text, listed ? p.text : p.text3);
             if (ImGui::Selectable(label.c_str(), selected)) {
-                s.codec = c.token;
+                if (s.codec != c.token) {
+                    s.codec = c.token;
+                    if (m_toolchain.probing()) {
+                        m_reprobe = true;
+                    } else {
+                        m_toolchain.start(s);
+                    }
+                }
             }
             ImGui::PopStyleColor();
             if (selected) {
@@ -1687,10 +1734,18 @@ void App::drawEncodingCard(float) {
                 }
                 const bool selected = s.encoderGpu == c.token;
                 if (ImGui::Selectable(encGpuLabel(c).c_str(), selected)) {
+                    const bool changed = (s.encoderGpu != c.token);
                     s.encoderGpu = c.token;
                     // Clear legacy fields so the unified selector is the single source of truth.
                     s.amfAdapter.clear();
                     s.nvencGpu.clear();
+                    if (changed) {
+                        if (m_toolchain.probing()) {
+                            m_reprobe = true;
+                        } else {
+                            m_toolchain.start(s);
+                        }
+                    }
                 }
                 if (selected) {
                     ImGui::SetItemDefaultFocus();
@@ -1749,7 +1804,14 @@ void App::drawEncodingCard(float) {
                     style::u32(hHovered ? p.text : p.text2), tuningTitle);
         ImGui::PopFont();
 
+        const EncoderCaps& ec = m_tools.caps.encoder;
         if (s.encoderTuningOpen && isAmf) {
+            const bool allowUsageHq = !ec.probedAmf || ec.amfUsageHq;
+            const bool allowPa = !ec.probedAmf || ec.amfPreanalysis;
+            const bool allowQvbr = !ec.probedAmf || ec.amfQvbr;
+            const bool allowHqvbr = !ec.probedAmf || ec.amfHqvbr;
+            const bool allowBf = !ec.probedAmf || ec.amfBFrames;
+
             if (ui::button("CQP High Quality", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
                 s.amfQuality = "high_quality";
                 s.amfUsage.clear();
@@ -1766,20 +1828,38 @@ void App::drawEncodingCard(float) {
                 s.amfBFrames = "0";
             }
             ImGui::SameLine();
-            if (ui::button("QVBR + VBAQ HQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
-                s.amfQuality = "high_quality";
-                s.amfUsage.clear();
-                s.amfRc = "qvbr";
-                s.amfBitrateMbps = 0;
-                s.amfMaxrateMbps = 200;
-                s.amfBufsizeMbps = 200;
-                s.amfVbaq = "true";
-                s.amfPreanalysis.clear();
-                s.amfPaLookahead = 0;
-                s.amfHighMotionBoost = "true";
-                s.amfPreencode = "true";
-                s.amfGop = 60;
-                s.amfBFrames = "0";
+            if (allowQvbr) {
+                if (ui::button("QVBR + VBAQ HQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                    s.amfQuality = "high_quality";
+                    s.amfUsage.clear();
+                    s.amfRc = "qvbr";
+                    s.amfBitrateMbps = 0;
+                    s.amfMaxrateMbps = 200;
+                    s.amfBufsizeMbps = 200;
+                    s.amfVbaq = "true";
+                    s.amfPreanalysis = allowPa ? "true" : "";
+                    s.amfPaLookahead = allowPa ? 16 : 0;
+                    s.amfHighMotionBoost = "true";
+                    s.amfPreencode = "true";
+                    s.amfGop = 60;
+                    s.amfBFrames = "0";
+                }
+            } else {
+                if (ui::button("VBR Peak + VBAQ HQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                    s.amfQuality = "high_quality";
+                    s.amfUsage.clear();
+                    s.amfRc = "vbr_peak";
+                    s.amfBitrateMbps = 150;
+                    s.amfMaxrateMbps = 200;
+                    s.amfBufsizeMbps = 200;
+                    s.amfVbaq = "true";
+                    s.amfPreanalysis.clear();
+                    s.amfPaLookahead = 0;
+                    s.amfHighMotionBoost = "true";
+                    s.amfPreencode = "true";
+                    s.amfGop = 60;
+                    s.amfBFrames = "0";
+                }
             }
             ImGui::SameLine();
             if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
@@ -1802,8 +1882,51 @@ void App::drawEncodingCard(float) {
             }
 
             comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on);
-            comboRow("Usage", "##amfUsage", kAmfUsages, s.amfUsage, on);
-            comboRow("Rate control", "##amfRc", kAmfRcs, s.amfRc, on);
+            // Filtered Usage combo (hides High Quality on GPUs that reject it for 10-bit HEVC).
+            {
+                const float uw = ui::rowLabel("Usage", on);
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##amfUsage", choiceLabel(kAmfUsages, s.amfUsage), uw, on)) {
+                    for (const Choice& c : kAmfUsages) {
+                        if (!allowUsageHq && std::string_view(c.token) == "high_quality") {
+                            continue;
+                        }
+                        const bool selected = s.amfUsage == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.amfUsage = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
+            // Filtered Rate control combo (only exposes modes verified to work on this GPU).
+            {
+                const float rw = ui::rowLabel("Rate control", on);
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##amfRc", choiceLabel(kAmfRcs, s.amfRc), rw, on)) {
+                    for (const Choice& c : kAmfRcs) {
+                        if (!allowQvbr && std::string_view(c.token) == "qvbr") {
+                            continue;
+                        }
+                        if (!allowHqvbr && std::string_view(c.token) == "hqvbr") {
+                            continue;
+                        }
+                        const bool selected = s.amfRc == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.amfRc = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
             if (s.amfRc == "hqvbr" || s.amfRc == "vbr_peak") {
                 const float bw = ui::rowLabel("Target (Mbps)", on);
                 ImGui::SetNextItemWidth(bw);
@@ -1833,18 +1956,21 @@ void App::drawEncodingCard(float) {
                 ImGui::EndDisabled();
                 ui::caption("Bitrates in Mbps (0 = Auto, max 500).");
             }
-            comboRow("VBAQ", "##amfVbaq", kTriState, s.amfVbaq, on);
-            comboRow("Pre-analysis", "##amfPreanalysis", kTriState, s.amfPreanalysis, on);
-            if (s.amfPreanalysis == "true") {
-                const float pw = ui::rowLabel("PA lookahead", on);
-                float pa = static_cast<float>(s.amfPaLookahead);
-                if (ui::slider("##amfPaLookahead", &pa, 0.0f, 41.0f, 16.0f, pw, &gopOrAutoLabel, on)) {
-                    s.amfPaLookahead = static_cast<int>(std::lround(pa));
+            if (s.amfRc != "cqp") {
+                comboRow("VBAQ", "##amfVbaq", kTriState, s.amfVbaq, on);
+                comboRow("High-motion boost", "##amfHighMotion", kTriState, s.amfHighMotionBoost, on);
+                comboRow("Pre-encode", "##amfPreencode", kTriState, s.amfPreencode, on);
+            }
+            if (allowPa) {
+                comboRow("Pre-analysis", "##amfPreanalysis", kTriState, s.amfPreanalysis, on);
+                if (s.amfPreanalysis == "true") {
+                    const float pw = ui::rowLabel("PA lookahead", on);
+                    float pa = static_cast<float>(s.amfPaLookahead);
+                    if (ui::slider("##amfPaLookahead", &pa, 0.0f, 41.0f, 16.0f, pw, &gopOrAutoLabel, on)) {
+                        s.amfPaLookahead = static_cast<int>(std::lround(pa));
+                    }
                 }
             }
-            ui::caption("Pre-analysis & High Quality usage need RDNA3+ for 10-bit HEVC; keep Auto/Default on RX 6000.");
-            comboRow("High-motion boost", "##amfHighMotion", kTriState, s.amfHighMotionBoost, on);
-            comboRow("Pre-encode", "##amfPreencode", kTriState, s.amfPreencode, on);
             {
                 const float gw = ui::rowLabel("GOP length", on);
                 float gop = static_cast<float>(s.amfGop);
@@ -1852,17 +1978,43 @@ void App::drawEncodingCard(float) {
                     s.amfGop = static_cast<int>(std::lround(gop));
                 }
             }
-            comboRow("B-frames", "##amfBf", kAmfBFrames, s.amfBFrames, on);
+            if (allowBf) {
+                comboRow("B-frames", "##amfBf", kAmfBFrames, s.amfBFrames, on);
+            }
 
             const float fw = ui::rowLabel("Extra flags", on);
             ImGui::SetNextItemWidth(fw);
             ImGui::BeginDisabled(!on);
             ImGui::PushFont(style::fonts().mono, style::kMonoSize);
-            ImGui::InputTextWithHint("##amfExtra", "-pix_fmt p010le -pa_caq_strength high", &s.amfExtra);
+            ImGui::InputTextWithHint("##amfExtra", "-pix_fmt p010le", &s.amfExtra);
             ImGui::PopFont();
             ImGui::EndDisabled();
-            ui::caption("Appended after the controls above via OPENOSV_AMF_EXTRA (no cmd.exe quoting).");
+            if (ec.probedAmf) {
+                std::string hidden;
+                const auto addHidden = [&](const char* name) {
+                    if (!hidden.empty()) {
+                        hidden += ", ";
+                    }
+                    hidden += name;
+                };
+                if (!ec.amfQvbr) addHidden("QVBR");
+                if (!ec.amfHqvbr) addHidden("HQVBR");
+                if (!ec.amfPreanalysis) addHidden("Pre-analysis");
+                if (!ec.amfUsageHq) addHidden("Usage HQ");
+                if (!ec.amfBFrames) addHidden("B-frames");
+                if (hidden.empty()) {
+                    ui::caption("All 10-bit AMF features supported on this GPU.");
+                } else {
+                    ui::caption(("Hidden (unsupported on this GPU for 10-bit HEVC): " + hidden + ".").c_str());
+                }
+            } else {
+                ui::caption("Appended after the controls above via OPENOSV_AMF_EXTRA (no cmd.exe quoting).");
+            }
         } else if (s.encoderTuningOpen && isNvenc) {
+            const bool allowUhq = !ec.probedNvenc || ec.nvencTuneUhq;
+            const bool allowBf = !ec.probedNvenc || ec.nvencBFrames;
+            const bool allowTaq = !ec.probedNvenc || ec.nvencTemporalAq;
+
             if (ui::button("Max HQ (p7 / fullres)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
                 s.nvencPreset = "p7";
                 s.nvencTune = "hq";
@@ -1872,7 +2024,7 @@ void App::drawEncodingCard(float) {
                 s.nvencSpatialAq = true;
                 s.nvencAqStrength = 8;
                 s.nvencTemporalAq = false;
-                s.nvencBFrames = "2";
+                s.nvencBFrames = allowBf ? "2" : "0";
                 s.nvencBRefMode.clear();
                 s.nvencGop = 100;
             }
@@ -1886,7 +2038,7 @@ void App::drawEncodingCard(float) {
                 s.nvencSpatialAq = true;
                 s.nvencAqStrength = 8;
                 s.nvencTemporalAq = false;
-                s.nvencBFrames = "2";
+                s.nvencBFrames = allowBf ? "2" : "0";
                 s.nvencBRefMode.clear();
                 s.nvencGop = 100;
             }
@@ -1900,7 +2052,7 @@ void App::drawEncodingCard(float) {
                 s.nvencSpatialAq = true;
                 s.nvencAqStrength = 8;
                 s.nvencTemporalAq = false;
-                s.nvencBFrames = "2";
+                s.nvencBFrames = allowBf ? "2" : "0";
                 s.nvencBRefMode.clear();
                 s.nvencGop = 100;
                 s.encoderGpu.clear();
@@ -1909,7 +2061,27 @@ void App::drawEncodingCard(float) {
             }
 
             comboRow("Preset", "##nvencPreset", kNvencPresets, s.nvencPreset, on);
-            comboRow("Tune", "##nvencTune", kNvencTunes, s.nvencTune, on);
+            // Filtered Tune combo (hides UHQ on pre-RTX 40 GPUs).
+            {
+                const float tw = ui::rowLabel("Tune", on);
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##nvencTune", choiceLabel(kNvencTunes, s.nvencTune), tw, on)) {
+                    for (const Choice& c : kNvencTunes) {
+                        if (!allowUhq && std::string_view(c.token) == "uhq") {
+                            continue;
+                        }
+                        const bool selected = s.nvencTune == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.nvencTune = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
             comboRow("Rate control", "##nvencRc", kNvencRcs, s.nvencRc, on);
             comboRow("Multipass", "##nvencMultipass", kNvencMultipasses, s.nvencMultipass, on);
             {
@@ -1927,9 +2099,13 @@ void App::drawEncodingCard(float) {
                     s.nvencAqStrength = static_cast<int>(std::lround(aq));
                 }
             }
-            ui::toggleRow("Temporal AQ", &s.nvencTemporalAq, on);
-            comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, on);
-            comboRow("B-ref mode", "##nvencBRef", kNvencBRefModes, s.nvencBRefMode, on);
+            if (allowTaq) {
+                ui::toggleRow("Temporal AQ", &s.nvencTemporalAq, on);
+            }
+            if (allowBf) {
+                comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, on);
+                comboRow("B-ref mode", "##nvencBRef", kNvencBRefModes, s.nvencBRefMode, on);
+            }
             {
                 const float gw = ui::rowLabel("GOP length", on);
                 float gop = static_cast<float>(s.nvencGop);
@@ -1945,7 +2121,25 @@ void App::drawEncodingCard(float) {
             ImGui::InputTextWithHint("##nvencExtra", "-nonref_p 1 -tf_level 4", &s.nvencExtra);
             ImGui::PopFont();
             ImGui::EndDisabled();
-            ui::caption("Appended after the controls above via OPENOSV_NVENC_EXTRA (no cmd.exe quoting).");
+            if (ec.probedNvenc) {
+                std::string hidden;
+                const auto addHidden = [&](const char* name) {
+                    if (!hidden.empty()) {
+                        hidden += ", ";
+                    }
+                    hidden += name;
+                };
+                if (!ec.nvencTuneUhq) addHidden("Tune UHQ");
+                if (!ec.nvencBFrames) addHidden("B-frames");
+                if (!ec.nvencTemporalAq) addHidden("Temporal AQ");
+                if (hidden.empty()) {
+                    ui::caption("All 10-bit NVENC features supported on this GPU.");
+                } else {
+                    ui::caption(("Hidden (unsupported on this GPU for 10-bit HEVC): " + hidden + ".").c_str());
+                }
+            } else {
+                ui::caption("Appended after the controls above via OPENOSV_NVENC_EXTRA (no cmd.exe quoting).");
+            }
         }
     }
 

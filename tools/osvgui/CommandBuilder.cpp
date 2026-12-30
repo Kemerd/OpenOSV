@@ -416,6 +416,7 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
     };
     const std::string codec = effectiveCodec(settings, caps);
     if (codec.find("nvenc") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
         std::string extra;
         // Built-in FfmpegPipe.cpp NVENC defaults:
         // -preset p7 -rc vbr -cq <crf> -b:v 0 -profile:v main10 -tune hq
@@ -423,8 +424,11 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (settings.nvencPreset != "p7") {
             appendFlag(extra, "-preset", settings.nvencPreset);
         }
-        if (settings.nvencTune != "hq") {
-            appendFlag(extra, "-tune", settings.nvencTune);
+        const std::string tune = (ec.probedNvenc && !ec.nvencTuneUhq && settings.nvencTune == "uhq")
+                                     ? std::string("hq")
+                                     : settings.nvencTune;
+        if (tune != "hq") {
+            appendFlag(extra, "-tune", tune);
         }
         if (settings.nvencRc != "vbr") {
             appendFlag(extra, "-rc", settings.nvencRc);
@@ -443,14 +447,18 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         } else if (settings.nvencAqStrength != 8) {
             appendFlag(extra, "-aq-strength", std::to_string(settings.nvencAqStrength));
         }
-        if (settings.nvencTemporalAq) {
+        if (settings.nvencTemporalAq && (!ec.probedNvenc || ec.nvencTemporalAq)) {
             appendFlag(extra, "-temporal-aq", "1");
         }
-        if (settings.nvencBFrames != "2") {
-            appendFlag(extra, "-bf", settings.nvencBFrames);
-        }
-        if (!settings.nvencBRefMode.empty()) {
-            appendFlag(extra, "-b_ref_mode", settings.nvencBRefMode);
+        if (ec.probedNvenc && !ec.nvencBFrames) {
+            appendFlag(extra, "-bf", "0");
+        } else {
+            if (settings.nvencBFrames != "2") {
+                appendFlag(extra, "-bf", settings.nvencBFrames);
+            }
+            if (!settings.nvencBRefMode.empty()) {
+                appendFlag(extra, "-b_ref_mode", settings.nvencBRefMode);
+            }
         }
         if (settings.nvencGop > 0 && settings.nvencGop != 100) {
             appendFlag(extra, "-g", std::to_string(settings.nvencGop));
@@ -465,6 +473,7 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
             env.emplace_back("OPENOSV_NVENC_EXTRA", std::move(extra));
         }
     } else if (codec.find("amf") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
         if (settings.encoderGpu.empty() && !settings.amfAdapter.empty()) {
             env.emplace_back("OPENOSV_AMF_ADAPTER", settings.amfAdapter);
         }
@@ -473,15 +482,19 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (!settings.amfQuality.empty()) {
             appendFlag(extra, "-quality", settings.amfQuality);
         }
-        if (!settings.amfUsage.empty()) {
+        if (!settings.amfUsage.empty() && !(ec.probedAmf && !ec.amfUsageHq && settings.amfUsage == "high_quality")) {
             appendFlag(extra, "-usage", settings.amfUsage);
         }
-        if (settings.amfRc != "cqp") {
-            appendFlag(extra, "-rc", settings.amfRc);
-            if (settings.amfRc == "qvbr") {
+        std::string effectiveRc = settings.amfRc;
+        if (ec.probedAmf && ((effectiveRc == "qvbr" && !ec.amfQvbr) || (effectiveRc == "hqvbr" && !ec.amfHqvbr))) {
+            effectiveRc = "vbr_peak";
+        }
+        if (effectiveRc != "cqp") {
+            appendFlag(extra, "-rc", effectiveRc);
+            if (effectiveRc == "qvbr") {
                 appendFlag(extra, "-qvbr_quality_level", std::to_string(settings.crf));
             }
-            if ((settings.amfRc == "hqvbr" || settings.amfRc == "vbr_peak") && settings.amfBitrateMbps > 0) {
+            if ((effectiveRc == "hqvbr" || effectiveRc == "vbr_peak") && settings.amfBitrateMbps > 0) {
                 appendFlag(extra, "-b:v", std::to_string(settings.amfBitrateMbps) + "M");
             }
             if (settings.amfMaxrateMbps > 0) {
@@ -490,26 +503,26 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
             if (settings.amfBufsizeMbps > 0) {
                 appendFlag(extra, "-bufsize", std::to_string(settings.amfBufsizeMbps) + "M");
             }
+            if (!settings.amfVbaq.empty()) {
+                appendFlag(extra, "-vbaq", settings.amfVbaq);
+            }
+            if (!settings.amfHighMotionBoost.empty()) {
+                appendFlag(extra, "-high_motion_quality_boost_enable", settings.amfHighMotionBoost);
+            }
+            if (!settings.amfPreencode.empty()) {
+                appendFlag(extra, "-preencode", settings.amfPreencode);
+            }
         }
-        if (!settings.amfVbaq.empty()) {
-            appendFlag(extra, "-vbaq", settings.amfVbaq);
-        }
-        if (!settings.amfPreanalysis.empty()) {
+        if (!settings.amfPreanalysis.empty() && (!ec.probedAmf || ec.amfPreanalysis)) {
             appendFlag(extra, "-preanalysis", settings.amfPreanalysis);
             if (settings.amfPreanalysis == "true" && settings.amfPaLookahead > 0) {
                 appendFlag(extra, "-pa_lookahead_buffer_depth", std::to_string(settings.amfPaLookahead));
             }
         }
-        if (!settings.amfHighMotionBoost.empty()) {
-            appendFlag(extra, "-high_motion_quality_boost_enable", settings.amfHighMotionBoost);
-        }
-        if (!settings.amfPreencode.empty()) {
-            appendFlag(extra, "-preencode", settings.amfPreencode);
-        }
         if (settings.amfGop > 0) {
             appendFlag(extra, "-g", std::to_string(settings.amfGop));
         }
-        if (!settings.amfBFrames.empty()) {
+        if (!settings.amfBFrames.empty() && (!ec.probedAmf || ec.amfBFrames)) {
             appendFlag(extra, "-bf", settings.amfBFrames);
         }
         if (!settings.amfExtra.empty()) {
