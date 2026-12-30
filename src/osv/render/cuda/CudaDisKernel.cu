@@ -199,8 +199,8 @@ __global__ void disScaleKernel(const float* src0, size_t srcPitch0, const float*
 }
 
 /// Horizontal pass of DisFlow.cpp blurPlane: tmp(y) from plane(y).
-__global__ void disBlurRowsKernel(const OSV_GRID_CONSTANT DisPlaneBatch batch, int w, int h,
-                                  const OSV_GRID_CONSTANT DisBlurTaps taps) {
+__global__ void disBlurRowsKernel(const __grid_constant__ DisPlaneBatch batch, int w, int h,
+                                  const __grid_constant__ DisBlurTaps taps) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     const int z = static_cast<int>(blockIdx.z);
@@ -219,8 +219,8 @@ __global__ void disBlurRowsKernel(const OSV_GRID_CONSTANT DisPlaneBatch batch, i
 }
 
 /// Vertical pass of DisFlow.cpp blurPlane: plane(y) from tmp(y +/- r).
-__global__ void disBlurColsKernel(const OSV_GRID_CONSTANT DisPlaneBatch batch, int w, int h,
-                                  const OSV_GRID_CONSTANT DisBlurTaps taps) {
+__global__ void disBlurColsKernel(const __grid_constant__ DisPlaneBatch batch, int w, int h,
+                                  const __grid_constant__ DisBlurTaps taps) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     const int z = static_cast<int>(blockIdx.z);
@@ -239,7 +239,7 @@ __global__ void disBlurColsKernel(const OSV_GRID_CONSTANT DisPlaneBatch batch, i
 
 /// DisFlow.cpp halfScale's decimation: 0.25 * (a + b + c + d), summed left
 /// to right like the CPU, from the pre-blurred level.
-__global__ void disDecimateKernel(const OSV_GRID_CONSTANT DisPlaneBatch batch, int srcW, int srcH, int dstW,
+__global__ void disDecimateKernel(const __grid_constant__ DisPlaneBatch batch, int srcW, int srcH, int dstW,
                                   int dstH) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);

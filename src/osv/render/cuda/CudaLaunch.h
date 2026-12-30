@@ -9,16 +9,6 @@
 
 #include <cuda_runtime.h>
 
-// ZLUDA 3.9.x PTX translation can reject .param::grid_constant attributes;
-// omit __grid_constant__ when building for ZLUDA while keeping it on NVIDIA.
-#ifndef OSV_GRID_CONSTANT
-#if defined(OSV_CUDA_ZLUDA)
-#define OSV_GRID_CONSTANT
-#else
-#define OSV_GRID_CONSTANT __grid_constant__
-#endif
-#endif
-
 namespace osv::render {
 
 /// Both plane descriptors in one by-value kernel argument.

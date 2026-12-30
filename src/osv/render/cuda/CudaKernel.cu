@@ -16,8 +16,8 @@ namespace {
 
 /// One thread per output pixel.  The parameter blocks are grid constants so
 /// the compiler can address them directly in constant memory.
-__global__ void osvReframeKernel(const OSV_GRID_CONSTANT OsvRenderParams params,
-                                 const OSV_GRID_CONSTANT OsvPlanePair planes, const float* __restrict__ seam,
+__global__ void osvReframeKernel(const __grid_constant__ OsvRenderParams params,
+                                 const __grid_constant__ OsvPlanePair planes, const float* __restrict__ seam,
                                  const float* __restrict__ warp, const float* __restrict__ blendSeam,
                                  const float* __restrict__ photo, const float* __restrict__ seamLow,
                                  float* __restrict__ out, int outPitchFloats) {
@@ -41,8 +41,8 @@ __global__ void osvReframeKernel(const OSV_GRID_CONSTANT OsvRenderParams params,
 /// One thread per output pixel of the equirect reframe path.  The source is
 /// an already stitched RGBA panorama; the shared function does the letterbox,
 /// projection, rotation and bilinear lookup.
-__global__ void osvReframeEquirectKernel(const OSV_GRID_CONSTANT OsvReframeParams params,
-                                         const OSV_GRID_CONSTANT OsvRgbaSource src, const void* __restrict__ pixels,
+__global__ void osvReframeEquirectKernel(const __grid_constant__ OsvReframeParams params,
+                                         const __grid_constant__ OsvRgbaSource src, const void* __restrict__ pixels,
                                          float* __restrict__ out, int outPitchFloats) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -60,8 +60,8 @@ __global__ void osvReframeEquirectKernel(const OSV_GRID_CONSTANT OsvReframeParam
 
 /// [WP-SEAMTOOLS] Seam low band, stage 1: one thread per low-band texel,
 /// blockIdx.z = the lens.  The shared osvSeamLowDecimatePixel does the work.
-__global__ void osvSeamLowDecimateKernel(const OSV_GRID_CONSTANT OsvRenderParams params,
-                                         const OSV_GRID_CONSTANT OsvPlanePair planes, float* __restrict__ dst) {
+__global__ void osvSeamLowDecimateKernel(const __grid_constant__ OsvRenderParams params,
+                                         const __grid_constant__ OsvPlanePair planes, float* __restrict__ dst) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int lens = static_cast<int>(blockIdx.z);
@@ -73,7 +73,7 @@ __global__ void osvSeamLowDecimateKernel(const OSV_GRID_CONSTANT OsvRenderParams
 }
 
 /// [WP-SEAMTOOLS] Seam low band, stages 2 and 3: one separable blur pass.
-__global__ void osvSeamLowBlurKernel(const OSV_GRID_CONSTANT OsvRenderParams params, const float* __restrict__ src,
+__global__ void osvSeamLowBlurKernel(const __grid_constant__ OsvRenderParams params, const float* __restrict__ src,
                                      float* __restrict__ dst, int horizontal) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;

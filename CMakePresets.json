@@ -93,23 +93,6 @@
       }
     },
     {
-      "name": "windows-msvc-zluda-release",
-      "displayName": "Windows MSVC x64 Release — AMD via ZLUDA 3.9.x (PTX compute_75/86, Ninja)",
-      "inherits": "ninja-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "OSV_ENABLE_CUDA": "ON",
-        "OSV_CUDA_ZLUDA": "ON",
-        "OSV_ENABLE_HIP": "OFF",
-        "OSV_ENABLE_OPENCL": "ON",
-        "OSV_BUILD_TESTS": "OFF",
-        "OSV_BUILD_OFX": "OFF",
-        "CMAKE_CUDA_COMPILER": "$env{CUDA_PATH}/bin/nvcc.exe",
-        "CMAKE_CUDA_ARCHITECTURES": "75-virtual;86-virtual",
-        "CMAKE_CUDA_HOST_COMPILER": "cl"
-      }
-    },
-    {
       "name": "windows-msvc-hip-release",
       "displayName": "Windows MSVC x64 Release — Native AMD HIP (ROCm 6.4, gfx1032, Ninja)",
       "inherits": "ninja-base",
@@ -180,7 +163,6 @@
     { "name": "windows-msvc-premiere-debug",   "configurePreset": "windows-msvc-premiere-debug" },
     { "name": "windows-vs2022-cuda",       "configurePreset": "windows-vs2022-cuda", "configuration": "Release" },
     { "name": "ci-windows",                "configurePreset": "ci-windows" },
-    { "name": "windows-msvc-zluda-release", "configurePreset": "windows-msvc-zluda-release", "targets": [ "osvtool" ] },
     { "name": "windows-msvc-hip-release",   "configurePreset": "windows-msvc-hip-release",   "targets": [ "osvtool" ] },
     { "name": "macos-release",             "configurePreset": "macos-release" },
     { "name": "macos-debug",               "configurePreset": "macos-debug" },

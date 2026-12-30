@@ -13,16 +13,24 @@
 #include "osv/color/Cube.h"
 #include "osv/color/DlogM.h"
 #include "osv/core/Log.h"
+#include "osv/core/ThreadPool.h"
+#include "osv/geom/Blend.h"
 #include "osv/geom/KannalaBrandt5.h"
+#include "osv/geom/LensRig.h"
+#include "osv/geom/StreamScaling.h"
 #include "osv/geom/VirtualCamera.h"
+#include "osv/meta/CalibrationSelector.h"
 #include "osv/render/CpuRenderer.h"
+#include "osv/render/DisFlow.h"
 #include "osv/render/RenderParamsBuilder.h"
 #include "osv/render/SeamAnalysis.h"
+#include "osv/video/PlanarFrame.h"
 #if defined(OSV_HAVE_CUDA)
 #include "osv/render/CudaAnalysis.h"
 #include "osv/render/CudaRenderer.h"
 #endif
 #if defined(OSV_HAVE_HIP)
+#include "osv/render/FlareHip.h"
 #include "osv/render/HipAnalysis.h"
 #include "osv/render/HipRenderer.h"
 #endif
@@ -33,10 +41,13 @@
 #include "osv/render/MetalRenderer.h"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <random>
+#include <vector>
 
 namespace osvtool {
 
@@ -129,6 +140,298 @@ void checkMath() {
     std::filesystem::remove(lut, ec);
 }
 
+struct SyntheticFrame {
+    std::shared_ptr<std::vector<std::uint16_t>> storage;
+    video::PlanarFrame16 frame;
+};
+
+SyntheticFrame makeSyntheticLensFrame(std::uint32_t w, std::uint32_t h, int lensIndex) {
+    SyntheticFrame s;
+    const std::uint32_t cw = (w + 1) / 2;
+    const std::uint32_t ch = (h + 1) / 2;
+    const std::size_t lumaN = static_cast<std::size_t>(w) * h;
+    const std::size_t chromaN = static_cast<std::size_t>(cw) * ch;
+    s.storage = std::make_shared<std::vector<std::uint16_t>>(lumaN + 2 * chromaN);
+    std::uint16_t* yPlane = s.storage->data();
+    std::uint16_t* cbPlane = yPlane + lumaN;
+    std::uint16_t* crPlane = cbPlane + chromaN;
+
+    const float phase = lensIndex == 0 ? 0.0f : 1.1f;
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const float fy = static_cast<float>(y) / static_cast<float>(h);
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const float fx = static_cast<float>(x) / static_cast<float>(w);
+            const float v = 0.5f + 0.35f * std::sin(fx * 18.0f + phase) * std::cos(fy * 14.0f - phase);
+            const int code = std::clamp(static_cast<int>(std::lround(64.0f + v * 876.0f)), 64, 940);
+            yPlane[static_cast<std::size_t>(y) * w + x] = static_cast<std::uint16_t>(code);
+        }
+    }
+    for (std::uint32_t y = 0; y < ch; ++y) {
+        const float fy = static_cast<float>(y) / static_cast<float>(ch);
+        for (std::uint32_t x = 0; x < cw; ++x) {
+            const float fx = static_cast<float>(x) / static_cast<float>(cw);
+            const int cb = std::clamp(static_cast<int>(std::lround(512.0f + 160.0f * std::sin(fx * 10.0f + phase))),
+                                      64, 960);
+            const int cr = std::clamp(static_cast<int>(std::lround(512.0f + 160.0f * std::cos(fy * 10.0f - phase))),
+                                      64, 960);
+            cbPlane[static_cast<std::size_t>(y) * cw + x] = static_cast<std::uint16_t>(cb);
+            crPlane[static_cast<std::size_t>(y) * cw + x] = static_cast<std::uint16_t>(cr);
+        }
+    }
+
+    s.frame.width = w;
+    s.frame.height = h;
+    s.frame.chromaW = cw;
+    s.frame.chromaH = ch;
+    s.frame.plane = {yPlane, cbPlane, crPlane};
+    s.frame.strideElems = {w, cw, cw};
+    s.frame.bitDepth = 10;
+    s.frame.bitShift = 0;
+    s.frame.chromaInterleaved = false;
+    s.frame.narrowRange = true;
+    s.frame.owner = s.storage;
+    return s;
+}
+
+Result<geom::LensRig> makeSyntheticRig(int streamW) {
+    meta::CalibrationSet cal;
+    auto fill = [](meta::DewarpParams& d, float fx, float fy, float cx, float cy, const float k[5], float qw, float qx,
+                   float qy, float qz) {
+        d.fx = fx;
+        d.fy = fy;
+        d.cx = cx;
+        d.cy = cy;
+        for (int i = 0; i < 5; ++i) {
+            d.k[static_cast<std::size_t>(i)] = k[i];
+        }
+        d.width = 3840;
+        d.height = 3840;
+        d.camExtriQ.w = qw;
+        d.camExtriQ.x = qx;
+        d.camExtriQ.y = qy;
+        d.camExtriQ.z = qz;
+        d.camExtriQ.present = true;
+        for (int b = 1; b <= 11; ++b) {
+            d.present.set(static_cast<std::size_t>(b));
+        }
+        d.present.set(28);
+    };
+    const float ks[5] = {0.0667397f, -0.0128859f, 0.0103815f, -0.00677581f, 0.00098791f};
+    const float km[5] = {0.0613421f, -0.00480161f, 0.00444291f, -0.00452633f, 0.00066212f};
+    fill(cal.slave, 1043.8802f, 1043.6731f, 1917.0421f, 1919.1294f, ks, 0.0026615f, 0.0019091f, -0.7056412f, 0.7085618f);
+    fill(cal.master, 1043.0103f, 1042.9268f, 1908.8036f, 1918.7257f, km, 0.7036960f, 0.7103991f, -0.0046943f, -0.0110939f);
+    cal.sourceSlave = "synthetic";
+    cal.sourceMaster = "synthetic";
+    const double dfl = 829.3612 * (streamW / 3000.0);
+    OSV_TRY_ASSIGN(geom::StreamScaling scaling,
+                   geom::StreamScaling::derive(streamW, streamW, 3840, 3840, dfl, 1043.445, streamW / 3776.0, nullptr));
+    return geom::LensRig::build(cal, scaling, geom::FocalSource::DigitalFocalLength, dfl, geom::ExtrinsicConvention{});
+}
+
+void makeSyntheticDisBandPair(render::GrayImage& a, render::GrayImage& b) {
+    constexpr std::uint32_t kW = 256;
+    constexpr std::uint32_t kH = 64;
+    a.w = b.w = kW;
+    a.h = b.h = kH;
+    a.data.resize(static_cast<std::size_t>(kW) * kH);
+    b.data.resize(static_cast<std::size_t>(kW) * kH);
+    auto pattern = [](float x, float y) {
+        const float v = 0.5f + 0.22f * std::sin(x * 0.23f) * std::cos(y * 0.31f) +
+                        0.15f * std::cos((x + y) * 0.41f) + 0.10f * std::sin((x * 0.71f - y * 0.53f));
+        return std::clamp(v, 0.0f, 1.0f);
+    };
+    for (std::uint32_t y = 0; y < kH; ++y) {
+        for (std::uint32_t x = 0; x < kW; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(y) * kW + x;
+            a.data[idx] = pattern(static_cast<float>(x), static_cast<float>(y));
+            // Known 2-D shift (+2.0 px in x, +1.5 px in y).
+            b.data[idx] = pattern(static_cast<float>(x) - 2.0f, static_cast<float>(y) - 1.5f);
+        }
+    }
+}
+
+void compareDisFlowResult(const char* label, const render::BidirFlow& ref, const render::BidirFlow& gpu) {
+    if (!gpu.valid() || gpu.forward.w != ref.forward.w || gpu.forward.h != ref.forward.h) {
+        report(label, false, "invalid or mismatched flow dimensions");
+        return;
+    }
+    double maxDiff = 0.0;
+    std::size_t maskMismatches = 0;
+    const std::size_t n = ref.forward.u.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(ref.forward.u[i] - gpu.forward.u[i])));
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(ref.forward.v[i] - gpu.forward.v[i])));
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(ref.backward.u[i] - gpu.backward.u[i])));
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(ref.backward.v[i] - gpu.backward.v[i])));
+        if (ref.ok[i] != gpu.ok[i]) {
+            ++maskMismatches;
+        }
+    }
+    const bool pass = maxDiff < 1e-4 && maskMismatches == 0 && gpu.consistent > 0;
+    report(label, pass,
+           "maxDiff=" + std::to_string(maxDiff) + " px, consistent=" + std::to_string(gpu.consistent) + "/" +
+               std::to_string(n) + ", maskMismatches=" + std::to_string(maskMismatches));
+}
+
+void checkGpuBackends(const PipelineOptions& po, const render::RenderJob& job, const render::ImageRGBAf& ref,
+                      ThreadPool& pool) {
+    render::GrayImage bandA, bandB;
+    makeSyntheticDisBandPair(bandA, bandB);
+    render::DisFlowParams disParams;
+    auto cpuFlow = render::disFlowBidirectional(bandA, bandB, disParams, &pool);
+
+#if defined(OSV_HAVE_CUDA)
+    {
+        std::string reason;
+        if (render::CudaRenderer::available(&reason)) {
+            auto r = render::CudaRenderer::create(0);
+            if (r.ok()) {
+                auto img = r.value()->render(job);
+                if (img.ok()) {
+                    const auto stats = render::compareImages16(ref, img.value());
+                    report("cuda parity PSNR >= 60 dB", stats.psnrDb >= 60.0, std::to_string(stats.psnrDb) + " dB");
+                } else {
+                    report("cuda render", false, img.error().toString());
+                }
+            } else {
+                report("cuda create", false, r.error().toString());
+            }
+            std::string analysisReason;
+            const bool analysisOk = render::cudaAnalysesAvailable(&analysisReason);
+            report("cuda analysis kernels loadable", analysisOk,
+                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
+            if (analysisOk && cpuFlow.ok()) {
+                auto gpuFlow = render::cudaDisFlowBidirectional(bandA, bandB, disParams);
+                if (gpuFlow.ok()) {
+                    compareDisFlowResult("cuda DIS flow parity vs CPU", cpuFlow.value(), gpuFlow.value());
+                } else {
+                    report("cuda DIS flow parity vs CPU", false, gpuFlow.error().toString());
+                }
+            }
+        } else {
+            std::printf("[SKIP] cuda: %s\n", log::safe(reason).c_str());
+        }
+    }
+#endif
+#if defined(OSV_HAVE_HIP)
+    {
+        std::string reason;
+        if (render::HipRenderer::available(&reason)) {
+            auto r = render::HipRenderer::create(0);
+            if (r.ok()) {
+                auto img = r.value()->render(job);
+                if (img.ok()) {
+                    const auto stats = render::compareImages16(ref, img.value());
+                    report("hip parity PSNR >= 60 dB", stats.psnrDb >= 60.0,
+                           std::to_string(stats.psnrDb) + " dB (" + render::HipRenderer::deviceName(0) + ")");
+                } else {
+                    report("hip render", false, img.error().toString());
+                }
+            } else {
+                report("hip create", false, r.error().toString());
+            }
+            std::string analysisReason;
+            const bool analysisOk = render::hipAnalysesAvailable(&analysisReason);
+            report("hip analysis kernels loadable", analysisOk,
+                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
+            std::string flareReason;
+            const bool flareOk = render::hipFlareAvailable(&flareReason);
+            report("hip flare kernel loadable", flareOk, flareOk ? "ok" : flareReason);
+            if (analysisOk && cpuFlow.ok()) {
+                auto gpuFlow = render::hipDisFlowBidirectional(bandA, bandB, disParams);
+                if (gpuFlow.ok()) {
+                    compareDisFlowResult("hip DIS flow parity vs CPU", cpuFlow.value(), gpuFlow.value());
+                } else {
+                    report("hip DIS flow parity vs CPU", false, gpuFlow.error().toString());
+                }
+            }
+        } else {
+            std::printf("[SKIP] hip: %s\n", log::safe(reason).c_str());
+        }
+    }
+#endif
+#if defined(OSV_HAVE_OPENCL)
+    {
+        // Honour any `--cl-device` override before creating the OpenCL renderer.
+        render::OpenClRenderer::setPreferredDevice(po.clDevice);
+        std::string reason;
+        if (render::OpenClRenderer::available(&reason)) {
+            auto r = render::OpenClRenderer::create(0);
+            if (r.ok()) {
+                auto img = r.value()->render(job);
+                if (img.ok()) {
+                    const auto stats = render::compareImages16(ref, img.value());
+                    report("opencl parity PSNR >= 60 dB", stats.psnrDb >= 60.0,
+                           std::to_string(stats.psnrDb) + " dB (" + r.value()->activeDeviceName() + ")");
+                } else {
+                    report("opencl render", false, img.error().toString());
+                }
+            } else {
+                report("opencl create", false, r.error().toString());
+            }
+        } else {
+            std::printf("[SKIP] opencl: %s\n", log::safe(reason).c_str());
+        }
+    }
+#endif
+#if defined(OSV_HAVE_METAL)
+    {
+        std::string reason;
+        if (render::MetalRenderer::available(&reason)) {
+            auto r = render::MetalRenderer::create(0);
+            if (r.ok()) {
+                auto img = r.value()->render(job);
+                if (img.ok()) {
+                    const auto stats = render::compareImages16(ref, img.value());
+                    report("metal parity PSNR >= 60 dB", stats.psnrDb >= 60.0, std::to_string(stats.psnrDb) + " dB");
+                } else {
+                    report("metal render", false, img.error().toString());
+                }
+            } else {
+                report("metal create", false, r.error().toString());
+            }
+        } else {
+            std::printf("[SKIP] metal: %s\n", log::safe(reason).c_str());
+        }
+    }
+#endif
+}
+
+void checkSyntheticGpu(const PipelineOptions& po) {
+    constexpr int kStreamW = 512;
+    auto rig = makeSyntheticRig(kStreamW);
+    if (!rig.ok()) {
+        report("build synthetic rig", false, rig.error().toString());
+        return;
+    }
+    SyntheticFrame s0 = makeSyntheticLensFrame(kStreamW, kStreamW, 0);
+    SyntheticFrame s1 = makeSyntheticLensFrame(kStreamW, kStreamW, 1);
+    video::FramePair pair;
+    pair.lens[0] = s0.frame;
+    pair.lens[1] = s1.frame;
+
+    geom::VirtualCamera cam;
+    cam.projection = geom::Projection::Equirect;
+    cam.w = 640;
+    cam.h = 320;
+    const OsvColorParams color = color::makeColorParams(color::kDefaultDlogMFit, color::OutputTransfer::HLG, 0.0f);
+    geom::BlendParams blend;
+
+    auto job = render::RenderParamsBuilder().rig(rig.value()).camera(cam).color(color).blend(blend).build(pair);
+    if (!job.ok()) {
+        report("build synthetic render job", false, job.error().toString());
+        return;
+    }
+    ThreadPool pool(0);
+    render::CpuRenderer cpu(pool);
+    auto ref = cpu.render(job.value());
+    report("cpu synthetic render", ref.ok(), ref.ok() ? "640x320 equirect" : ref.error().toString());
+    if (!ref.ok()) {
+        return;
+    }
+    checkGpuBackends(po, job.value(), ref.value(), pool);
+}
+
 void checkClip(const PipelineOptions& po) {
     PipelineOptions opt = po;
     opt.device = "cpu";
@@ -171,102 +474,7 @@ void checkClip(const PipelineOptions& po) {
     if (!ref.ok()) {
         return;
     }
-#if defined(OSV_HAVE_CUDA)
-    {
-        std::string reason;
-        if (render::CudaRenderer::available(&reason)) {
-            auto r = render::CudaRenderer::create(0);
-            if (r.ok()) {
-                auto img = r.value()->render(job.value());
-                if (img.ok()) {
-                    const auto stats = render::compareImages16(ref.value(), img.value());
-                    report("cuda parity PSNR >= 60 dB", stats.psnrDb >= 60.0, std::to_string(stats.psnrDb) + " dB");
-                } else {
-                    report("cuda render", false, img.error().toString());
-                }
-            } else {
-                report("cuda create", false, r.error().toString());
-            }
-            std::string analysisReason;
-            const bool analysisOk = render::cudaAnalysesAvailable(&analysisReason);
-            report("cuda analysis kernels loadable", analysisOk,
-                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
-        } else {
-            std::printf("[SKIP] cuda: %s\n", log::safe(reason).c_str());
-        }
-    }
-#endif
-#if defined(OSV_HAVE_HIP)
-    {
-        std::string reason;
-        if (render::HipRenderer::available(&reason)) {
-            auto r = render::HipRenderer::create(0);
-            if (r.ok()) {
-                auto img = r.value()->render(job.value());
-                if (img.ok()) {
-                    const auto stats = render::compareImages16(ref.value(), img.value());
-                    report("hip parity PSNR >= 60 dB", stats.psnrDb >= 60.0,
-                           std::to_string(stats.psnrDb) + " dB (" + render::HipRenderer::deviceName(0) + ")");
-                } else {
-                    report("hip render", false, img.error().toString());
-                }
-            } else {
-                report("hip create", false, r.error().toString());
-            }
-            std::string analysisReason;
-            const bool analysisOk = render::hipAnalysesAvailable(&analysisReason);
-            report("hip analysis kernels loadable", analysisOk,
-                   analysisOk ? "ok (DIS flow + band shading)" : analysisReason);
-        } else {
-            std::printf("[SKIP] hip: %s\n", log::safe(reason).c_str());
-        }
-    }
-#endif
-#if defined(OSV_HAVE_OPENCL)
-    {
-        // Honour any `--cl-device` override before creating the OpenCL renderer.
-        render::OpenClRenderer::setPreferredDevice(po.clDevice);
-        std::string reason;
-        if (render::OpenClRenderer::available(&reason)) {
-            auto r = render::OpenClRenderer::create(0);
-            if (r.ok()) {
-                auto img = r.value()->render(job.value());
-                if (img.ok()) {
-                    const auto stats = render::compareImages16(ref.value(), img.value());
-                    report("opencl parity PSNR >= 60 dB", stats.psnrDb >= 60.0,
-                           std::to_string(stats.psnrDb) + " dB (" + r.value()->activeDeviceName() + ")");
-                } else {
-                    report("opencl render", false, img.error().toString());
-                }
-            } else {
-                report("opencl create", false, r.error().toString());
-            }
-        } else {
-            std::printf("[SKIP] opencl: %s\n", log::safe(reason).c_str());
-        }
-    }
-#endif
-#if defined(OSV_HAVE_METAL)
-    {
-        std::string reason;
-        if (render::MetalRenderer::available(&reason)) {
-            auto r = render::MetalRenderer::create(0);
-            if (r.ok()) {
-                auto img = r.value()->render(job.value());
-                if (img.ok()) {
-                    const auto stats = render::compareImages16(ref.value(), img.value());
-                    report("metal parity PSNR >= 60 dB", stats.psnrDb >= 60.0, std::to_string(stats.psnrDb) + " dB");
-                } else {
-                    report("metal render", false, img.error().toString());
-                }
-            } else {
-                report("metal create", false, r.error().toString());
-            }
-        } else {
-            std::printf("[SKIP] metal: %s\n", log::safe(reason).c_str());
-        }
-    }
-#endif
+    checkGpuBackends(po, job.value(), ref.value(), *P.pool);
 }
 
 int runSelfcheck(const SelfcheckOptions& o) {
@@ -274,6 +482,8 @@ int runSelfcheck(const SelfcheckOptions& o) {
     checkMath();
     if (o.haveFile) {
         checkClip(o.pipeline);
+    } else {
+        checkSyntheticGpu(o.pipeline);
     }
     std::printf("%s (%d failure%s)\n", g_failures == 0 ? "ALL CHECKS PASSED" : "CHECKS FAILED", g_failures,
                 g_failures == 1 ? "" : "s");

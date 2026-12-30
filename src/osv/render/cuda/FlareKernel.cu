@@ -32,8 +32,8 @@ constexpr unsigned kFlareBlockX = 32;
 constexpr unsigned kFlareBlockY = 8;
 
 /// One thread per working-image pixel.
-__global__ void osvFlareDownsampleKernel(const OSV_GRID_CONSTANT OsvPlane plane,
-                                         const OSV_GRID_CONSTANT OsvColorParams color, int factor, int outW,
+__global__ void osvFlareDownsampleKernel(const __grid_constant__ OsvPlane plane,
+                                         const __grid_constant__ OsvColorParams color, int factor, int outW,
                                          int outH, float* __restrict__ out) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
