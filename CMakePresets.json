@@ -108,6 +108,24 @@
       }
     },
     {
+      "name": "openosv-hip",
+      "displayName": "Side-by-side Release — AMD HIP only (build/openosv-hip)",
+      "inherits": "windows-msvc-hip-release",
+      "binaryDir": "${sourceDir}/build/openosv-hip"
+    },
+    {
+      "name": "openosv-cuda",
+      "displayName": "Side-by-side Release — NVIDIA CUDA only (build/openosv-cuda)",
+      "inherits": "windows-msvc-cuda-release",
+      "binaryDir": "${sourceDir}/build/openosv-cuda",
+      "cacheVariables": {
+        "OSV_ENABLE_CUDA": "ON",
+        "OSV_ENABLE_HIP": "OFF",
+        "OSV_BUILD_TESTS": "OFF",
+        "OSV_BUILD_OFX": "OFF"
+      }
+    },
+    {
       "name": "macos-base",
       "hidden": true,
       "generator": "Ninja",
@@ -164,6 +182,8 @@
     { "name": "windows-vs2022-cuda",       "configurePreset": "windows-vs2022-cuda", "configuration": "Release" },
     { "name": "ci-windows",                "configurePreset": "ci-windows" },
     { "name": "windows-msvc-hip-release",   "configurePreset": "windows-msvc-hip-release",   "targets": [ "osvtool" ] },
+    { "name": "openosv-hip",                "configurePreset": "openosv-hip",                "targets": [ "osvtool", "osvgui" ] },
+    { "name": "openosv-cuda",               "configurePreset": "openosv-cuda",               "targets": [ "osvtool", "osvgui" ] },
     { "name": "macos-release",             "configurePreset": "macos-release" },
     { "name": "macos-debug",               "configurePreset": "macos-debug" },
     { "name": "macos-premiere-release",    "configurePreset": "macos-premiere-release" },

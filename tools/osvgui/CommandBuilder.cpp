@@ -348,6 +348,14 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
         flag(s.flare ? "--flare" : "--no-flare");
     }
 
+    // ---- backend / hardware decode --------------------------------------------------------
+    if (s.device != "auto") {
+        option("--device", s.device);
+    }
+    if (s.hwAccel != "none") {
+        option("--hw", s.hwAccel);
+    }
+
     // ---- encoding (video outputs only) ------------------------------------------------------
     if (outputIsVideo(s)) {
         const std::string codec = effectiveCodec(s, caps);
@@ -380,6 +388,43 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
 
 std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const ToolCaps& caps, const fs::path& clip) {
     return buildRenderArgs(settings, caps, pathToUtf8(clip), pathToUtf8(outputPathFor(settings, clip)));
+}
+
+EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
+    EnvOverrides env;
+    if (!outputIsVideo(settings)) {
+        return env;
+    }
+    const std::string codec = effectiveCodec(settings, caps);
+    if (codec.find("nvenc") != std::string::npos) {
+        if (!settings.nvencExtra.empty()) {
+            env.emplace_back("OPENOSV_NVENC_EXTRA", settings.nvencExtra);
+        }
+    } else if (codec.find("amf") != std::string::npos) {
+        if (!settings.amfAdapter.empty()) {
+            env.emplace_back("OPENOSV_AMF_ADAPTER", settings.amfAdapter);
+        }
+        if (!settings.amfExtra.empty()) {
+            env.emplace_back("OPENOSV_AMF_EXTRA", settings.amfExtra);
+        }
+    }
+    return env;
+}
+
+std::string formatCommandWithEnv(const EnvOverrides& env, const std::vector<std::string>& argv, ShellStyle style) {
+    const std::string cmd = joinCommandLine(argv, style);
+    if (env.empty()) {
+        return cmd;
+    }
+    std::string prefix;
+    for (const auto& [key, val] : env) {
+        if (style == ShellStyle::Windows) {
+            prefix += "set \"" + key + "=" + val + "\" & ";
+        } else {
+            prefix += key + "=" + quotePosixArg(val) + " ";
+        }
+    }
+    return prefix + cmd;
 }
 
 // ===========================================================================
@@ -461,7 +506,7 @@ std::string batchCommandLine(const GuiSettings& settings, const ToolCaps& caps, 
     const std::vector<std::string> args =
         buildRenderArgs(settings, caps, std::string(kClipSentinel), std::string(kOutSentinel));
     argv.insert(argv.end(), args.begin(), args.end());
-    std::string command = joinCommandLine(argv, style);
+    std::string command = formatCommandWithEnv(buildRenderEnv(settings, caps), argv, style);
 
     if (style == ShellStyle::Windows) {
         // cmd.exe: %~nf is the clip's name, %~dpf its drive and folder

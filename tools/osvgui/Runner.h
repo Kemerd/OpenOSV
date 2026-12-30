@@ -25,9 +25,13 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace osvgui {
+
+/// Child-process environment variable overrides (KEY, VALUE).
+using EnvList = std::vector<std::pair<std::string, std::string>>;
 
 // ===========================================================================
 //  ChildProcess
@@ -44,8 +48,10 @@ public:
     ChildProcess& operator=(const ChildProcess&) = delete;
 
     /// Start `exe` (a full path) with `args` (UTF-8, not including the
-    /// executable).  False with `error` when it could not be started.
-    bool start(const std::filesystem::path& exe, const std::vector<std::string>& args, std::string* error) noexcept;
+    /// executable) and optional `envOverrides` merged into the inherited
+    /// environment.  False with `error` when it could not be started.
+    bool start(const std::filesystem::path& exe, const std::vector<std::string>& args, std::string* error,
+               const EnvList& envOverrides = {}) noexcept;
 
     /// Blocking read of the merged stdout / stderr.  Returns the byte count,
     /// 0 at the end of the stream (every writer gone), -1 on an error.
@@ -96,7 +102,8 @@ public:
 
     /// Start a run.  False with `error` when one is still in flight (call
     /// reset() after it finished) or the child could not be started.
-    bool start(const std::filesystem::path& exe, const std::vector<std::string>& args, std::string* error);
+    bool start(const std::filesystem::path& exe, const std::vector<std::string>& args, std::string* error,
+               const EnvList& envOverrides = {});
 
     /// Ask the running child (and its children) to end.
     void stop() noexcept;

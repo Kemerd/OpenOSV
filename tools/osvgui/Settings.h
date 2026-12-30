@@ -102,6 +102,32 @@ inline constexpr Choice kCodecs[] = {
     {"libx265", "CPU (x265)"},
 };
 
+/// Render GPU/CPU backend (`--device`).  "auto" leaves `--device` out.
+inline constexpr Choice kDevices[] = {
+    {"auto", "Auto"},
+    {"hip", "AMD HIP"},
+    {"cuda", "NVIDIA CUDA"},
+    {"opencl", "OpenCL"},
+    {"cpu", "CPU"},
+};
+
+/// Hardware video decode (`--hw`).  "none" leaves `--hw` out.
+inline constexpr Choice kHwAccels[] = {
+    {"none", "Software (CPU)"},
+    {"d3d11va", "D3D11VA (Windows GPU)"},
+    {"cuda", "NVDEC (CUDA)"},
+    {"auto", "Auto"},
+};
+
+/// Windows DXGI / D3D11 adapter index for AMD AMF (`OPENOSV_AMF_ADAPTER`).
+inline constexpr Choice kAmfAdapters[] = {
+    {"", "Default"},
+    {"0", "Adapter 0"},
+    {"1", "Adapter 1"},
+    {"2", "Adapter 2"},
+    {"3", "Adapter 3"},
+};
+
 /// Colour themes of the window itself.
 inline constexpr Choice kThemes[] = {{"dark", "Dark"}, {"light", "Light"}};
 
@@ -165,6 +191,9 @@ struct GuiSettings {
     int crf = 18;                   ///< Quality (-crf / -cq), 0..51, lower is better.
     bool audio = true;              ///< Copy the clip's audio into the video.
     bool sphericalMetadata = true;  ///< Tag equirect video as 360 (when osvtool supports it).
+    std::string nvencExtra;         ///< Optional OPENOSV_NVENC_EXTRA flags for NVENC.
+    std::string amfExtra;           ///< Optional OPENOSV_AMF_EXTRA flags for AMF.
+    std::string amfAdapter;         ///< Optional Windows OPENOSV_AMF_ADAPTER (kAmfAdapters).
 
     // ---- destination ------------------------------------------------------------------------
     std::string outputFolder;  ///< UTF-8; empty = next to each clip.
@@ -173,8 +202,10 @@ struct GuiSettings {
     bool skipExisting = false;  ///< Leave clips whose output already exists.
 
     // ---- tools --------------------------------------------------------------------------------
-    std::string ffmpegPath;  ///< UTF-8; empty = found on PATH.
-    std::string extraArgs;   ///< Appended to every command, verbatim.
+    std::string device = "auto";   ///< kDevices (--device)
+    std::string hwAccel = "none";  ///< kHwAccels (--hw)
+    std::string ffmpegPath;        ///< UTF-8; empty = found on PATH.
+    std::string extraArgs;         ///< Appended to every command, verbatim.
 
     // ---- the window ---------------------------------------------------------------------------
     std::string theme = "dark";  ///< kThemes

@@ -102,6 +102,25 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
                 r.notes.push_back(std::string("360 metadata option: ") +
                                   (r.caps.sphericalMetadata ? "available" : "not in this osvtool"));
             }
+            const CaptureResult ver = runCapture(r.osvtool, {"--version"}, kHelpTimeoutMs);
+            if (ver.started && !ver.timedOut && ver.exitCode == 0) {
+                r.caps.probedBackends = true;
+                r.caps.hasCuda = ver.output.find("render_cuda") != std::string::npos;
+                r.caps.hasHip = ver.output.find("render_hip") != std::string::npos;
+                r.caps.hasOpenCl = ver.output.find("render_opencl") != std::string::npos;
+                std::string backends;
+                if (r.caps.hasCuda) {
+                    backends += "cuda ";
+                }
+                if (r.caps.hasHip) {
+                    backends += "hip ";
+                }
+                if (r.caps.hasOpenCl) {
+                    backends += "opencl ";
+                }
+                backends += "cpu";
+                r.notes.push_back("Render backends in osvtool: " + backends);
+            }
         }
 
         // ---- 3. ffmpeg --------------------------------------------------------------------------

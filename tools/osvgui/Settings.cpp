@@ -217,6 +217,9 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kLooks, s.look, "dji");
         keepChoice(kStabs, s.stab, "smooth-horizon");
         keepChoice(kCodecs, s.codec, "auto");
+        keepChoice(kDevices, s.device, "auto");
+        keepChoice(kHwAccels, s.hwAccel, "none");
+        keepChoice(kAmfAdapters, s.amfAdapter, "");
         keepChoice(kThemes, s.theme, "dark");
 
         // ---- numbers in the ranges osvtool and the sliders accept ----------------
@@ -234,6 +237,8 @@ void sanitise(GuiSettings& s) noexcept {
         cleanText(s.reframePattern, 255);
         cleanText(s.ffmpegPath);
         cleanText(s.extraArgs);
+        cleanText(s.nvencExtra);
+        cleanText(s.amfExtra);
         cleanText(s.lastCommandLine, 64 * 1024);
         cleanText(s.encoderCache.ffmpegPath);
         cleanText(s.encoderCache.codec, 64);
@@ -291,6 +296,9 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["crf"] = s.crf;
         encoding["audio"] = s.audio;
         encoding["sphericalMetadata"] = s.sphericalMetadata;
+        encoding["nvencExtra"] = s.nvencExtra;
+        encoding["amfExtra"] = s.amfExtra;
+        encoding["amfAdapter"] = s.amfAdapter;
 
         Json& destination = root["destination"];
         destination["folder"] = s.outputFolder;
@@ -299,6 +307,8 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         destination["skipExisting"] = s.skipExisting;
 
         Json& tools = root["tools"];
+        tools["device"] = s.device;
+        tools["hwAccel"] = s.hwAccel;
         tools["ffmpeg"] = s.ffmpegPath;
         tools["extraArgs"] = s.extraArgs;
 
@@ -368,6 +378,9 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readInt(*e, "crf", out.crf);
             readBool(*e, "audio", out.audio);
             readBool(*e, "sphericalMetadata", out.sphericalMetadata);
+            readString(*e, "nvencExtra", out.nvencExtra);
+            readString(*e, "amfExtra", out.amfExtra);
+            readString(*e, "amfAdapter", out.amfAdapter);
         }
         if (const Json* d = section(root, "destination")) {
             readString(*d, "folder", out.outputFolder);
@@ -376,6 +389,8 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readBool(*d, "skipExisting", out.skipExisting);
         }
         if (const Json* t = section(root, "tools")) {
+            readString(*t, "device", out.device);
+            readString(*t, "hwAccel", out.hwAccel);
             readString(*t, "ffmpeg", out.ffmpegPath);
             readString(*t, "extraArgs", out.extraArgs);
         }

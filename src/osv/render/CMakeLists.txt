@@ -126,7 +126,10 @@ if(OSV_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipKernel.hip")
   file(GLOB OSV_RENDER_HIP_HOST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/*.cpp")
   add_library(osv_render_hip STATIC ${OSV_RENDER_HIP_HOST_SOURCES} ${OSV_RENDER_HIP_OBJECTS})
   add_library(osv::render_hip ALIAS osv_render_hip)
-  target_link_libraries(osv_render_hip PUBLIC osv_render_cpu osv_hip_host)
+  # Keep ROCm headers and __HIP_PLATFORM_AMD__ private to osv_render_hip so
+  # public headers (HipRenderer.h / HipAnalysis.h / FlareHip.h) stay SDK-free
+  # and never collide with CUDA headers or macros in downstream targets.
+  target_link_libraries(osv_render_hip PUBLIC osv_render_cpu PRIVATE osv_hip_host)
   target_compile_definitions(osv_render_hip PUBLIC OSV_HAVE_HIP=1)
   set_target_properties(osv_render_hip PROPERTIES FOLDER "osv")
 endif()

@@ -279,57 +279,49 @@ private:
     return color::inputEncodingForColorMode(mode);
 }
 
-/// Switch the GPU analyses on for this process, once.
-///
-/// installCudaAnalyses() plugs two things into the library: GPU band shading
-/// for frames that live on the device (the direct path's frames - without it
-/// the seam search, gain match and parallax measurement refuse them), and the
-/// CUDA port of the classical flow solver behind "Auto".  The port produces
-/// the SAME field as the CPU solver bit for bit (tests/unit/
-/// test_disflow_cuda.cpp compares them with ==) in ~0.8 ms instead of ~16 ms,
-/// so the equirect path gets faster and not different.  A machine without a
-/// usable CUDA device simply stays on the CPU, which is logged once.
-void ensureGpuAnalyses() noexcept {
-#if defined(OSV_HAVE_CUDA) || defined(OSV_HAVE_HIP)
+/// Switch the CUDA GPU analyses on for this process, once.
+/// Never touches AMD HIP so an explicit CUDA session cannot initialise an
+/// AMD iGPU HIP context on hybrid laptops.
+void ensureCudaAnalyses() noexcept {
+#if defined(OSV_HAVE_CUDA)
     try {
         static std::once_flag once;
         std::call_once(once, [] {
-            bool installedAny = false;
-#if defined(OSV_HAVE_CUDA)
             const Status installed = render::installCudaAnalyses();
             if (installed.ok()) {
-                installedAny = true;
                 PluginLog::info("analyses: CUDA GPU band shading and GPU flow installed (bit-identical to CPU)");
             } else {
-                PluginLog::info("analyses: CUDA unavailable ({})", installed.error().message);
+                PluginLog::info("analyses: CUDA unavailable ({}); staying on the CPU", installed.error().message);
             }
             const Status flare = render::installCudaFlareSampler();
             if (!flare.ok()) {
                 PluginLog::info("flare: no CUDA GPU sampler ({})", flare.error().message);
             }
+        });
+    } catch (...) {
+    }
 #endif
+}
+
+/// Switch the AMD HIP GPU analyses on for this process, once.
+/// Never touches CUDA so an explicit HIP session stays isolated to AMD HIP.
+void ensureHipAnalyses() noexcept {
 #if defined(OSV_HAVE_HIP)
-            if (!installedAny) {
-                const Status hipInstalled = render::installHipAnalyses();
-                if (hipInstalled.ok()) {
-                    installedAny = true;
-                    PluginLog::info("analyses: AMD HIP GPU band shading and GPU flow installed (bit-identical to CPU)");
-                } else {
-                    PluginLog::info("analyses: AMD HIP unavailable ({})", hipInstalled.error().message);
-                }
-                const Status hipFlare = render::installHipFlareSampler();
-                if (!hipFlare.ok()) {
-                    PluginLog::info("flare: no AMD HIP GPU sampler ({})", hipFlare.error().message);
-                }
+    try {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            const Status hipInstalled = render::installHipAnalyses();
+            if (hipInstalled.ok()) {
+                PluginLog::info("analyses: AMD HIP GPU band shading and GPU flow installed (bit-identical to CPU)");
+            } else {
+                PluginLog::info("analyses: AMD HIP unavailable ({}); staying on the CPU", hipInstalled.error().message);
             }
-#endif
-            if (!installedAny) {
-                PluginLog::info("analyses: staying on the CPU");
+            const Status hipFlare = render::installHipFlareSampler();
+            if (!hipFlare.ok()) {
+                PluginLog::info("flare: no AMD HIP GPU sampler ({})", hipFlare.error().message);
             }
         });
     } catch (...) {
-        // std::call_once only rethrows what the callable throws; this keeps
-        // a noexcept function honest on a path reached from a C boundary.
     }
 #endif
 }
@@ -4392,7 +4384,7 @@ Result<ImporterInstance::DirectFrame> ImporterInstance::directFrame(std::uint32_
         return Error{ErrorCode::InvalidArgument,
                      "directFrame: unknown output transfer " + std::to_string(outputTransfer)};
     }
-    ensureGpuAnalyses();
+    ensureCudaAnalyses();
     if (!m_colorBuilt) {
         rebuildColor();
     }
@@ -4561,9 +4553,12 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
         return Error{ErrorCode::Internal, "HostContext returned an empty renderer lease"};
     }
     m_rendererName = renderer.backend;
-    // A CUDA or HIP renderer means a usable GPU: let the analyses use it too.
-    if (renderer.backend == "cuda" || renderer.backend == "hip") {
-        ensureGpuAnalyses();
+    // Install analyses strictly for the active GPU backend so CUDA and HIP
+    // never cross-contaminate on hybrid laptops.
+    if (renderer.backend == "cuda") {
+        ensureCudaAnalyses();
+    } else if (renderer.backend == "hip") {
+        ensureHipAnalyses();
     }
 
     // ---- decode ------------------------------------------------------------
@@ -4843,7 +4838,12 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
     // ---- the renderer: the GPU path exists only for the CUDA backend -------
     // Asked for on every frame, exactly as renderFrame asks, so a prefs change
     // to CPU or OpenCL takes effect at once (the host path then serves it).
-    auto lease = HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()));
+    if (!m_renderDeviceOverride.empty() && m_renderDeviceOverride != "cuda") {
+        return false;
+    }
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
     if (!lease.ok()) {
         return false;  // renderFrame reports the same failure with its own message
     }
@@ -4862,7 +4862,7 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
     // path's stitch matches the effect's direct path (which shades the same
     // way) rather than the host path to the last bit - see
     // test_importer_bitdepth.cpp for the measured difference.
-    ensureGpuAnalyses();
+    ensureCudaAnalyses();
     // The same lazily built state renderFrame() makes sure of: a clip whose
     // first request carried no prefs has neither yet.
     if (!m_colorBuilt) {
@@ -5043,7 +5043,12 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
     // ---- the renderer: this path exists only for the CUDA backend -------------
     // Asked for on every frame, exactly as renderFrame() asks, so a Source
     // Settings change to CPU or OpenCL takes effect at once.
-    auto lease = HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()));
+    if (!m_renderDeviceOverride.empty() && m_renderDeviceOverride != "cuda") {
+        return notMine("the clip renders on the " + m_renderDeviceOverride + " renderer");
+    }
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
     if (!lease.ok()) {
         return notMine("no renderer for the clip (" + lease.error().message + ")");
     }
@@ -5061,7 +5066,7 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
     m_rendererName = renderer.backend;
     // The same lazily built state renderFrame() makes sure of, and the GPU
     // analyses a CUDA renderer switches on there too.
-    ensureGpuAnalyses();
+    ensureCudaAnalyses();
     if (!m_colorBuilt) {
         rebuildColor();
     }

@@ -698,14 +698,15 @@ void App::startNextClip() {
     // ---- start osvtool ---------------------------------------------------------------------------
     const std::vector<std::string> args =
         buildRenderArgs(m_batch.settings, m_batch.caps, pathToUtf8(next->path), pathToUtf8(output));
+    const EnvOverrides env = buildRenderEnv(m_batch.settings, m_batch.caps);
     std::vector<std::string> argv{pathToUtf8(m_batch.osvtool)};
     argv.insert(argv.end(), args.begin(), args.end());
     appendLog(next->name, kLogHeading);
-    appendLog(joinCommandLine(argv, nativeShellStyle()), kLogNote);
+    appendLog(formatCommandWithEnv(env, argv, nativeShellStyle()), kLogNote);
 
     m_batch.outputExisted = fs::exists(output, ec);
     std::string error;
-    if (!m_runner.start(m_batch.osvtool, args, &error)) {
+    if (!m_runner.start(m_batch.osvtool, args, &error, env)) {
         next->status = ClipStatus::Failed;
         next->message = error;
         ++m_batch.finished;
@@ -848,7 +849,7 @@ std::string App::previewCommand() const {
                                                                     outputFileName(m_settings, fs::path("CLIP.OSV")))
                                                   : buildRenderArgs(m_settings, m_tools.caps, clip);
         argv.insert(argv.end(), args.begin(), args.end());
-        return joinCommandLine(argv, nativeShellStyle());
+        return formatCommandWithEnv(buildRenderEnv(m_settings, m_tools.caps), argv, nativeShellStyle());
     } catch (...) {
         return {};
     }
@@ -1596,6 +1597,67 @@ void App::drawEncodingCard(float) {
     }
     ui::caption("Lower is better and bigger. 18 looks like the source.");
 
+    // ---- codec-specific FFmpeg tuning (passed via env vars, no cmd.exe quoting) -------------------
+    const std::string activeCodec = effectiveCodec(s, m_tools.caps);
+    if (activeCodec.find("amf") != std::string::npos) {
+        ui::hairline();
+#if defined(_WIN32)
+        const float aw = ui::rowLabel("AMF adapter", on);
+        ImGui::BeginDisabled(!on);
+        if (ui::beginCombo("##amfAdapter", choiceLabel(kAmfAdapters, s.amfAdapter), aw, on)) {
+            for (const Choice& c : kAmfAdapters) {
+                const bool selected = s.amfAdapter == c.token;
+                if (ImGui::Selectable(c.label, selected)) {
+                    s.amfAdapter = c.token;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ui::caption("DXGI/D3D11 adapter index (OPENOSV_AMF_ADAPTER). Falls back to default if unsupported.");
+#endif
+        const float fw = ui::rowLabel("AMF extra", on);
+        ImGui::SetNextItemWidth(fw);
+        ImGui::BeginDisabled(!on);
+        ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+        ImGui::InputTextWithHint("##amfExtra", "-quality quality -vbaq true -g 60 -bf 0", &s.amfExtra);
+        ImGui::PopFont();
+        ImGui::EndDisabled();
+        if (ui::button("Quality preset", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+            s.amfExtra = "-quality quality -vbaq true -g 60 -bf 0";
+        }
+        if (!s.amfExtra.empty()) {
+            ImGui::SameLine();
+            if (ui::button("Clear", ui::Icon::None, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.amfExtra.clear();
+            }
+        }
+        ui::caption("OPENOSV_AMF_EXTRA tokens appended before output path.");
+    } else if (activeCodec.find("nvenc") != std::string::npos) {
+        ui::hairline();
+        const float nw = ui::rowLabel("NVENC extra", on);
+        ImGui::SetNextItemWidth(nw);
+        ImGui::BeginDisabled(!on);
+        ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+        ImGui::InputTextWithHint("##nvencExtra", "-multipass qres -rc-lookahead 16", &s.nvencExtra);
+        ImGui::PopFont();
+        ImGui::EndDisabled();
+        if (ui::button("Faster (qres / 16)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+            s.nvencExtra = "-multipass qres -rc-lookahead 16";
+        }
+        if (!s.nvencExtra.empty()) {
+            ImGui::SameLine();
+            if (ui::button("Built-in HQ", ui::Icon::None, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.nvencExtra.clear();
+            }
+        }
+        ui::caption("Built-in: -preset p7 -tune hq -multipass fullres -rc-lookahead 32 -spatial-aq 1 -aq-strength 8 -g 100 -bf 2");
+    }
+
+    ui::hairline();
     ui::toggleRow("Keep audio", &s.audio, on);
     // The 360 tag: only for an equirect video, only when osvtool has it.
     if (s.mode == "equirect" && m_tools.caps.sphericalMetadata) {
@@ -1686,6 +1748,69 @@ void App::drawAdvancedCard(float) {
     }
 
     ui::beginCard("##advancedCard");
+    // ---- render backend & hardware decode --------------------------------------------------------------
+    const auto deviceSupported = [&](std::string_view token) -> bool {
+        if (!m_haveTools || !m_tools.caps.probedBackends) {
+            return true;
+        }
+        if (token == "cuda") {
+            return m_tools.caps.hasCuda;
+        }
+        if (token == "hip") {
+            return m_tools.caps.hasHip;
+        }
+        if (token == "opencl") {
+            return m_tools.caps.hasOpenCl;
+        }
+        return true;
+    };
+    const float dw = ui::rowLabel("Render device", editable);
+    ImGui::BeginDisabled(!editable);
+    if (ui::beginCombo("##renderDevice", choiceLabel(kDevices, s.device), dw, editable)) {
+        for (const Choice& c : kDevices) {
+            const bool selected = s.device == c.token;
+            const bool supported = deviceSupported(c.token);
+            std::string label = c.label;
+            if (!supported) {
+                label += "  (not in this osvtool)";
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, supported ? p.text : p.text3);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                s.device = c.token;
+            }
+            ImGui::PopStyleColor();
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (!deviceSupported(s.device)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, p.warning);
+        ImGui::TextWrapped("This osvtool build does not include %s; rendering will fail fast instead of falling back.",
+                           choiceLabel(kDevices, s.device));
+        ImGui::PopStyleColor();
+    }
+
+    const float hwW = ui::rowLabel("HW decode", editable);
+    ImGui::BeginDisabled(!editable);
+    if (ui::beginCombo("##hwDecode", choiceLabel(kHwAccels, s.hwAccel), hwW, editable)) {
+        for (const Choice& c : kHwAccels) {
+            const bool selected = s.hwAccel == c.token;
+            if (ImGui::Selectable(c.label, selected)) {
+                s.hwAccel = c.token;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    ui::caption("Use AMD HIP + D3D11VA on Radeon RX 6700S; Auto lets osvtool choose.");
+    ui::hairline();
+
     // ---- FFmpeg ----------------------------------------------------------------------------------------
     std::string where;
     if (!m_haveTools) {

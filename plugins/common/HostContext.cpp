@@ -95,9 +95,10 @@ const char* HostContext::preferenceName(RenderDevicePreference pref) noexcept {
     // Metal on macOS, so a project moved between the two keeps meaning
     // "render on the GPU" (the Source Settings popup names it accordingly).
     case RenderDevicePreference::Cuda: return "metal";
-#elif defined(OSV_HAVE_HIP) && !defined(OSV_HAVE_CUDA)
-    case RenderDevicePreference::Cuda: return "hip";
 #else
+    // Never silently rewrite an explicit CUDA request to HIP: on hybrid
+    // laptops (e.g. NVIDIA dGPU + AMD 780M iGPU) that would initialise an
+    // unintended HIP context instead of failing fast.
     case RenderDevicePreference::Cuda: return "cuda";
 #endif
     case RenderDevicePreference::OpenCl: return "opencl";

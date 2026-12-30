@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace osvgui {
@@ -40,6 +41,11 @@ struct ToolCaps {
     /// `osvtool render --help` mentions spherical-metadata: the 360 tag
     /// option exists (--no-spherical-metadata switches it off).
     bool sphericalMetadata = false;
+    /// Backends reported by `osvtool --version`'s `modules : ...` line.
+    bool probedBackends = false;
+    bool hasCuda = false;
+    bool hasHip = false;
+    bool hasOpenCl = false;
     /// The encoder the probe found working with this ffmpeg ("" = unknown:
     /// --codec is then left to osvtool's default).
     std::string autoCodec;
@@ -114,6 +120,20 @@ enum class ShellStyle {
 /// One argument quoted for a POSIX shell: unchanged when it holds only
 /// safe characters, else in single quotes ('\'' for a quote inside).
 [[nodiscard]] std::string quotePosixArg(std::string_view arg);
+
+/// Environment variable overrides (KEY, VALUE) applied to the child osvtool
+/// process for codec-specific FFmpeg tuning (OPENOSV_NVENC_EXTRA,
+/// OPENOSV_AMF_EXTRA, OPENOSV_AMF_ADAPTER).
+using EnvOverrides = std::vector<std::pair<std::string, std::string>>;
+
+/// The environment overrides active for `settings` and `caps` (empty when
+/// using all built-in defaults or writing stills).
+[[nodiscard]] EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps);
+
+/// `argv` (executable first) as one command line in `style`, prefixed with
+/// any `env` assignments so pasting into a terminal reproduces the exact run.
+[[nodiscard]] std::string formatCommandWithEnv(const EnvOverrides& env, const std::vector<std::string>& argv,
+                                               ShellStyle style);
 
 /// `argv` (executable first) as one command line in `style`.
 [[nodiscard]] std::string joinCommandLine(const std::vector<std::string>& argv, ShellStyle style);

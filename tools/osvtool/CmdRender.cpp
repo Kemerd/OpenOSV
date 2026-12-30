@@ -54,9 +54,11 @@
 #include "osv/render/ParallaxWarp.h"
 #if defined(OSV_HAVE_CUDA)
 #include "osv/render/CudaAnalysis.h"
+#include "osv/render/CudaRenderer.h"
 #endif
 #if defined(OSV_HAVE_HIP)
 #include "osv/render/HipAnalysis.h"
+#include "osv/render/HipRenderer.h"
 #endif
 #include "osv/render/PhotoSeam.h"
 #include "osv/render/SeamCarve.h"
@@ -981,17 +983,19 @@ int runRender(const RenderOptions& o) {
         return kExitUsage;
     }
     // Only a parallax render runs a flow solver, so only then is the choice
-    // worth a line; a plain stitch would mislead with it.
+    // worth a line; a plain stitch would mislead with it.  Gate Auto strictly
+    // by the active render backend so --device cuda never initialises HIP (or
+    // vice versa) on hybrid laptops.
     if (o.parallax) {
         if (parallaxBackend != render::FlowBackendKind::Classical) {
 #if defined(OSV_HAVE_CUDA)
-            if (parallaxBackend == render::FlowBackendKind::Auto ||
+            if ((parallaxBackend == render::FlowBackendKind::Auto && P.rendererName == "cuda") ||
                 parallaxBackend == render::FlowBackendKind::ClassicalCuda) {
                 (void)render::installCudaAnalyses();
             }
 #endif
 #if defined(OSV_HAVE_HIP)
-            if ((parallaxBackend == render::FlowBackendKind::Auto && render::cudaFlowBackendFactory() == nullptr) ||
+            if ((parallaxBackend == render::FlowBackendKind::Auto && P.rendererName == "hip") ||
                 parallaxBackend == render::FlowBackendKind::ClassicalHip) {
                 (void)render::installHipAnalyses();
             }
@@ -1774,10 +1778,53 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     // point decides the one thing the command line may leave to it: an SDR
     // recording keeps the Rec.709 output it starts with unless --color says
     // otherwise.
+    // Fail fast on explicit --device cuda / --device hip before opening the
+    // clip or touching any other GPU backend (prevents hybrid-laptop fallback
+    // onto an AMD iGPU HIP context when --device cuda is requested).
+    std::string explicitDevice;
+    if (sub.count("--device") > 0) {
+        explicitDevice = o.pipeline.device;
+        std::transform(explicitDevice.begin(), explicitDevice.end(), explicitDevice.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (explicitDevice == "cuda") {
+#if defined(OSV_HAVE_CUDA)
+            std::string reason;
+            if (!render::CudaRenderer::available(&reason)) {
+                std::fprintf(stderr,
+                             "error: --device cuda requested, but CUDA is unavailable (%s); refusing to fall back to "
+                             "another GPU backend\n",
+                             log::safe(reason).c_str());
+                return kExitRuntime;
+            }
+#else
+            std::fprintf(stderr,
+                         "error: --device cuda requested, but this build has no CUDA backend (OSV_ENABLE_CUDA=OFF); "
+                         "refusing to fall back to HIP/OpenCL\n");
+            return kExitRuntime;
+#endif
+        } else if (explicitDevice == "hip") {
+#if defined(OSV_HAVE_HIP)
+            std::string reason;
+            if (!render::HipRenderer::available(&reason)) {
+                std::fprintf(stderr,
+                             "error: --device hip requested, but AMD HIP is unavailable (%s); refusing to fall back "
+                             "to another GPU backend\n",
+                             log::safe(reason).c_str());
+                return kExitRuntime;
+            }
+#else
+            std::fprintf(stderr,
+                         "error: --device hip requested, but this build has no AMD HIP backend (OSV_ENABLE_HIP=OFF); "
+                         "refusing to fall back to CUDA/OpenCL\n");
+            return kExitRuntime;
+#endif
+        }
+    }
+
     auto clip = std::make_unique<pr::ImporterInstance>(o.pipeline.input);
     clip->setEngineOwned(true);
-    if (sub.count("--device") > 0 && o.pipeline.device == "hip") {
-        clip->setRenderDeviceOverride("hip");
+    if (explicitDevice == "cuda" || explicitDevice == "hip") {
+        clip->setRenderDeviceOverride(explicitDevice);
     }
     clip->seedStartingPrefs(prefs, std::string());
     const Status opened = clip->open();
