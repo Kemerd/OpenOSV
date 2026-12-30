@@ -1552,16 +1552,36 @@ int enginePrefs(const RenderOptions& o, const CLI::App& sub, premiere::PrefsBlob
         }
         out.setCalibrationChoice(static_cast<pr::PrefsCalibrationChoice>(index));
     }
+#if defined(OSV_HAVE_CUDA)
+    render::CudaRenderer::setPreferredDevice(o.pipeline.gpu);
+#endif
+#if defined(OSV_HAVE_HIP)
+    render::HipRenderer::setPreferredDevice(o.pipeline.gpu);
+#endif
 #if defined(OSV_HAVE_OPENCL)
-    // Apply any explicit OpenCL device selector (`--cl-device`) before the host context probes OpenCL.
-    render::OpenClRenderer::setPreferredDevice(o.pipeline.clDevice);
+    // Apply any explicit OpenCL device selector (`--cl-device` wins over `--gpu`).
+    render::OpenClRenderer::setPreferredDevice(!o.pipeline.clDevice.empty() ? o.pipeline.clDevice : o.pipeline.gpu);
 #endif
     if (given("--device")) {
-        // Also accept `--device opencl:<index|name>` as a shorthand for `--device opencl --cl-device <index|name>`.
+        // Also accept `--device cuda:<index|name>`, `hip:<index|name>`, and `opencl:<index|name>`.
         std::string devToken = o.pipeline.device;
-        if (devToken.size() > 7 && devToken.rfind("opencl:", 0) == 0) {
+        if (devToken.size() > 5 && devToken.rfind("cuda:", 0) == 0) {
+#if defined(OSV_HAVE_CUDA)
+            if (!given("--gpu")) {
+                render::CudaRenderer::setPreferredDevice(devToken.substr(5));
+            }
+#endif
+            devToken = "cuda";
+        } else if (devToken.size() > 4 && devToken.rfind("hip:", 0) == 0) {
+#if defined(OSV_HAVE_HIP)
+            if (!given("--gpu")) {
+                render::HipRenderer::setPreferredDevice(devToken.substr(4));
+            }
+#endif
+            devToken = "hip";
+        } else if (devToken.size() > 7 && devToken.rfind("opencl:", 0) == 0) {
 #if defined(OSV_HAVE_OPENCL)
-            if (!given("--cl-device")) {
+            if (!given("--cl-device") && !given("--gpu")) {
                 render::OpenClRenderer::setPreferredDevice(devToken.substr(7));
             }
 #endif
@@ -1786,6 +1806,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         explicitDevice = o.pipeline.device;
         std::transform(explicitDevice.begin(), explicitDevice.end(), explicitDevice.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (explicitDevice.rfind("cuda:", 0) == 0) {
+            explicitDevice = "cuda";
+        } else if (explicitDevice.rfind("hip:", 0) == 0) {
+            explicitDevice = "hip";
+        } else if (explicitDevice.rfind("opencl:", 0) == 0) {
+            explicitDevice = "opencl";
+        }
         if (explicitDevice == "cuda") {
 #if defined(OSV_HAVE_CUDA)
             std::string reason;
@@ -1795,6 +1822,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                              "another GPU backend\n",
                              log::safe(reason).c_str());
                 return kExitRuntime;
+            }
+            if (const std::string gpuSel = render::CudaRenderer::preferredDevice(); !gpuSel.empty()) {
+                auto resolved = render::CudaRenderer::resolveDeviceSelector(gpuSel);
+                if (!resolved.ok()) {
+                    std::fprintf(stderr, "error: %s\n", log::safe(resolved.error().message).c_str());
+                    return kExitUsage;
+                }
             }
 #else
             std::fprintf(stderr,
@@ -1811,6 +1845,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                              "to another GPU backend\n",
                              log::safe(reason).c_str());
                 return kExitRuntime;
+            }
+            if (const std::string gpuSel = render::HipRenderer::preferredDevice(); !gpuSel.empty()) {
+                auto resolved = render::HipRenderer::resolveDeviceSelector(gpuSel);
+                if (!resolved.ok()) {
+                    std::fprintf(stderr, "error: %s\n", log::safe(resolved.error().message).c_str());
+                    return kExitUsage;
+                }
             }
 #else
             std::fprintf(stderr,

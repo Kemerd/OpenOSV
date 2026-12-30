@@ -14,15 +14,65 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 namespace osv::render {
 
 namespace {
 
 using hip::OsvHipPlanePair;
+
+std::mutex& preferredDeviceMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::string& preferredDeviceStorage() {
+    static std::string s;
+    return s;
+}
+
+std::string toLowerAscii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string trimAscii(std::string_view s) {
+    const std::size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+int autoPreferredHipIndex(int count) {
+    if (count <= 1) {
+        return 0;
+    }
+    int best = 0;
+    bool bestDiscrete = false;
+    std::size_t bestMem = 0;
+    for (int i = 0; i < count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            continue;
+        }
+        const bool discrete = (prop.integrated == 0);
+        if (i == 0 || (discrete && !bestDiscrete) || (discrete == bestDiscrete && prop.totalGlobalMem > bestMem)) {
+            best = i;
+            bestDiscrete = discrete;
+            bestMem = prop.totalGlobalMem;
+        }
+    }
+    return best;
+}
 
 std::string hipErrMessage(const char* what, hipError_t err) {
     const char* text = hipGetErrorString(err);
@@ -319,27 +369,83 @@ int HipRenderer::deviceCount() {
     return err == hipSuccess ? count : 0;
 }
 
+void HipRenderer::setPreferredDevice(std::string deviceSelector) {
+    std::string trimmed = trimAscii(deviceSelector);
+    if (toLowerAscii(trimmed) == "auto") {
+        trimmed.clear();
+    }
+    std::lock_guard<std::mutex> lock(preferredDeviceMutex());
+    preferredDeviceStorage() = std::move(trimmed);
+}
+
+std::string HipRenderer::preferredDevice() {
+    std::lock_guard<std::mutex> lock(preferredDeviceMutex());
+    return preferredDeviceStorage();
+}
+
+Result<int> HipRenderer::resolveDeviceSelector(std::string_view deviceSelector) {
+    std::string reason;
+    if (!available(&reason)) {
+        return Error{ErrorCode::Gpu, "HIP unavailable: " + reason};
+    }
+    const int count = deviceCount();
+    const std::string trimmed = trimAscii(deviceSelector);
+    const std::string low = toLowerAscii(trimmed);
+    if (trimmed.empty() || low == "auto") {
+        return autoPreferredHipIndex(count);
+    }
+    const bool allDigits =
+        !trimmed.empty() && std::all_of(trimmed.begin(), trimmed.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    if (allDigits) {
+        try {
+            const int idx = std::stoi(trimmed);
+            if (idx >= 0 && idx < count) {
+                return idx;
+            }
+        } catch (...) {
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::string label = toLowerAscii(deviceName(i));
+        if (label.find(low) != std::string::npos) {
+            return i;
+        }
+    }
+    std::string availableList;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) {
+            availableList += ", ";
+        }
+        availableList += "[" + std::to_string(i) + "] " + deviceName(i);
+    }
+    return Error{ErrorCode::InvalidArgument,
+                 "HIP device '" + trimmed + "' not found (available: " + availableList + ")"};
+}
+
 int HipRenderer::preferredDeviceIndex() {
     const int count = deviceCount();
-    if (count <= 1) {
+    if (count <= 0) {
         return 0;
     }
-    int best = 0;
-    bool bestDiscrete = false;
-    std::size_t bestMem = 0;
-    for (int i = 0; i < count; ++i) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
-            continue;
-        }
-        const bool discrete = (prop.integrated == 0);
-        if (i == 0 || (discrete && !bestDiscrete) || (discrete == bestDiscrete && prop.totalGlobalMem > bestMem)) {
-            best = i;
-            bestDiscrete = discrete;
-            bestMem = prop.totalGlobalMem;
+    std::string selector = preferredDevice();
+    if (selector.empty()) {
+        if (const char* env = std::getenv("OSV_HIP_DEVICE"); env && *env) {
+            selector = env;
         }
     }
-    return best;
+    if (!selector.empty()) {
+        auto resolved = resolveDeviceSelector(selector);
+        if (resolved.ok()) {
+            return resolved.value();
+        }
+        log::warn("HipRenderer: {}; falling back to automatic device selection", resolved.error().message);
+    }
+    return autoPreferredHipIndex(count);
+}
+
+Result<std::unique_ptr<HipRenderer>> HipRenderer::create(std::string_view deviceSelector) {
+    OSV_TRY_ASSIGN(const int idx, resolveDeviceSelector(deviceSelector));
+    return create(idx);
 }
 
 bool HipRenderer::available(std::string* reason) {

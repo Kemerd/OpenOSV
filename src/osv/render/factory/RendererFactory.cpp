@@ -46,21 +46,23 @@ Result<std::unique_ptr<IRenderer>> makeRenderer(const std::string& deviceIn, Thr
         return std::unique_ptr<IRenderer>(std::make_unique<CpuRenderer>(pool));
     }
 
-    if (device == "cuda" || device == "auto") {
+    const bool isCudaWithSelector = device.rfind("cuda:", 0) == 0;
+    if (device == "cuda" || isCudaWithSelector || device == "auto") {
 #if defined(OSV_HAVE_CUDA)
-        auto r = CudaRenderer::create(0);
+        auto r = isCudaWithSelector ? CudaRenderer::create(std::string_view(deviceIn).substr(5))
+                                    : CudaRenderer::create(CudaRenderer::preferredDeviceIndex());
         if (r.ok()) {
             if (chosen) {
                 *chosen = "cuda";
             }
             return std::unique_ptr<IRenderer>(std::move(r).value());
         }
-        if (device == "cuda") {
+        if (device == "cuda" || isCudaWithSelector) {
             return Error(r.error());
         }
         log::debug("auto renderer: CUDA unavailable ({})", r.error().message);
 #else
-        if (device == "cuda") {
+        if (device == "cuda" || isCudaWithSelector) {
             return Error{ErrorCode::Unsupported, "CUDA backend not compiled in (OSV_ENABLE_CUDA=OFF)"};
         }
 #endif
@@ -68,21 +70,23 @@ Result<std::unique_ptr<IRenderer>> makeRenderer(const std::string& deviceIn, Thr
 
     // Native AMD HIP before OpenCL when compiled in: runs the direct HIP
     // stitcher alongside the GPU DIS optical-flow analyses.
-    if (device == "hip" || device == "auto") {
+    const bool isHipWithSelector = device.rfind("hip:", 0) == 0;
+    if (device == "hip" || isHipWithSelector || device == "auto") {
 #if defined(OSV_HAVE_HIP)
-        auto r = HipRenderer::create(HipRenderer::preferredDeviceIndex());
+        auto r = isHipWithSelector ? HipRenderer::create(std::string_view(deviceIn).substr(4))
+                                   : HipRenderer::create(HipRenderer::preferredDeviceIndex());
         if (r.ok()) {
             if (chosen) {
                 *chosen = "hip";
             }
             return std::unique_ptr<IRenderer>(std::move(r).value());
         }
-        if (device == "hip") {
+        if (device == "hip" || isHipWithSelector) {
             return Error(r.error());
         }
         log::debug("auto renderer: HIP unavailable ({})", r.error().message);
 #else
-        if (device == "hip") {
+        if (device == "hip" || isHipWithSelector) {
             return Error{ErrorCode::Unsupported, "HIP backend not compiled in (OSV_ENABLE_HIP=OFF)"};
         }
 #endif

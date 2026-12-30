@@ -32,6 +32,13 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+
+// Hint Windows hybrid graphics drivers (AMD PowerXpress / NVIDIA Optimus) to
+// prefer the discrete high-performance GPU for osvtool compute & video paths.
+extern "C" {
+__declspec(dllexport) unsigned long AmdPowerXpressRequestHighPerformance = 1;
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+}
 #endif
 
 namespace {

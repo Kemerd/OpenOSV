@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace osv::render {
 
@@ -27,6 +28,26 @@ public:
     /// Create a renderer on CUDA device `deviceIndex`.  Fails with Gpu when no
     /// usable device exists (the reason is in the error message).
     static Result<std::unique_ptr<CudaRenderer>> create(int deviceIndex = 0);
+
+    /// Create a renderer matching an explicit index ("0", "1", ...) or
+    /// case-insensitive name/arch substring (e.g. "4090", "rtx", "sm_89").
+    static Result<std::unique_ptr<CudaRenderer>> create(std::string_view deviceSelector);
+
+    /// Set the process-wide preferred CUDA device selector (from `--gpu`).
+    /// Empty or "auto" clears the override so `OSV_CUDA_DEVICE` or automatic
+    /// discrete/largest-VRAM selection is used.
+    static void setPreferredDevice(std::string deviceSelector);
+
+    /// Currently configured preferred CUDA device selector.
+    [[nodiscard]] static std::string preferredDevice();
+
+    /// Resolve a selector ("auto", ordinal, or name substring) to a valid
+    /// CUDA device ordinal, or return an error listing available CUDA devices.
+    static Result<int> resolveDeviceSelector(std::string_view deviceSelector);
+
+    /// Preferred CUDA device ordinal: honours `setPreferredDevice()` and
+    /// `OSV_CUDA_DEVICE`, otherwise favours discrete GPUs with largest VRAM.
+    static int preferredDeviceIndex();
 
     /// True when at least one CUDA device with compute capability >= 5.0 is
     /// present and the driver is new enough for the runtime.  `reason` (may

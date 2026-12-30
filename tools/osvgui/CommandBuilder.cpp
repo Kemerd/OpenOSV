@@ -352,6 +352,9 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
     if (s.device != "auto") {
         option("--device", s.device);
     }
+    if (!s.gpu.empty() && s.device != "cpu") {
+        option("--gpu", s.gpu);
+    }
     if (s.hwAccel != "auto") {
         option("--hw", s.hwAccel);
     }

@@ -7,6 +7,7 @@
 #include "CudaWorkspace.h"
 
 #include "osv/core/Log.h"
+#include "osv/render/CudaRenderer.h"
 
 #include <condition_variable>
 #include <memory>
@@ -60,10 +61,15 @@ Result<CUcontext> currentContext() {
         return Error{ErrorCode::Gpu, driverMessage("cuCtxGetCurrent", res)};
     }
     if (ctx == nullptr) {
+        // Honour any configured/preferred CUDA device on fresh worker threads
+        // before binding the primary context.
+        const int preferred = CudaRenderer::preferredDeviceIndex();
+        if (preferred > 0) {
+            (void)cudaSetDevice(preferred);
+        }
         // cudaFree(nullptr) is documented as a no-op; its only effect is the
         // runtime's lazy initialisation, which makes the primary context of
-        // the runtime's current device current on this thread.  No device is
-        // selected here - that stays the caller's business.
+        // the runtime's current device current on this thread.
         const cudaError_t err = cudaFree(nullptr);
         if (err != cudaSuccess) {
             return Error{ErrorCode::Gpu, cudaMessage("CUDA runtime initialisation", err)};

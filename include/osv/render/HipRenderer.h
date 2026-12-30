@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace osv::render {
 
@@ -26,6 +27,22 @@ public:
     /// usable AMD HIP device exists (the reason is in the error message).
     static Result<std::unique_ptr<HipRenderer>> create(int deviceIndex = 0);
 
+    /// Create a renderer matching an explicit index ("0", "1", ...) or
+    /// case-insensitive name/arch substring (e.g. "6700", "gfx1032").
+    static Result<std::unique_ptr<HipRenderer>> create(std::string_view deviceSelector);
+
+    /// Set the process-wide preferred HIP device selector (from `--gpu`).
+    /// Empty or "auto" clears the override so `OSV_HIP_DEVICE` or automatic
+    /// discrete-GPU selection is used.
+    static void setPreferredDevice(std::string deviceSelector);
+
+    /// Currently configured preferred HIP device selector.
+    [[nodiscard]] static std::string preferredDevice();
+
+    /// Resolve a selector ("auto", ordinal, or name/arch substring) to a valid
+    /// HIP device ordinal, or return an error listing available HIP devices.
+    static Result<int> resolveDeviceSelector(std::string_view deviceSelector);
+
     /// True when at least one HIP device is present and the ROCm / AMD driver
     /// is usable.  `reason` (may be null) receives a short explanation when false.
     static bool available(std::string* reason);
@@ -33,7 +50,8 @@ public:
     /// Number of HIP devices (0 when the runtime cannot initialise).
     static int deviceCount();
 
-    /// Preferred HIP device ordinal: favours discrete (non-integrated) GPUs
+    /// Preferred HIP device ordinal: honours `setPreferredDevice()` and
+    /// `OSV_HIP_DEVICE`, otherwise favours discrete (non-integrated) GPUs
     /// and largest VRAM so hybrid laptops pick the dGPU over an APU iGPU.
     static int preferredDeviceIndex();
 

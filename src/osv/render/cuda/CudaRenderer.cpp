@@ -12,9 +12,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
-#include <string>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 namespace osv::render {
 
@@ -355,6 +358,136 @@ int CudaRenderer::deviceCount() {
     int count = 0;
     const cudaError_t err = cudaGetDeviceCount(&count);
     return err == cudaSuccess ? count : 0;
+}
+
+namespace {
+
+std::mutex& cudaPreferredDeviceMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::string& cudaPreferredDeviceStorage() {
+    static std::string s;
+    return s;
+}
+
+std::string cudaLowerAscii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string cudaTrimAscii(std::string_view s) {
+    const std::size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+int autoPreferredCudaIndex(int count) {
+    if (count <= 1) {
+        return 0;
+    }
+    int best = 0;
+    bool bestDiscrete = false;
+    std::size_t bestMem = 0;
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess || prop.major < 5) {
+            continue;
+        }
+        const bool discrete = (prop.integrated == 0);
+        if (i == 0 || (discrete && !bestDiscrete) || (discrete == bestDiscrete && prop.totalGlobalMem > bestMem)) {
+            best = i;
+            bestDiscrete = discrete;
+            bestMem = prop.totalGlobalMem;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+void CudaRenderer::setPreferredDevice(std::string deviceSelector) {
+    std::string trimmed = cudaTrimAscii(deviceSelector);
+    if (cudaLowerAscii(trimmed) == "auto") {
+        trimmed.clear();
+    }
+    std::lock_guard<std::mutex> lock(cudaPreferredDeviceMutex());
+    cudaPreferredDeviceStorage() = std::move(trimmed);
+}
+
+std::string CudaRenderer::preferredDevice() {
+    std::lock_guard<std::mutex> lock(cudaPreferredDeviceMutex());
+    return cudaPreferredDeviceStorage();
+}
+
+Result<int> CudaRenderer::resolveDeviceSelector(std::string_view deviceSelector) {
+    std::string reason;
+    if (!available(&reason)) {
+        return Error{ErrorCode::Gpu, "CUDA unavailable: " + reason};
+    }
+    const int count = deviceCount();
+    const std::string trimmed = cudaTrimAscii(deviceSelector);
+    const std::string low = cudaLowerAscii(trimmed);
+    if (trimmed.empty() || low == "auto") {
+        return autoPreferredCudaIndex(count);
+    }
+    const bool allDigits =
+        !trimmed.empty() && std::all_of(trimmed.begin(), trimmed.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    if (allDigits) {
+        try {
+            const int idx = std::stoi(trimmed);
+            if (idx >= 0 && idx < count) {
+                return idx;
+            }
+        } catch (...) {
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::string label = cudaLowerAscii(deviceName(i));
+        if (label.find(low) != std::string::npos) {
+            return i;
+        }
+    }
+    std::string availableList;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) {
+            availableList += ", ";
+        }
+        availableList += "[" + std::to_string(i) + "] " + deviceName(i);
+    }
+    return Error{ErrorCode::InvalidArgument,
+                 "CUDA device '" + trimmed + "' not found (available: " + availableList + ")"};
+}
+
+int CudaRenderer::preferredDeviceIndex() {
+    const int count = deviceCount();
+    if (count <= 0) {
+        return 0;
+    }
+    std::string selector = preferredDevice();
+    if (selector.empty()) {
+        if (const char* env = std::getenv("OSV_CUDA_DEVICE"); env && *env) {
+            selector = env;
+        }
+    }
+    if (!selector.empty()) {
+        auto resolved = resolveDeviceSelector(selector);
+        if (resolved.ok()) {
+            return resolved.value();
+        }
+        log::warn("CudaRenderer: {}; falling back to automatic device selection", resolved.error().message);
+    }
+    return autoPreferredCudaIndex(count);
+}
+
+Result<std::unique_ptr<CudaRenderer>> CudaRenderer::create(std::string_view deviceSelector) {
+    OSV_TRY_ASSIGN(const int idx, resolveDeviceSelector(deviceSelector));
+    return create(idx);
 }
 
 bool CudaRenderer::available(std::string* reason) {

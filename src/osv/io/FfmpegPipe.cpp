@@ -518,13 +518,22 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         // AMD AMF encoders (hevc_amf, h264_amf, av1_amf) do not accept -crf and
         // silently fall back to a low default bitrate (~25 Mbps at 8K) unless
         // Constant QP rate control (-rc cqp) with explicit I/P quantizers is set.
-        const std::string qp = std::to_string(std::clamp(o.crf, 0, 51));
-        a.push_back("-rc");
-        a.push_back("cqp");
-        a.push_back("-qp_i");
-        a.push_back(qp);
-        a.push_back("-qp_p");
-        a.push_back(qp);
+        // If OPENOSV_AMF_EXTRA explicitly selects another rate control (-rc),
+        // let it own rate-control options without leaving conflicting -qp_i/-qp_p.
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_AMF_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const bool envSetsRc = std::find(envTokens.begin(), envTokens.end(), "-rc") != envTokens.end();
+        if (!envSetsRc) {
+            const std::string qp = std::to_string(std::clamp(o.crf, 0, 51));
+            a.push_back("-rc");
+            a.push_back("cqp");
+            a.push_back("-qp_i");
+            a.push_back(qp);
+            a.push_back("-qp_p");
+            a.push_back(qp);
+        }
     } else if (codec == "libx265") {
         a.push_back("-crf");
         a.push_back(std::to_string(o.crf));

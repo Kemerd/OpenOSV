@@ -111,6 +111,19 @@ inline constexpr Choice kDevices[] = {
     {"cpu", "CPU"},
 };
 
+/// Compute GPU ordinal (`--gpu`).  "" leaves `--gpu` out (auto discrete GPU).
+inline constexpr Choice kGpuIndices[] = {
+    {"", "Auto (Discrete / Best GPU)"},
+    {"0", "GPU 0"},
+    {"1", "GPU 1"},
+    {"2", "GPU 2"},
+    {"3", "GPU 3"},
+    {"4", "GPU 4"},
+    {"5", "GPU 5"},
+    {"6", "GPU 6"},
+    {"7", "GPU 7"},
+};
+
 /// Hardware video decode (`--hw`).  "auto" leaves `--hw` out (plug-in engine default).
 inline constexpr Choice kHwAccels[] = {
     {"auto", "Auto (GPU when available)"},
@@ -329,6 +342,7 @@ struct GuiSettings {
 
     // ---- tools --------------------------------------------------------------------------------
     std::string device = "auto";   ///< kDevices (--device)
+    std::string gpu;               ///< kGpuIndices (--gpu; empty = Auto discrete GPU)
     std::string hwAccel = "auto";  ///< kHwAccels (--hw)
     std::string ffmpegPath;        ///< UTF-8; empty = found on PATH.
     std::string extraArgs;         ///< Appended to every command, verbatim.

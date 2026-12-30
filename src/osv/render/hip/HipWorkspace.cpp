@@ -6,6 +6,7 @@
 #include "HipWorkspace.h"
 
 #include "osv/core/Log.h"
+#include "osv/render/HipRenderer.h"
 
 #include <condition_variable>
 #include <memory>
@@ -237,10 +238,18 @@ Result<int> currentDevice() {
     if (count <= 0) {
         return Error{ErrorCode::Gpu, "no HIP devices"};
     }
+    // Always bind this thread to the preferred/selected HIP device so worker
+    // threads on hybrid laptops (where iGPU may be ordinal 0) never silently
+    // run DIS flow, band shading, or flare removal on the wrong GPU.
+    const int preferred = HipRenderer::preferredDeviceIndex();
     int device = -1;
     err = hipGetDevice(&device);
-    if (err != hipSuccess || device < 0) {
-        return Error{ErrorCode::Gpu, hipMessage("hipGetDevice", err)};
+    if (err != hipSuccess || device != preferred) {
+        err = hipSetDevice(preferred);
+        if (err != hipSuccess) {
+            return Error{ErrorCode::Gpu, hipMessage("hipSetDevice", err)};
+        }
+        device = preferred;
     }
     return device;
 }

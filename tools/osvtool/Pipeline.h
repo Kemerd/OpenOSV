@@ -81,7 +81,8 @@ struct PipelineOptions {
 
     // Decode / render backends
     std::string hw = "none";                      ///< none | d3d11va | cuda | auto
-    std::string device = "auto";                  ///< cpu | cuda | opencl | auto
+    std::string device = "auto";                  ///< cpu | cuda | hip | opencl | auto
+    std::string gpu;                              ///< GPU index or name substring for CUDA/HIP/OpenCL (overrides OSV_*_DEVICE)
     std::string clDevice;                         ///< OpenCL device index or name substring (overrides OSV_CL_DEVICE)
     int threads = 0;
 

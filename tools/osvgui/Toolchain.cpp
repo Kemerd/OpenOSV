@@ -121,6 +121,76 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
                 }
                 backends += "cpu";
                 r.notes.push_back("Render backends in osvtool: " + backends);
+
+                // Parse per-backend GPU device lines from `osvtool --version`, e.g.:
+                //   hip     : [0] AMD Radeon RX 6700S (gfx1032)
+                //   opencl  : [1] gfx1035 (OpenCL 2.0 AMD-APP (3652.0))
+                std::size_t pos = 0;
+                while (pos < ver.output.size()) {
+                    std::size_t end = ver.output.find('\n', pos);
+                    if (end == std::string::npos) {
+                        end = ver.output.size();
+                    }
+                    std::string line = ver.output.substr(pos, end - pos);
+                    pos = end + 1;
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                        line.pop_back();
+                    }
+                    const std::size_t colon = line.find(':');
+                    if (colon == std::string::npos) {
+                        continue;
+                    }
+                    std::string key = line.substr(0, colon);
+                    const std::size_t kf = key.find_first_not_of(" \t");
+                    const std::size_t kl = key.find_last_not_of(" \t");
+                    if (kf == std::string::npos) {
+                        continue;
+                    }
+                    key = key.substr(kf, kl - kf + 1);
+                    std::vector<GpuDeviceInfo>* target = nullptr;
+                    if (key == "cuda") {
+                        target = &r.caps.cudaDevices;
+                    } else if (key == "hip") {
+                        target = &r.caps.hipDevices;
+                    } else if (key == "opencl") {
+                        target = &r.caps.openclDevices;
+                    }
+                    if (!target) {
+                        continue;
+                    }
+                    std::string val = line.substr(colon + 1);
+                    const std::size_t vf = val.find_first_not_of(" \t");
+                    if (vf == std::string::npos || val[vf] != '[') {
+                        continue;
+                    }
+                    const std::size_t rb = val.find(']', vf + 1);
+                    if (rb == std::string::npos || rb == vf + 1) {
+                        continue;
+                    }
+                    int idx = -1;
+                    try {
+                        idx = std::stoi(val.substr(vf + 1, rb - vf - 1));
+                    } catch (...) {
+                        continue;
+                    }
+                    std::string name = val.substr(rb + 1);
+                    const std::size_t nf = name.find_first_not_of(" \t");
+                    if (nf != std::string::npos) {
+                        name = name.substr(nf);
+                    }
+                    if (idx >= 0 && !name.empty()) {
+                        target->push_back(GpuDeviceInfo{idx, std::move(name)});
+                    }
+                }
+                for (const GpuDeviceInfo& d : r.caps.cudaDevices) {
+                    r.notes.push_back("CUDA GPU [" + std::to_string(d.index) + "]: " + d.name);
+                }
+                for (const GpuDeviceInfo& d : r.caps.hipDevices) {
+                    r.notes.push_back("HIP GPU [" + std::to_string(d.index) + "]: " + d.name);
+                }
+                for (const GpuDeviceInfo& d : r.caps.openclDevices) {
+                    r.notes.push_back("OpenCL GPU [" + std::to_string(d.index) + "]: " + d.name);
+                }
             }
         }
 

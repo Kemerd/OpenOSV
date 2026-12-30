@@ -12,6 +12,12 @@
 #include "osv/meta/FormatDetector.h"
 #include "osv/render/ClipSteady.h"
 #include "osv/render/MountMask.h"
+#if defined(OSV_HAVE_CUDA)
+#include "osv/render/CudaRenderer.h"
+#endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipRenderer.h"
+#endif
 #if defined(OSV_HAVE_OPENCL)
 #include "osv/render/OpenClRenderer.h"
 #endif
@@ -186,8 +192,12 @@ void addPipelineOptions(CLI::App* sub, PipelineOptions& opt) {
 #if defined(__APPLE__)
     backendGroup->add_option("--device", opt.device, "Renderer: cpu|metal|opencl|auto")->default_str("auto");
 #else
-    backendGroup->add_option("--device", opt.device, "Renderer: cpu|cuda|hip|opencl|auto")->default_str("auto");
+    backendGroup->add_option("--device", opt.device, "Renderer: cpu|cuda|hip|opencl|auto (or backend:<gpu>)")
+        ->default_str("auto");
 #endif
+    backendGroup->add_option("--gpu", opt.gpu,
+                             "GPU index (0, 1, ...) or name substring (e.g. '6700', 'rtx', 'gfx1032') for "
+                             "CUDA/HIP/OpenCL; overrides OSV_CUDA_DEVICE / OSV_HIP_DEVICE / OSV_CL_DEVICE");
     backendGroup->add_option("--cl-device", opt.clDevice,
                              "OpenCL device index (0, 1, ...) or name/vendor substring (e.g. 'arc', 'amd'); "
                              "overrides OSV_CL_DEVICE");
@@ -487,14 +497,37 @@ Result<std::unique_ptr<Pipeline>> Pipeline::open(const PipelineOptions& options,
 
     // ---- renderer ---------------------------------------------------------------------
     p->pool = std::make_unique<ThreadPool>(options.threads > 0 ? static_cast<unsigned>(options.threads) : 0u);
+    const std::string gpuSel = options.gpu;
+#if defined(OSV_HAVE_CUDA)
+    render::CudaRenderer::setPreferredDevice(gpuSel);
+#endif
+#if defined(OSV_HAVE_HIP)
+    render::HipRenderer::setPreferredDevice(gpuSel);
+#endif
 #if defined(OSV_HAVE_OPENCL)
-    // Apply any explicit OpenCL device selector from `--cl-device` before creating the renderer.
-    render::OpenClRenderer::setPreferredDevice(options.clDevice);
+    // Apply any explicit OpenCL device selector (`--cl-device` wins over `--gpu`).
+    render::OpenClRenderer::setPreferredDevice(!options.clDevice.empty() ? options.clDevice : gpuSel);
 #endif
     if (needRenderer) {
         // When `--cl-device` is given without an explicit `--device`, target OpenCL directly.
         const std::string effectiveDevice =
             (!options.clDevice.empty() && lower(options.device) == "auto") ? std::string("opencl") : options.device;
+        const std::string lowDev = lower(effectiveDevice);
+        // Validate an explicit --gpu selector strictly when a specific GPU backend is chosen.
+        if (!gpuSel.empty() && lower(gpuSel) != "auto") {
+#if defined(OSV_HAVE_HIP)
+            if (lowDev == "hip") {
+                OSV_TRY_ASSIGN(const int idx, render::HipRenderer::resolveDeviceSelector(gpuSel));
+                (void)idx;
+            }
+#endif
+#if defined(OSV_HAVE_CUDA)
+            if (lowDev == "cuda") {
+                OSV_TRY_ASSIGN(const int idx, render::CudaRenderer::resolveDeviceSelector(gpuSel));
+                (void)idx;
+            }
+#endif
+        }
         OSV_TRY_ASSIGN(p->renderer, render::makeRenderer(effectiveDevice, *p->pool, &p->rendererName));
         p->notes.push_back("renderer: " + p->rendererName);
     }

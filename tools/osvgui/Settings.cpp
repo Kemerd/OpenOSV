@@ -218,6 +218,7 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kStabs, s.stab, "smooth-horizon");
         keepChoice(kCodecs, s.codec, "auto");
         keepChoice(kDevices, s.device, "auto");
+        keepChoice(kGpuIndices, s.gpu, "");
         keepChoice(kHwAccels, s.hwAccel, "auto");
         keepChoice(kAmfAdapters, s.amfAdapter, "");
         keepChoice(kNvencPresets, s.nvencPreset, "p7");
@@ -350,6 +351,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
 
         Json& tools = root["tools"];
         tools["device"] = s.device;
+        tools["gpu"] = s.gpu;
         tools["hwAccel"] = s.hwAccel;
         tools["ffmpeg"] = s.ffmpegPath;
         tools["extraArgs"] = s.extraArgs;
@@ -455,6 +457,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
         }
         if (const Json* t = section(root, "tools")) {
             readString(*t, "device", out.device);
+            readString(*t, "gpu", out.gpu);
             readString(*t, "hwAccel", out.hwAccel);
             readString(*t, "ffmpeg", out.ffmpegPath);
             readString(*t, "extraArgs", out.extraArgs);

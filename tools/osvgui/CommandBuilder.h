@@ -43,6 +43,12 @@ struct DxgiAdapterInfo {
     std::uint64_t vramMB = 0;
 };
 
+/// One compute GPU device reported by `osvtool --version` for CUDA/HIP/OpenCL.
+struct GpuDeviceInfo {
+    int index = 0;
+    std::string name;
+};
+
 /// What the osvtool (and ffmpeg) at hand can do - found by probing them
 /// once at start-up (Toolchain in the app).
 struct ToolCaps {
@@ -54,6 +60,10 @@ struct ToolCaps {
     bool hasCuda = false;
     bool hasHip = false;
     bool hasOpenCl = false;
+    /// Compute GPU devices reported by `osvtool --version` per backend.
+    std::vector<GpuDeviceInfo> cudaDevices;
+    std::vector<GpuDeviceInfo> hipDevices;
+    std::vector<GpuDeviceInfo> openclDevices;
     /// Windows DXGI hardware adapters in ordinal order (empty on non-Windows).
     std::vector<DxgiAdapterInfo> dxgiAdapters;
     /// The encoder the probe found working with this ffmpeg ("" = unknown:

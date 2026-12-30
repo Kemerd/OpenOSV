@@ -1655,11 +1655,11 @@ void App::drawEncodingCard(float) {
         ImGui::PopFont();
 
         if (s.encoderTuningOpen && isAmf) {
-            if (ui::button("Quality + VBAQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
-                s.amfQuality = "quality";
+            if (ui::button("CQP High Quality", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                s.amfQuality = "high_quality";
                 s.amfUsage.clear();
                 s.amfRc = "cqp";
-                s.amfVbaq = "true";
+                s.amfVbaq.clear();
                 s.amfPreanalysis.clear();
                 s.amfPaLookahead = 0;
                 s.amfHighMotionBoost.clear();
@@ -1668,13 +1668,13 @@ void App::drawEncodingCard(float) {
                 s.amfBFrames = "0";
             }
             ImGui::SameLine();
-            if (ui::button("Max Quality (PA)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+            if (ui::button("QVBR + VBAQ HQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
                 s.amfQuality = "high_quality";
-                s.amfUsage = "high_quality";
-                s.amfRc = "cqp";
+                s.amfUsage.clear();
+                s.amfRc = "qvbr";
                 s.amfVbaq = "true";
-                s.amfPreanalysis = "true";
-                s.amfPaLookahead = 16;
+                s.amfPreanalysis.clear();
+                s.amfPaLookahead = 0;
                 s.amfHighMotionBoost = "true";
                 s.amfPreencode = "true";
                 s.amfGop = 60;
@@ -1766,6 +1766,7 @@ void App::drawEncodingCard(float) {
                     s.amfPaLookahead = static_cast<int>(std::lround(pa));
                 }
             }
+            ui::caption("Pre-analysis & High Quality usage need RDNA3+ for 10-bit HEVC; keep Auto/Default on RX 6000.");
             comboRow("High-motion boost", "##amfHighMotion", kTriState, s.amfHighMotionBoost, on);
             comboRow("Pre-encode", "##amfPreencode", kTriState, s.amfPreencode, on);
             {
@@ -2008,6 +2009,72 @@ void App::drawAdvancedCard(float) {
         ImGui::PopStyleColor();
     }
 
+    if (s.device != "cpu") {
+        const std::vector<GpuDeviceInfo>* gpus = nullptr;
+        if (s.device == "cuda") {
+            gpus = &m_tools.caps.cudaDevices;
+        } else if (s.device == "hip") {
+            gpus = &m_tools.caps.hipDevices;
+        } else if (s.device == "opencl") {
+            gpus = &m_tools.caps.openclDevices;
+        } else {
+            // Auto order matches HostContext: cuda -> hip -> opencl.
+            if (!m_tools.caps.cudaDevices.empty()) {
+                gpus = &m_tools.caps.cudaDevices;
+            } else if (!m_tools.caps.hipDevices.empty()) {
+                gpus = &m_tools.caps.hipDevices;
+            } else if (!m_tools.caps.openclDevices.empty()) {
+                gpus = &m_tools.caps.openclDevices;
+            }
+        }
+        const auto gpuLabel = [&](const Choice& c) -> std::string {
+            if (c.token[0] == '\0') {
+                if (gpus && gpus->size() == 1) {
+                    return format("Auto  \xC2\xB7  [%d] %s", gpus->front().index, gpus->front().name.c_str());
+                }
+                return c.label;
+            }
+            const int idx = std::atoi(c.token);
+            if (gpus) {
+                for (const GpuDeviceInfo& g : *gpus) {
+                    if (g.index == idx) {
+                        return format("[%d] %s", g.index, g.name.c_str());
+                    }
+                }
+            }
+            return c.label;
+        };
+        const Choice* curGpu = &kGpuIndices[0];
+        for (const Choice& c : kGpuIndices) {
+            if (s.gpu == c.token) {
+                curGpu = &c;
+            }
+        }
+        const float gw = ui::rowLabel("Compute GPU", editable);
+        ImGui::BeginDisabled(!editable);
+        if (ui::beginCombo("##renderGpu", gpuLabel(*curGpu).c_str(), gw, editable)) {
+            for (const Choice& c : kGpuIndices) {
+                if (c.token[0] != '\0' && gpus && !gpus->empty()) {
+                    const int idx = std::atoi(c.token);
+                    const bool exists = std::any_of(gpus->begin(), gpus->end(),
+                                                    [idx](const GpuDeviceInfo& g) { return g.index == idx; });
+                    if (!exists) {
+                        continue;
+                    }
+                }
+                const bool selected = s.gpu == c.token;
+                if (ImGui::Selectable(gpuLabel(c).c_str(), selected)) {
+                    s.gpu = c.token;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
+
     const float hwW = ui::rowLabel("HW decode", editable);
     ImGui::BeginDisabled(!editable);
     if (ui::beginCombo("##hwDecode", choiceLabel(kHwAccels, s.hwAccel), hwW, editable)) {
@@ -2023,7 +2090,7 @@ void App::drawAdvancedCard(float) {
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
-    ui::caption("Use AMD HIP + D3D11VA on Radeon RX 6700S; Auto lets osvtool choose.");
+    ui::caption("Compute GPU selects --gpu for stitching & optical flow; Auto picks the discrete GPU.");
     ui::hairline();
 
     // ---- FFmpeg ----------------------------------------------------------------------------------------
