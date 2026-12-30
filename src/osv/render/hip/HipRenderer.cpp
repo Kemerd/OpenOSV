@@ -319,6 +319,29 @@ int HipRenderer::deviceCount() {
     return err == hipSuccess ? count : 0;
 }
 
+int HipRenderer::preferredDeviceIndex() {
+    const int count = deviceCount();
+    if (count <= 1) {
+        return 0;
+    }
+    int best = 0;
+    bool bestDiscrete = false;
+    std::size_t bestMem = 0;
+    for (int i = 0; i < count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            continue;
+        }
+        const bool discrete = (prop.integrated == 0);
+        if (i == 0 || (discrete && !bestDiscrete) || (discrete == bestDiscrete && prop.totalGlobalMem > bestMem)) {
+            best = i;
+            bestDiscrete = discrete;
+            bestMem = prop.totalGlobalMem;
+        }
+    }
+    return best;
+}
+
 bool HipRenderer::available(std::string* reason) {
     if (!hip::runtimeAvailable(reason)) {
         return false;

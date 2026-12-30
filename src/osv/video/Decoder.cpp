@@ -43,6 +43,16 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dxgi.h>
+#include <windows.h>
+#endif
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -520,11 +530,84 @@ struct HevcStreamDecoder::Impl {
         }
 #endif
         // Device string: CUDA takes the ordinal, D3D11VA the adapter index
-        // (empty = default adapter).
+        // (empty = default adapter).  On Windows hybrid laptops (e.g. AMD iGPU
+        // adapter 0 + discrete RX 6700S adapter 1), prefer the discrete GPU
+        // with the largest DedicatedVideoMemory unless overridden via
+        // OPENOSV_D3D11_ADAPTER or OPENOSV_AMF_ADAPTER.
         std::string deviceName;
         if (want == HwAccel::Cuda) {
             deviceName = std::to_string(cudaDeviceIndex);
         }
+#if defined(_WIN32)
+        else if (want == HwAccel::D3D11VA) {
+            auto readIndexEnv = [](const wchar_t* name) -> std::string {
+                wchar_t buf[32] = {};
+                const DWORD n = ::GetEnvironmentVariableW(name, buf, 32);
+                if (n == 0 || n >= 32) {
+                    return {};
+                }
+                std::string s;
+                for (DWORD i = 0; i < n; ++i) {
+                    if (buf[i] >= L'0' && buf[i] <= L'9') {
+                        s.push_back(static_cast<char>(buf[i]));
+                    } else if (buf[i] != L' ' && buf[i] != L'\t') {
+                        return {};
+                    }
+                }
+                return s;
+            };
+            deviceName = readIndexEnv(L"OPENOSV_D3D11_ADAPTER");
+            if (deviceName.empty()) {
+                deviceName = readIndexEnv(L"OPENOSV_AMF_ADAPTER");
+            }
+            if (deviceName.empty()) {
+                static const std::string bestDxgi = []() -> std::string {
+                    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+                    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+                    if (!dxgi) {
+                        return {};
+                    }
+                    auto createFactory =
+                        reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
+                    if (!createFactory) {
+                        ::FreeLibrary(dxgi);
+                        return {};
+                    }
+                    IDXGIFactory1* factory = nullptr;
+                    if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+                        !factory) {
+                        ::FreeLibrary(dxgi);
+                        return {};
+                    }
+                    int bestIdx = -1;
+                    SIZE_T bestVram = 0;
+                    int hwCount = 0;
+                    for (UINT i = 0;; ++i) {
+                        IDXGIAdapter1* adapter = nullptr;
+                        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) {
+                            break;
+                        }
+                        if (!adapter) {
+                            continue;
+                        }
+                        DXGI_ADAPTER_DESC1 desc{};
+                        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                            ++hwCount;
+                            if (bestIdx < 0 || desc.DedicatedVideoMemory > bestVram) {
+                                bestIdx = static_cast<int>(i);
+                                bestVram = desc.DedicatedVideoMemory;
+                            }
+                        }
+                        adapter->Release();
+                    }
+                    factory->Release();
+                    ::FreeLibrary(dxgi);
+                    return (bestIdx > 0 && hwCount > 1) ? std::to_string(bestIdx) : std::string{};
+                }();
+                deviceName = bestDxgi;
+            }
+        }
+#endif
         // The device itself comes from the process-wide cache (or is created
         // privately when the caller opted out of sharing).
         auto acquired = detail::acquireHwDevice(type, deviceName, hwDeviceSlot, shareHwDevice);

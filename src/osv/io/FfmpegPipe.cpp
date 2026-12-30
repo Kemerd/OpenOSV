@@ -21,6 +21,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <dxgi.h>
 #include <windows.h>
 #else
 // POSIX: the child is started with posix_spawnp and fed through a pipe.
@@ -345,6 +346,69 @@ void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
     return std::nullopt;
 }
 
+#if defined(_WIN32)
+/// Enumerate Windows DXGI hardware adapters (via dynamically loaded dxgi.dll)
+/// and return the index of the AMD (vendor 0x1002) adapter with the largest
+/// DedicatedVideoMemory when multiple adapters exist so hybrid laptops
+/// (e.g. iGPU adapter 0 + discrete RX 6700S adapter 1) automatically encode
+/// on the discrete Radeon GPU instead of the iGPU.
+struct AmfAutoAdapter {
+    int index = -1;
+    std::string name;
+};
+
+[[nodiscard]] std::optional<AmfAutoAdapter> detectBestAmdAdapter() {
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+    if (!dxgi) {
+        return std::nullopt;
+    }
+    auto createFactory = reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    if (!createFactory) {
+        ::FreeLibrary(dxgi);
+        return std::nullopt;
+    }
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        ::FreeLibrary(dxgi);
+        return std::nullopt;
+    }
+    int bestIndex = -1;
+    SIZE_T bestVram = 0;
+    std::string bestName;
+    int hwAdapterCount = 0;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (!adapter) {
+            continue;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            ++hwAdapterCount;
+            if (desc.VendorId == 0x1002u) {
+                if (bestIndex < 0 || desc.DedicatedVideoMemory > bestVram) {
+                    bestIndex = static_cast<int>(i);
+                    bestVram = desc.DedicatedVideoMemory;
+                    bestName = narrow(desc.Description);
+                }
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    ::FreeLibrary(dxgi);
+    // Only inject -init_hw_device automatically when the best AMD adapter is
+    // not already adapter 0 (single-GPU AMD machines already use adapter 0).
+    if (bestIndex > 0 && hwAdapterCount > 1) {
+        return AmfAutoAdapter{bestIndex, std::move(bestName)};
+    }
+    return std::nullopt;
+}
+#endif
+
 std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const std::string& codec,
                                              const std::filesystem::path& out, bool allowAmfAdapter) {
     const bool isNvenc = codec.find("nvenc") != std::string::npos;
@@ -356,11 +420,17 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     a.push_back("error");
     a.push_back("-y");
 #if defined(_WIN32)
-    // Optional Windows DXGI / D3D11 adapter selector for AMF on hybrid laptops
-    // (e.g. OPENOSV_AMF_ADAPTER=0 or 1).  Derives an AMF hwdevice from the
-    // chosen D3D11VA adapter; open() retries without it if ffmpeg rejects it.
+    // Optional Windows DXGI / D3D11 adapter selector for AMF on hybrid laptops:
+    // explicit OPENOSV_AMF_ADAPTER wins; otherwise auto-select the highest-VRAM
+    // AMD adapter when it is not adapter 0 (e.g. iGPU=0, RX 6700S=1).
     if (isAmf && allowAmfAdapter) {
-        if (const auto adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER")); adapter.has_value()) {
+        std::optional<int> adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER"));
+        if (!adapter.has_value()) {
+            if (const auto best = detectBestAmdAdapter(); best.has_value()) {
+                adapter = best->index;
+            }
+        }
+        if (adapter.has_value()) {
             a.push_back("-init_hw_device");
             a.push_back("d3d11va=dx11:" + std::to_string(*adapter));
             a.push_back("-init_hw_device");
@@ -845,6 +915,9 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
                       log::safe(rawAdapter));
         } else if (parsedAdapter.has_value()) {
             amfAdapterApplied = true;
+        } else if (const auto best = detectBestAmdAdapter(); best.has_value()) {
+            amfAdapterApplied = true;
+            log::info("ffmpeg: auto-selecting discrete AMD AMF adapter {} ({})", best->index, best->name);
         }
     }
 #endif

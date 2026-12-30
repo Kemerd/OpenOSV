@@ -21,6 +21,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <dxgi.h>
 #include <windows.h>
 #endif
 
@@ -122,6 +123,46 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
                 r.notes.push_back("Render backends in osvtool: " + backends);
             }
         }
+
+        // ---- 2b. Windows DXGI adapters (so AMF adapter dropdown shows real GPU names) ----------
+#if defined(_WIN32)
+        {
+            using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+            if (HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll")) {
+                if (auto createFactory = reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"))) {
+                    IDXGIFactory1* factory = nullptr;
+                    if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
+                        factory) {
+                        for (UINT i = 0;; ++i) {
+                            IDXGIAdapter1* adapter = nullptr;
+                            if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) {
+                                break;
+                            }
+                            if (!adapter) {
+                                continue;
+                            }
+                            DXGI_ADAPTER_DESC1 desc{};
+                            if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                                DxgiAdapterInfo info;
+                                info.index = static_cast<int>(i);
+                                info.name = pathToUtf8(fs::path(std::wstring(desc.Description)));
+                                info.vendorId = desc.VendorId;
+                                info.vramMB = static_cast<std::uint64_t>(desc.DedicatedVideoMemory / (1024u * 1024u));
+                                r.caps.dxgiAdapters.push_back(std::move(info));
+                            }
+                            adapter->Release();
+                        }
+                        factory->Release();
+                    }
+                }
+                ::FreeLibrary(dxgi);
+            }
+            for (const DxgiAdapterInfo& a : r.caps.dxgiAdapters) {
+                r.notes.push_back("DXGI adapter [" + std::to_string(a.index) + "]: " + a.name + " (" +
+                                  std::to_string(a.vramMB) + " MB VRAM)");
+            }
+        }
+#endif
 
         // ---- 3. ffmpeg --------------------------------------------------------------------------
         if (!settings.ffmpegPath.empty()) {

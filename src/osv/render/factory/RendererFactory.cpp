@@ -70,7 +70,7 @@ Result<std::unique_ptr<IRenderer>> makeRenderer(const std::string& deviceIn, Thr
     // stitcher alongside the GPU DIS optical-flow analyses.
     if (device == "hip" || device == "auto") {
 #if defined(OSV_HAVE_HIP)
-        auto r = HipRenderer::create(0);
+        auto r = HipRenderer::create(HipRenderer::preferredDeviceIndex());
         if (r.ok()) {
             if (chosen) {
                 *chosen = "hip";

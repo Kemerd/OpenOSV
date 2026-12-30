@@ -35,6 +35,14 @@
 
 namespace osvgui {
 
+/// One Windows DXGI hardware graphics adapter discovered at startup.
+struct DxgiAdapterInfo {
+    int index = 0;
+    std::string name;
+    std::uint32_t vendorId = 0;
+    std::uint64_t vramMB = 0;
+};
+
 /// What the osvtool (and ffmpeg) at hand can do - found by probing them
 /// once at start-up (Toolchain in the app).
 struct ToolCaps {
@@ -46,6 +54,8 @@ struct ToolCaps {
     bool hasCuda = false;
     bool hasHip = false;
     bool hasOpenCl = false;
+    /// Windows DXGI hardware adapters in ordinal order (empty on non-Windows).
+    std::vector<DxgiAdapterInfo> dxgiAdapters;
     /// The encoder the probe found working with this ffmpeg ("" = unknown:
     /// --codec is then left to osvtool's default).
     std::string autoCodec;

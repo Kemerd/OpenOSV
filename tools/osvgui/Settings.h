@@ -121,7 +121,7 @@ inline constexpr Choice kHwAccels[] = {
 
 /// Windows DXGI / D3D11 adapter index for AMD AMF (`OPENOSV_AMF_ADAPTER`).
 inline constexpr Choice kAmfAdapters[] = {
-    {"", "Default"},
+    {"", "Auto (Discrete AMD GPU)"},
     {"0", "Adapter 0"},
     {"1", "Adapter 1"},
     {"2", "Adapter 2"},

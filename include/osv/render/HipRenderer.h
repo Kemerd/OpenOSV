@@ -33,6 +33,10 @@ public:
     /// Number of HIP devices (0 when the runtime cannot initialise).
     static int deviceCount();
 
+    /// Preferred HIP device ordinal: favours discrete (non-integrated) GPUs
+    /// and largest VRAM so hybrid laptops pick the dGPU over an APU iGPU.
+    static int preferredDeviceIndex();
+
     /// Human readable name of a device ("AMD Radeon RX 6700S (gfx1032)").
     static std::string deviceName(int deviceIndex);
 

@@ -1697,7 +1697,62 @@ void App::drawEncodingCard(float) {
             }
 
 #if defined(_WIN32)
-            comboRow("AMF adapter", "##amfAdapter", kAmfAdapters, s.amfAdapter, on);
+            {
+                const auto adapterLabel = [&](const Choice& c) -> std::string {
+                    if (c.token[0] == '\0') {
+                        // Show which discrete AMD GPU Auto will pick on this machine.
+                        const DxgiAdapterInfo* bestAmd = nullptr;
+                        for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                            if (a.vendorId == 0x1002u && (!bestAmd || a.vramMB > bestAmd->vramMB)) {
+                                bestAmd = &a;
+                            }
+                        }
+                        if (bestAmd) {
+                            return format("Auto  \xC2\xB7  [%d] %s", bestAmd->index, bestAmd->name.c_str());
+                        }
+                        return c.label;
+                    }
+                    const int idx = std::atoi(c.token);
+                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                        if (a.index == idx) {
+                            return format("[%d] %s (%.1f GB)", a.index, a.name.c_str(),
+                                          static_cast<double>(a.vramMB) / 1024.0);
+                        }
+                    }
+                    return c.label;
+                };
+                const Choice* cur = &kAmfAdapters[0];
+                for (const Choice& c : kAmfAdapters) {
+                    if (s.amfAdapter == c.token) {
+                        cur = &c;
+                    }
+                }
+                const float aw = ui::rowLabel("AMF adapter", on);
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##amfAdapter", adapterLabel(*cur).c_str(), aw, on)) {
+                    for (const Choice& c : kAmfAdapters) {
+                        // Only list indices that actually exist once DXGI has been probed.
+                        if (c.token[0] != '\0' && !m_tools.caps.dxgiAdapters.empty()) {
+                            const int idx = std::atoi(c.token);
+                            const bool exists = std::any_of(
+                                m_tools.caps.dxgiAdapters.begin(), m_tools.caps.dxgiAdapters.end(),
+                                [idx](const DxgiAdapterInfo& a) { return a.index == idx; });
+                            if (!exists) {
+                                continue;
+                            }
+                        }
+                        const bool selected = s.amfAdapter == c.token;
+                        if (ImGui::Selectable(adapterLabel(c).c_str(), selected)) {
+                            s.amfAdapter = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
 #endif
             comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on);
             comboRow("Usage", "##amfUsage", kAmfUsages, s.amfUsage, on);
