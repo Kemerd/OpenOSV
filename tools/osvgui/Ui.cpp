@@ -107,6 +107,11 @@ std::string gopOrAutoLabel(float value) {
     return n <= 0 ? std::string("Auto") : format("%d frames", n);
 }
 
+std::string mbpsOrAutoLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Auto") : format("%d Mbps", n);
+}
+
 std::string intSliderLabel(float value) {
     return std::to_string(static_cast<int>(std::lround(value)));
 }
@@ -1754,6 +1759,9 @@ void App::drawEncodingCard(float) {
                 s.amfQuality = "high_quality";
                 s.amfUsage.clear();
                 s.amfRc = "cqp";
+                s.amfBitrateMbps = 0;
+                s.amfMaxrateMbps = 0;
+                s.amfBufsizeMbps = 0;
                 s.amfVbaq.clear();
                 s.amfPreanalysis.clear();
                 s.amfPaLookahead = 0;
@@ -1767,6 +1775,9 @@ void App::drawEncodingCard(float) {
                 s.amfQuality = "high_quality";
                 s.amfUsage.clear();
                 s.amfRc = "qvbr";
+                s.amfBitrateMbps = 0;
+                s.amfMaxrateMbps = 200;
+                s.amfBufsizeMbps = 200;
                 s.amfVbaq = "true";
                 s.amfPreanalysis.clear();
                 s.amfPaLookahead = 0;
@@ -1782,6 +1793,9 @@ void App::drawEncodingCard(float) {
                 s.amfQuality.clear();
                 s.amfUsage.clear();
                 s.amfRc = "cqp";
+                s.amfBitrateMbps = 0;
+                s.amfMaxrateMbps = 0;
+                s.amfBufsizeMbps = 0;
                 s.amfVbaq.clear();
                 s.amfPreanalysis.clear();
                 s.amfPaLookahead = 0;
@@ -1795,6 +1809,28 @@ void App::drawEncodingCard(float) {
             comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on);
             comboRow("Usage", "##amfUsage", kAmfUsages, s.amfUsage, on);
             comboRow("Rate control", "##amfRc", kAmfRcs, s.amfRc, on);
+            if (s.amfRc == "hqvbr" || s.amfRc == "vbr_peak") {
+                const float bw = ui::rowLabel("Target bitrate", on);
+                float br = static_cast<float>(s.amfBitrateMbps);
+                if (ui::slider("##amfBitrate", &br, 0.0f, 400.0f, 120.0f, bw, &mbpsOrAutoLabel, on)) {
+                    s.amfBitrateMbps = static_cast<int>(std::lround(br));
+                }
+                if (s.amfBitrateMbps == 0) {
+                    ui::caption("Set Target bitrate (e.g. 120\xE2\x80\x93" "200 Mbps for 8K 360) or FFmpeg uses a low default.");
+                }
+            }
+            if (s.amfRc == "hqvbr" || s.amfRc == "vbr_peak" || s.amfRc == "qvbr") {
+                const float mw = ui::rowLabel("Max bitrate", on);
+                float mr = static_cast<float>(s.amfMaxrateMbps);
+                if (ui::slider("##amfMaxrate", &mr, 0.0f, 500.0f, 200.0f, mw, &mbpsOrAutoLabel, on)) {
+                    s.amfMaxrateMbps = static_cast<int>(std::lround(mr));
+                }
+                const float bfw = ui::rowLabel("Buffer size", on);
+                float bf = static_cast<float>(s.amfBufsizeMbps);
+                if (ui::slider("##amfBufsize", &bf, 0.0f, 500.0f, 200.0f, bfw, &mbpsOrAutoLabel, on)) {
+                    s.amfBufsizeMbps = static_cast<int>(std::lround(bf));
+                }
+            }
             comboRow("VBAQ", "##amfVbaq", kTriState, s.amfVbaq, on);
             comboRow("Pre-analysis", "##amfPreanalysis", kTriState, s.amfPreanalysis, on);
             if (s.amfPreanalysis == "true") {

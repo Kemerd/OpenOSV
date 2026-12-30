@@ -481,6 +481,15 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
             if (settings.amfRc == "qvbr") {
                 appendFlag(extra, "-qvbr_quality_level", std::to_string(settings.crf));
             }
+            if ((settings.amfRc == "hqvbr" || settings.amfRc == "vbr_peak") && settings.amfBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.amfBitrateMbps) + "M");
+            }
+            if (settings.amfMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.amfMaxrateMbps) + "M");
+            }
+            if (settings.amfBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.amfBufsizeMbps) + "M");
+            }
         }
         if (!settings.amfVbaq.empty()) {
             appendFlag(extra, "-vbaq", settings.amfVbaq);

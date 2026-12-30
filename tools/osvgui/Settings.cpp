@@ -251,6 +251,9 @@ void sanitise(GuiSettings& s) noexcept {
         s.nvencAqStrength = std::clamp(s.nvencAqStrength, 1, 15);
         s.nvencGop = std::clamp(s.nvencGop, 0, 300);
         s.amfPaLookahead = std::clamp(s.amfPaLookahead, 0, 41);
+        s.amfBitrateMbps = std::clamp(s.amfBitrateMbps, 0, 500);
+        s.amfMaxrateMbps = std::clamp(s.amfMaxrateMbps, 0, 500);
+        s.amfBufsizeMbps = std::clamp(s.amfBufsizeMbps, 0, 500);
         s.amfGop = std::clamp(s.amfGop, 0, 300);
 
         // ---- text ---------------------------------------------------------------------
@@ -336,6 +339,9 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["amfQuality"] = s.amfQuality;
         encoding["amfUsage"] = s.amfUsage;
         encoding["amfRc"] = s.amfRc;
+        encoding["amfBitrateMbps"] = s.amfBitrateMbps;
+        encoding["amfMaxrateMbps"] = s.amfMaxrateMbps;
+        encoding["amfBufsizeMbps"] = s.amfBufsizeMbps;
         encoding["amfVbaq"] = s.amfVbaq;
         encoding["amfPreanalysis"] = s.amfPreanalysis;
         encoding["amfPaLookahead"] = s.amfPaLookahead;
@@ -450,6 +456,9 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readString(*e, "amfQuality", out.amfQuality);
             readString(*e, "amfUsage", out.amfUsage);
             readString(*e, "amfRc", out.amfRc);
+            readInt(*e, "amfBitrateMbps", out.amfBitrateMbps);
+            readInt(*e, "amfMaxrateMbps", out.amfMaxrateMbps);
+            readInt(*e, "amfBufsizeMbps", out.amfBufsizeMbps);
             readString(*e, "amfVbaq", out.amfVbaq);
             readString(*e, "amfPreanalysis", out.amfPreanalysis);
             readInt(*e, "amfPaLookahead", out.amfPaLookahead);
