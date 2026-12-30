@@ -694,6 +694,10 @@ public:
     /// its prefs changes are not published back to the engine registry.
     void setEngineOwned(bool owned) noexcept { m_engineOwned = owned; }
     void setRenderDeviceOverride(std::string device) { m_renderDeviceOverride = std::move(device); }
+
+    /// Optional CLI hardware-decode override (`--hw none|d3d11va|cuda|auto`).
+    /// Unset keeps the plug-in engine's default preference order (D3D11VA -> CUDA -> CPU).
+    void setHwDecodeOverride(std::optional<video::HwAccel> hw) noexcept { m_hwDecodeOverride = hw; }
     [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned; }
 
     /// Record or query the opaque host prefs buffer address (`info->prefs` in
@@ -1513,6 +1517,7 @@ private:
     RenderedFrame m_lastFrame;
     std::string m_rendererName;
     std::string m_renderDeviceOverride;
+    std::optional<video::HwAccel> m_hwDecodeOverride;
     // Atomic because both are touched by selectors that do NOT hold m_mutex
     // (imGetSourceVideo bumps the counter and reads the id before it takes
     // the lock), and Premiere runs those on several threads for one clip.

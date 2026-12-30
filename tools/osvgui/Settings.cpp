@@ -218,7 +218,7 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kStabs, s.stab, "smooth-horizon");
         keepChoice(kCodecs, s.codec, "auto");
         keepChoice(kDevices, s.device, "auto");
-        keepChoice(kHwAccels, s.hwAccel, "none");
+        keepChoice(kHwAccels, s.hwAccel, "auto");
         keepChoice(kAmfAdapters, s.amfAdapter, "");
         keepChoice(kThemes, s.theme, "dark");
 

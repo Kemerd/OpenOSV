@@ -1127,7 +1127,11 @@ Status ImporterInstance::ensureReader() {
                          "video: '{}' decodes in software (OPENOSV_IMPORTER_LRF_SOFTWARE is set)", clip);
     }
     std::vector<video::HwAccel> order;
-    if (!m_hwDecodeFailed && !proxySoftware) {
+    if (m_hwDecodeOverride.has_value() && *m_hwDecodeOverride != video::HwAccel::Auto) {
+        if (*m_hwDecodeOverride != video::HwAccel::None && !m_hwDecodeFailed && !proxySoftware) {
+            order.push_back(*m_hwDecodeOverride);
+        }
+    } else if (!m_hwDecodeFailed && !proxySoftware) {
 #if defined(__APPLE__)
         order.push_back(video::HwAccel::VideoToolbox);
 #else
@@ -4838,6 +4842,10 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
     // ---- the renderer: the GPU path exists only for the CUDA backend -------
     // Asked for on every frame, exactly as renderFrame asks, so a prefs change
     // to CPU or OpenCL takes effect at once (the host path then serves it).
+    if (m_hwDecodeOverride.has_value() && *m_hwDecodeOverride != video::HwAccel::Auto &&
+        *m_hwDecodeOverride != video::HwAccel::Cuda) {
+        return false;
+    }
     if (!m_renderDeviceOverride.empty() && m_renderDeviceOverride != "cuda") {
         return false;
     }

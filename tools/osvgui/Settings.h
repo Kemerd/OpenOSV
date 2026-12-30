@@ -111,12 +111,12 @@ inline constexpr Choice kDevices[] = {
     {"cpu", "CPU"},
 };
 
-/// Hardware video decode (`--hw`).  "none" leaves `--hw` out.
+/// Hardware video decode (`--hw`).  "auto" leaves `--hw` out (plug-in engine default).
 inline constexpr Choice kHwAccels[] = {
-    {"none", "Software (CPU)"},
+    {"auto", "Auto (GPU when available)"},
     {"d3d11va", "D3D11VA (Windows GPU)"},
     {"cuda", "NVDEC (CUDA)"},
-    {"auto", "Auto"},
+    {"none", "Software (CPU)"},
 };
 
 /// Windows DXGI / D3D11 adapter index for AMD AMF (`OPENOSV_AMF_ADAPTER`).
@@ -203,7 +203,7 @@ struct GuiSettings {
 
     // ---- tools --------------------------------------------------------------------------------
     std::string device = "auto";   ///< kDevices (--device)
-    std::string hwAccel = "none";  ///< kHwAccels (--hw)
+    std::string hwAccel = "auto";  ///< kHwAccels (--hw)
     std::string ffmpegPath;        ///< UTF-8; empty = found on PATH.
     std::string extraArgs;         ///< Appended to every command, verbatim.
 

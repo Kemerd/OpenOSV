@@ -1430,7 +1430,7 @@ template <std::size_t N>
 constexpr const char* kClassicOnlyOptions[] = {
     "--protector",   "--stitch-distance", "--crop-scale",   "--focal-source",   "--extrinsic-order",
     "--extrinsic-sense", "--lens-fov",    "--feather",      "--blend",
-    "--attitude-convention", "--smooth-sigma", "--input-encoding", "--hw",      "--threads",
+    "--attitude-convention", "--smooth-sigma", "--input-encoding", "--threads",
     "--blend-fov",   "--blend-feather",   "--photo-decay",  "--seam-low-sigma", "--seam-interval",
 };
 
@@ -1821,10 +1821,23 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         }
     }
 
+    std::optional<video::HwAccel> explicitHw;
+    if (sub.count("--hw") > 0) {
+        explicitHw = video::parseHwAccel(o.pipeline.hw);
+        if (!explicitHw.has_value()) {
+            std::fprintf(stderr, "error: unknown --hw '%s' (none|d3d11va|cuda|auto)\n",
+                         log::safe(o.pipeline.hw).c_str());
+            return kExitUsage;
+        }
+    }
+
     auto clip = std::make_unique<pr::ImporterInstance>(o.pipeline.input);
     clip->setEngineOwned(true);
     if (explicitDevice == "cuda" || explicitDevice == "hip") {
         clip->setRenderDeviceOverride(explicitDevice);
+    }
+    if (explicitHw.has_value()) {
+        clip->setHwDecodeOverride(explicitHw);
     }
     clip->seedStartingPrefs(prefs, std::string());
     const Status opened = clip->open();

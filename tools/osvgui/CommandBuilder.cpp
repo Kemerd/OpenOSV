@@ -352,7 +352,7 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
     if (s.device != "auto") {
         option("--device", s.device);
     }
-    if (s.hwAccel != "none") {
+    if (s.hwAccel != "auto") {
         option("--hw", s.hwAccel);
     }
 
