@@ -65,6 +65,14 @@ if(WIN32 AND OSV_ENABLE_CUDA)
   target_link_libraries(osvtool PRIVATE CUDA::cuda_driver delayimp)
   target_link_options(osvtool PRIVATE "/DELAYLOAD:nvcuda.dll")
 endif()
+if(WIN32 AND OSV_ENABLE_HIP)
+  # Delay-load amdhip64_6.dll as well (paired with HipDelayLoad.cpp's failure
+  # hook for clang++ -x hip's static fatbin registration), so a combined
+  # openosv-remix binary starts cleanly on NVIDIA-only Windows PCs without
+  # an AMD ROCm / Adrenalin HIP runtime installed.
+  target_link_libraries(osvtool PRIVATE delayimp)
+  target_link_options(osvtool PRIVATE "/DELAYLOAD:amdhip64_6.dll")
+endif()
 
 set_target_properties(osvtool PROPERTIES FOLDER "tools")
 

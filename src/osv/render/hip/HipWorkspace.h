@@ -120,6 +120,11 @@ private:
     hipStream_t m_stream = nullptr;
 };
 
+/// True when the AMD HIP runtime library (amdhip64_6.dll on Windows) is
+/// loaded or loadable.  Checked before any delay-loaded HIP API call so
+/// combined HIP+CUDA binaries report a clear message on NVIDIA-only systems.
+[[nodiscard]] bool runtimeAvailable(std::string* reason = nullptr);
+
 /// Lease a workspace owned by the HIP device currently active on this thread.
 [[nodiscard]] Result<WorkspaceLease> acquireWorkspace(void* externalStream);
 

@@ -7,6 +7,7 @@
 
 #include "osv/render/HipRenderer.h"
 #include "HipLaunch.h"
+#include "HipWorkspace.h"
 #include "osv/core/Log.h"
 #include "osv/render/SeamTools.h"
 
@@ -310,12 +311,18 @@ HipRenderer::HipRenderer() : m_impl(std::make_unique<Impl>()) {}
 HipRenderer::~HipRenderer() = default;
 
 int HipRenderer::deviceCount() {
+    if (!hip::runtimeAvailable()) {
+        return 0;
+    }
     int count = 0;
     const hipError_t err = hipGetDeviceCount(&count);
     return err == hipSuccess ? count : 0;
 }
 
 bool HipRenderer::available(std::string* reason) {
+    if (!hip::runtimeAvailable(reason)) {
+        return false;
+    }
     int count = 0;
     const hipError_t err = hipGetDeviceCount(&count);
     if (err != hipSuccess) {

@@ -174,6 +174,9 @@ public:
 }  // namespace
 
 bool hipAnalysesAvailable(std::string* reason) {
+    if (!hip::runtimeAvailable(reason)) {
+        return false;
+    }
     int count = 0;
     const hipError_t err = hipGetDeviceCount(&count);
     if (err != hipSuccess) {

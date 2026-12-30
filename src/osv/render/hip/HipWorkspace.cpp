@@ -13,6 +13,16 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace osv::render::hip {
 
 namespace {
@@ -193,7 +203,32 @@ void WorkspaceLease::release() noexcept {
 // ---------------------------------------------------------------------------
 //  Entry points
 // ---------------------------------------------------------------------------
+bool runtimeAvailable(std::string* reason) {
+#if defined(_WIN32)
+    static const bool present = []() {
+        if (::GetModuleHandleW(L"amdhip64_6.dll") != nullptr) {
+            return true;
+        }
+        return ::LoadLibraryW(L"amdhip64_6.dll") != nullptr;
+    }();
+    if (!present) {
+        if (reason != nullptr) {
+            *reason = "AMD HIP runtime (amdhip64_6.dll) is not installed";
+        }
+        return false;
+    }
+    return true;
+#else
+    (void)reason;
+    return true;
+#endif
+}
+
 Result<int> currentDevice() {
+    std::string why;
+    if (!runtimeAvailable(&why)) {
+        return Error{ErrorCode::Gpu, why};
+    }
     int count = 0;
     hipError_t err = hipGetDeviceCount(&count);
     if (err != hipSuccess) {
