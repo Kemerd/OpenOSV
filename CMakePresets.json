@@ -102,7 +102,7 @@
         "OSV_ENABLE_HIP": "ON",
         "OSV_ENABLE_OPENCL": "ON",
         "OSV_HIP_ROOT": "C:/Program Files/AMD/ROCm/6.4",
-        "OSV_HIP_ARCHITECTURES": "gfx1032",
+        "OSV_HIP_ARCHITECTURES": "gfx1010;gfx1012;gfx1030;gfx1031;gfx1032;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201",
         "OSV_BUILD_TESTS": "OFF",
         "OSV_BUILD_OFX": "OFF"
       }
@@ -121,7 +121,7 @@
         "CMAKE_CUDA_ARCHITECTURES": "75-real;86-real;89-real;120-real;120-virtual",
         "CMAKE_CUDA_HOST_COMPILER": "cl",
         "OSV_HIP_ROOT": "C:/Program Files/AMD/ROCm/6.4",
-        "OSV_HIP_ARCHITECTURES": "gfx1032",
+        "OSV_HIP_ARCHITECTURES": "gfx1010;gfx1012;gfx1030;gfx1031;gfx1032;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201",
         "OSV_BUILD_TESTS": "OFF",
         "OSV_BUILD_OFX": "OFF"
       }
