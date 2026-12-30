@@ -85,3 +85,11 @@ if(WIN32)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:osvtool> $<TARGET_FILE_DIR:osvtool>
     COMMAND_EXPAND_LISTS)
 endif()
+
+# Copy the bundled .cube 3D LUTs next to the binaries so portable packages
+# include them automatically.
+if(EXISTS "${CMAKE_SOURCE_DIR}/luts")
+  add_custom_command(TARGET osvtool POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:osvtool>/luts"
+    COMMENT "Copying 3D LUTs to $<TARGET_FILE_DIR:osvtool>/luts")
+endif()
