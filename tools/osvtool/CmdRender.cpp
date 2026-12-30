@@ -167,6 +167,7 @@ struct RenderOptions {
     bool alpha = false;
     std::string ffmpeg;
     std::string codec = "hevc_nvenc";
+    std::string encoderGpu;
     int crf = 18;
     bool noAudio = false;
     // ---- 360 metadata ---------------------------------------------------------
@@ -625,6 +626,7 @@ public:
             fo.height = static_cast<std::uint32_t>(h);
             fo.fps = fps;
             fo.codec = o.codec;
+            fo.encoderGpu = o.encoderGpu;
             fo.crf = o.crf;
             fo.transfer = transfer == color::OutputTransfer::HLG      ? io::PipeTransfer::HLG
                           : transfer == color::OutputTransfer::Rec709 ? io::PipeTransfer::Rec709
@@ -2226,7 +2228,11 @@ void registerRenderCommand(CLI::App& app, CommandContext& ctx) {
                       "Write the coverage alpha as a 4th channel into .exr / .tif / .png stills (default: RGB "
                       "only; videos carry no alpha)");
     outGeom->add_option("--ffmpeg", opt->ffmpeg, "ffmpeg executable for .mp4 output");
-    outGeom->add_option("--codec", opt->codec, "Video encoder (hevc_nvenc, libx265, ...)")->default_str("hevc_nvenc");
+    outGeom->add_option("--codec", opt->codec, "Video encoder (hevc_nvenc, hevc_amf, hevc_qsv, libx265, ...)")
+        ->default_str("hevc_nvenc");
+    outGeom->add_option("--encoder-gpu", opt->encoderGpu,
+                        "GPU/adapter index for hardware encoding (AMF/QSV DXGI adapter, NVENC -gpu); "
+                        "auto/empty selects the discrete GPU");
     outGeom->add_option("--crf", opt->crf, "Quality (crf / cq)")->default_val(18);
     outGeom->add_flag("--no-audio", opt->noAudio, "Do not copy the source audio into the .mp4");
     // On by default: an equirect video without the tag plays as a flat

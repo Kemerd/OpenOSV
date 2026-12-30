@@ -365,6 +365,12 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
         if (!codec.empty()) {
             option("--codec", codec);
         }
+        const bool isHwEncoder = codec.find("amf") != std::string::npos ||
+                                 codec.find("nvenc") != std::string::npos ||
+                                 codec.find("qsv") != std::string::npos;
+        if (isHwEncoder && !s.encoderGpu.empty()) {
+            option("--encoder-gpu", s.encoderGpu);
+        }
         option("--crf", std::to_string(s.crf));
         if (!s.audio) {
             flag("--no-audio");
@@ -449,7 +455,7 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (settings.nvencGop > 0 && settings.nvencGop != 100) {
             appendFlag(extra, "-g", std::to_string(settings.nvencGop));
         }
-        if (!settings.nvencGpu.empty()) {
+        if (settings.encoderGpu.empty() && !settings.nvencGpu.empty()) {
             appendFlag(extra, "-gpu", settings.nvencGpu);
         }
         if (!settings.nvencExtra.empty()) {
@@ -459,7 +465,7 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
             env.emplace_back("OPENOSV_NVENC_EXTRA", std::move(extra));
         }
     } else if (codec.find("amf") != std::string::npos) {
-        if (!settings.amfAdapter.empty()) {
+        if (settings.encoderGpu.empty() && !settings.amfAdapter.empty()) {
             env.emplace_back("OPENOSV_AMF_ADAPTER", settings.amfAdapter);
         }
         std::string extra;

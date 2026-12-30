@@ -29,6 +29,7 @@ struct FfmpegPipeOptions {
     double fps = 59.94;
     std::string codec = "hevc_nvenc";      ///< First choice encoder.
     std::string fallbackCodec = "libx265"; ///< Used when the first one fails to start.
+    std::string encoderGpu;                ///< Optional encoder GPU/adapter index ("0", "1", ...; empty/"auto" = automatic discrete GPU).
     std::string pixFmt = "yuv420p10le";
     PipeTransfer transfer = PipeTransfer::PQ;
     int crf = 18;                          ///< Quality for software (-crf), nvenc (-cq), or amf (-rc cqp -qp_i/-qp_p).

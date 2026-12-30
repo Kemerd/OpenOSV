@@ -1603,6 +1603,104 @@ void App::drawEncodingCard(float) {
     }
     ImGui::EndDisabled();
 
+    // ---- encoder GPU (for hardware encoders: AMF / NVENC / QSV) -----------------------------------
+    const std::string activeCodec = effectiveCodec(s, m_tools.caps);
+    const bool isAmf = activeCodec.find("amf") != std::string::npos;
+    const bool isNvenc = activeCodec.find("nvenc") != std::string::npos;
+    const bool isQsv = activeCodec.find("qsv") != std::string::npos;
+    if (isAmf || isNvenc || isQsv) {
+        const auto encGpuLabel = [&](const Choice& c) -> std::string {
+            if (c.token[0] == '\0') {
+                if (isAmf) {
+                    const DxgiAdapterInfo* bestAmd = nullptr;
+                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                        if (a.vendorId == 0x1002u && (!bestAmd || a.vramMB > bestAmd->vramMB)) {
+                            bestAmd = &a;
+                        }
+                    }
+                    if (bestAmd) {
+                        return format("Auto  \xC2\xB7  [%d] %s (%.1f GB)", bestAmd->index, bestAmd->name.c_str(),
+                                      static_cast<double>(bestAmd->vramMB) / 1024.0);
+                    }
+                    return "Auto (Discrete AMD GPU)";
+                }
+                if (isQsv) {
+                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                        if (a.vendorId == 0x8086u) {
+                            return format("Auto  \xC2\xB7  [%d] %s", a.index, a.name.c_str());
+                        }
+                    }
+                    return "Auto (Default QSV GPU)";
+                }
+                if (isNvenc && m_tools.caps.cudaDevices.size() == 1) {
+                    return format("Auto  \xC2\xB7  [%d] %s", m_tools.caps.cudaDevices.front().index,
+                                  m_tools.caps.cudaDevices.front().name.c_str());
+                }
+                return "Auto (Default NVENC GPU)";
+            }
+            const int idx = std::atoi(c.token);
+            if (isNvenc) {
+                for (const GpuDeviceInfo& g : m_tools.caps.cudaDevices) {
+                    if (g.index == idx) {
+                        return format("[%d] %s", g.index, g.name.c_str());
+                    }
+                }
+                return c.label;
+            }
+            for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                if (a.index == idx) {
+                    return format("[%d] %s (%.1f GB)", a.index, a.name.c_str(),
+                                  static_cast<double>(a.vramMB) / 1024.0);
+                }
+            }
+            return c.label;
+        };
+        const Choice* curEncGpu = &kGpuIndices[0];
+        for (const Choice& c : kGpuIndices) {
+            if (s.encoderGpu == c.token) {
+                curEncGpu = &c;
+            }
+        }
+        const float egw = ui::rowLabel("Encoder GPU", on);
+        ImGui::BeginDisabled(!on);
+        if (ui::beginCombo("##encoderGpu", encGpuLabel(*curEncGpu).c_str(), egw, on)) {
+            for (const Choice& c : kGpuIndices) {
+                if (c.token[0] != '\0') {
+                    const int idx = std::atoi(c.token);
+                    if (isNvenc && !m_tools.caps.cudaDevices.empty()) {
+                        const bool exists = std::any_of(
+                            m_tools.caps.cudaDevices.begin(), m_tools.caps.cudaDevices.end(),
+                            [idx](const GpuDeviceInfo& g) { return g.index == idx; });
+                        if (!exists) {
+                            continue;
+                        }
+                    } else if ((isAmf || isQsv) && !m_tools.caps.dxgiAdapters.empty()) {
+                        const bool exists = std::any_of(
+                            m_tools.caps.dxgiAdapters.begin(), m_tools.caps.dxgiAdapters.end(),
+                            [idx](const DxgiAdapterInfo& a) { return a.index == idx; });
+                        if (!exists) {
+                            continue;
+                        }
+                    } else if (idx > 3) {
+                        continue;
+                    }
+                }
+                const bool selected = s.encoderGpu == c.token;
+                if (ImGui::Selectable(encGpuLabel(c).c_str(), selected)) {
+                    s.encoderGpu = c.token;
+                    // Clear legacy fields so the unified selector is the single source of truth.
+                    s.amfAdapter.clear();
+                    s.nvencGpu.clear();
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
+
     // ---- quality ----------------------------------------------------------------------------------
     w = ui::rowLabel("Quality", on);
     float crf = static_cast<float>(s.crf);
@@ -1612,9 +1710,6 @@ void App::drawEncodingCard(float) {
     ui::caption("Lower is better and bigger. 18 looks like the source.");
 
     // ---- codec-specific FFmpeg tuning (passed via env vars, no cmd.exe quoting) -------------------
-    const std::string activeCodec = effectiveCodec(s, m_tools.caps);
-    const bool isAmf = activeCodec.find("amf") != std::string::npos;
-    const bool isNvenc = activeCodec.find("nvenc") != std::string::npos;
     const auto comboRow = [&](const char* label, const char* id, std::span<const Choice> choices, std::string& val,
                               bool enabled) {
         const float cw = ui::rowLabel(label, enabled);
@@ -1682,6 +1777,7 @@ void App::drawEncodingCard(float) {
             }
             ImGui::SameLine();
             if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.encoderGpu.clear();
                 s.amfAdapter.clear();
                 s.amfQuality.clear();
                 s.amfUsage.clear();
@@ -1696,64 +1792,6 @@ void App::drawEncodingCard(float) {
                 s.amfExtra.clear();
             }
 
-#if defined(_WIN32)
-            {
-                const auto adapterLabel = [&](const Choice& c) -> std::string {
-                    if (c.token[0] == '\0') {
-                        // Show which discrete AMD GPU Auto will pick on this machine.
-                        const DxgiAdapterInfo* bestAmd = nullptr;
-                        for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
-                            if (a.vendorId == 0x1002u && (!bestAmd || a.vramMB > bestAmd->vramMB)) {
-                                bestAmd = &a;
-                            }
-                        }
-                        if (bestAmd) {
-                            return format("Auto  \xC2\xB7  [%d] %s", bestAmd->index, bestAmd->name.c_str());
-                        }
-                        return c.label;
-                    }
-                    const int idx = std::atoi(c.token);
-                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
-                        if (a.index == idx) {
-                            return format("[%d] %s (%.1f GB)", a.index, a.name.c_str(),
-                                          static_cast<double>(a.vramMB) / 1024.0);
-                        }
-                    }
-                    return c.label;
-                };
-                const Choice* cur = &kAmfAdapters[0];
-                for (const Choice& c : kAmfAdapters) {
-                    if (s.amfAdapter == c.token) {
-                        cur = &c;
-                    }
-                }
-                const float aw = ui::rowLabel("AMF adapter", on);
-                ImGui::BeginDisabled(!on);
-                if (ui::beginCombo("##amfAdapter", adapterLabel(*cur).c_str(), aw, on)) {
-                    for (const Choice& c : kAmfAdapters) {
-                        // Only list indices that actually exist once DXGI has been probed.
-                        if (c.token[0] != '\0' && !m_tools.caps.dxgiAdapters.empty()) {
-                            const int idx = std::atoi(c.token);
-                            const bool exists = std::any_of(
-                                m_tools.caps.dxgiAdapters.begin(), m_tools.caps.dxgiAdapters.end(),
-                                [idx](const DxgiAdapterInfo& a) { return a.index == idx; });
-                            if (!exists) {
-                                continue;
-                            }
-                        }
-                        const bool selected = s.amfAdapter == c.token;
-                        if (ImGui::Selectable(adapterLabel(c).c_str(), selected)) {
-                            s.amfAdapter = c.token;
-                        }
-                        if (selected) {
-                            ImGui::SetItemDefaultFocus();
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::EndDisabled();
-            }
-#endif
             comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on);
             comboRow("Usage", "##amfUsage", kAmfUsages, s.amfUsage, on);
             comboRow("Rate control", "##amfRc", kAmfRcs, s.amfRc, on);
@@ -1827,6 +1865,7 @@ void App::drawEncodingCard(float) {
                 s.nvencBFrames = "2";
                 s.nvencBRefMode.clear();
                 s.nvencGop = 100;
+                s.encoderGpu.clear();
                 s.nvencGpu.clear();
                 s.nvencExtra.clear();
             }
@@ -1860,7 +1899,6 @@ void App::drawEncodingCard(float) {
                     s.nvencGop = static_cast<int>(std::lround(gop));
                 }
             }
-            comboRow("NVENC GPU", "##nvencGpu", kNvencGpus, s.nvencGpu, on);
 
             const float nw = ui::rowLabel("Extra flags", on);
             ImGui::SetNextItemWidth(nw);

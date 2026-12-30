@@ -315,15 +315,20 @@ void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
     return s.substr(first, last - first + 1);
 }
 
-/// Parse OPENOSV_AMF_ADAPTER as a non-negative Windows DXGI / D3D11 adapter
-/// index (e.g. "0", "1").  Returns nullopt if empty or invalid; when non-empty
-/// and invalid, `*invalid` is set to true so open() can log a warning once.
+/// Parse an adapter/GPU index string (e.g. "0", "1", or "" / "auto").
+/// Returns nullopt if empty, "auto", or invalid; when non-empty and invalid,
+/// `*invalid` is set to true so open() can log a warning once.
 [[nodiscard]] std::optional<int> parseAmfAdapter(const std::string& raw, bool* invalid = nullptr) {
     if (invalid) {
         *invalid = false;
     }
     const std::string trimmed = trimAscii(raw);
     if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    std::string lower = trimmed;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "auto") {
         return std::nullopt;
     }
     if (trimmed.size() > 6 || !std::all_of(trimmed.begin(), trimmed.end(),
@@ -413,6 +418,7 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
                                              const std::filesystem::path& out, bool allowAmfAdapter) {
     const bool isNvenc = codec.find("nvenc") != std::string::npos;
     const bool isAmf = codec.find("amf") != std::string::npos;
+    const bool isQsv = codec.find("qsv") != std::string::npos;
 
     std::vector<std::string> a;
     a.push_back("-hide_banner");
@@ -420,12 +426,15 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     a.push_back("error");
     a.push_back("-y");
 #if defined(_WIN32)
-    // Optional Windows DXGI / D3D11 adapter selector for AMF on hybrid laptops:
-    // explicit OPENOSV_AMF_ADAPTER wins; otherwise auto-select the highest-VRAM
-    // AMD adapter when it is not adapter 0 (e.g. iGPU=0, RX 6700S=1).
-    if (isAmf && allowAmfAdapter) {
-        std::optional<int> adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER"));
-        if (!adapter.has_value()) {
+    // Optional Windows DXGI / D3D11 adapter selector for AMF / QSV on hybrid laptops:
+    // explicit --encoder-gpu wins, then OPENOSV_AMF_ADAPTER, then automatic selection
+    // of the highest-VRAM AMD adapter when it is not adapter 0 (e.g. iGPU=0, RX 6700S=1).
+    if ((isAmf || isQsv) && allowAmfAdapter) {
+        std::optional<int> adapter = parseAmfAdapter(o.encoderGpu);
+        if (isAmf && !adapter.has_value()) {
+            adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER"));
+        }
+        if (isAmf && !adapter.has_value()) {
             if (const auto best = detectBestAmdAdapter(); best.has_value()) {
                 adapter = best->index;
             }
@@ -433,14 +442,22 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         if (adapter.has_value()) {
             a.push_back("-init_hw_device");
             a.push_back("d3d11va=dx11:" + std::to_string(*adapter));
-            a.push_back("-init_hw_device");
-            a.push_back("amf=amf@dx11");
-            a.push_back("-filter_hw_device");
-            a.push_back("amf");
+            if (isAmf) {
+                a.push_back("-init_hw_device");
+                a.push_back("amf=amf@dx11");
+                a.push_back("-filter_hw_device");
+                a.push_back("amf");
+            } else {
+                a.push_back("-init_hw_device");
+                a.push_back("qsv=qsv@dx11");
+                a.push_back("-filter_hw_device");
+                a.push_back("qsv");
+            }
         }
     }
 #else
     (void)allowAmfAdapter;
+    (void)isQsv;
 #endif
     // Input 0: raw frames on stdin.
     a.push_back("-f");
@@ -514,6 +531,10 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         a.push_back("100");
         a.push_back("-bf");
         a.push_back("2");
+        if (const auto gpuIdx = parseAmfAdapter(o.encoderGpu); gpuIdx.has_value()) {
+            a.push_back("-gpu");
+            a.push_back(std::to_string(*gpuIdx));
+        }
     } else if (isAmf) {
         // AMD AMF encoders (hevc_amf, h264_amf, av1_amf) do not accept -crf and
         // silently fall back to a low default bitrate (~25 Mbps at 8K) unless
@@ -914,19 +935,38 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     FfmpegPipeWriter w;
     std::string error;
     bool amfAdapterApplied = false;
+    {
+        bool invalidEncoderGpu = false;
+        const auto parsedCliGpu = parseAmfAdapter(options.encoderGpu, &invalidEncoderGpu);
+        if (invalidEncoderGpu) {
+            log::warn("ffmpeg: ignoring invalid --encoder-gpu='{}' (expected non-negative GPU/adapter index like 0 or 1)",
+                      log::safe(options.encoderGpu));
+        } else if (parsedCliGpu.has_value()) {
+            if (options.codec.find("nvenc") != std::string::npos) {
+                log::info("ffmpeg: using explicit NVIDIA NVENC GPU {}", *parsedCliGpu);
+            }
+        }
+    }
 #if defined(_WIN32)
-    if (options.codec.find("amf") != std::string::npos) {
-        const std::string rawAdapter = readEnvUtf8("OPENOSV_AMF_ADAPTER");
-        bool invalidAdapter = false;
-        const auto parsedAdapter = parseAmfAdapter(rawAdapter, &invalidAdapter);
-        if (invalidAdapter) {
-            log::warn("ffmpeg: ignoring invalid OPENOSV_AMF_ADAPTER='{}' (expected non-negative adapter index like 0 or 1)",
-                      log::safe(rawAdapter));
-        } else if (parsedAdapter.has_value()) {
+    if (options.codec.find("amf") != std::string::npos || options.codec.find("qsv") != std::string::npos) {
+        const auto parsedCli = parseAmfAdapter(options.encoderGpu);
+        if (parsedCli.has_value()) {
             amfAdapterApplied = true;
-        } else if (const auto best = detectBestAmdAdapter(); best.has_value()) {
-            amfAdapterApplied = true;
-            log::info("ffmpeg: auto-selecting discrete AMD AMF adapter {} ({})", best->index, best->name);
+            log::info("ffmpeg: using explicit {} DXGI adapter {}", options.codec, *parsedCli);
+        } else if (options.codec.find("amf") != std::string::npos) {
+            const std::string rawAdapter = readEnvUtf8("OPENOSV_AMF_ADAPTER");
+            bool invalidAdapter = false;
+            const auto parsedAdapter = parseAmfAdapter(rawAdapter, &invalidAdapter);
+            if (invalidAdapter) {
+                log::warn("ffmpeg: ignoring invalid OPENOSV_AMF_ADAPTER='{}' (expected non-negative adapter index like 0 or 1)",
+                          log::safe(rawAdapter));
+            } else if (parsedAdapter.has_value()) {
+                amfAdapterApplied = true;
+                log::info("ffmpeg: using OPENOSV_AMF_ADAPTER={}", *parsedAdapter);
+            } else if (const auto best = detectBestAmdAdapter(); best.has_value()) {
+                amfAdapterApplied = true;
+                log::info("ffmpeg: auto-selecting discrete AMD AMF adapter {} ({})", best->index, best->name);
+            }
         }
     }
 #endif

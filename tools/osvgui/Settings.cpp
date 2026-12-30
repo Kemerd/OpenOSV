@@ -217,6 +217,7 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kLooks, s.look, "dji");
         keepChoice(kStabs, s.stab, "smooth-horizon");
         keepChoice(kCodecs, s.codec, "auto");
+        keepChoice(kGpuIndices, s.encoderGpu, "");
         keepChoice(kDevices, s.device, "auto");
         keepChoice(kGpuIndices, s.gpu, "");
         keepChoice(kHwAccels, s.hwAccel, "auto");
@@ -314,6 +315,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
 
         Json& encoding = root["encoding"];
         encoding["codec"] = s.codec;
+        encoding["encoderGpu"] = s.encoderGpu;
         encoding["crf"] = s.crf;
         encoding["audio"] = s.audio;
         encoding["sphericalMetadata"] = s.sphericalMetadata;
@@ -420,6 +422,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
         }
         if (const Json* e = section(root, "encoding")) {
             readString(*e, "codec", out.codec);
+            readString(*e, "encoderGpu", out.encoderGpu);
             readInt(*e, "crf", out.crf);
             readBool(*e, "audio", out.audio);
             readBool(*e, "sphericalMetadata", out.sphericalMetadata);
@@ -437,6 +440,13 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readString(*e, "nvencGpu", out.nvencGpu);
             readString(*e, "nvencExtra", out.nvencExtra);
             readString(*e, "amfAdapter", out.amfAdapter);
+            if (out.encoderGpu.empty()) {
+                if (!out.amfAdapter.empty()) {
+                    out.encoderGpu = out.amfAdapter;
+                } else if (!out.nvencGpu.empty()) {
+                    out.encoderGpu = out.nvencGpu;
+                }
+            }
             readString(*e, "amfQuality", out.amfQuality);
             readString(*e, "amfUsage", out.amfUsage);
             readString(*e, "amfRc", out.amfRc);
