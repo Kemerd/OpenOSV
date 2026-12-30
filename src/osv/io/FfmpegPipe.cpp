@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -249,16 +250,128 @@ constexpr double kMaxAudioSeekUs = 9.0e18;
     return std::format("{}.{:06}", us / 1000000, us % 1000000);
 }
 
-}  // namespace
+/// Read an environment variable as UTF-8, or empty string when unset.
+[[nodiscard]] std::string readEnvUtf8(const char* name) {
+    if (!name || !*name) {
+        return {};
+    }
+#if defined(_WIN32)
+    const std::wstring wname = widen(name);
+    if (const wchar_t* val = _wgetenv(wname.c_str()); val && *val) {
+        return narrow(val);
+    }
+#else
+    if (const char* val = std::getenv(name); val && *val) {
+        return std::string(val);
+    }
+#endif
+    return {};
+}
 
-/// Build the ffmpeg argument vector for the given codec (see the header).
-std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::string& codec,
-                                         const std::filesystem::path& out) {
+/// Split an optional space-separated flag string (e.g. OPENOSV_NVENC_EXTRA)
+/// into individual argv tokens, honouring simple single/double quotes.
+void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
+    std::string cur;
+    bool inToken = false;
+    char quote = '\0';
+    for (const char ch : raw) {
+        if (quote != '\0') {
+            if (ch == quote) {
+                quote = '\0';
+            } else {
+                cur.push_back(ch);
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+            inToken = true;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (inToken) {
+                out.push_back(std::move(cur));
+                cur.clear();
+                inToken = false;
+            }
+            continue;
+        }
+        cur.push_back(ch);
+        inToken = true;
+    }
+    if (inToken) {
+        out.push_back(std::move(cur));
+    }
+}
+
+/// Trim ASCII whitespace from both ends of a string.
+[[nodiscard]] std::string trimAscii(const std::string& s) {
+    const std::size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const std::size_t last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+/// Parse OPENOSV_AMF_ADAPTER as a non-negative Windows DXGI / D3D11 adapter
+/// index (e.g. "0", "1").  Returns nullopt if empty or invalid; when non-empty
+/// and invalid, `*invalid` is set to true so open() can log a warning once.
+[[nodiscard]] std::optional<int> parseAmfAdapter(const std::string& raw, bool* invalid = nullptr) {
+    if (invalid) {
+        *invalid = false;
+    }
+    const std::string trimmed = trimAscii(raw);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    if (trimmed.size() > 6 || !std::all_of(trimmed.begin(), trimmed.end(),
+                                           [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+        if (invalid) {
+            *invalid = true;
+        }
+        return std::nullopt;
+    }
+    try {
+        const int idx = std::stoi(trimmed);
+        if (idx >= 0) {
+            return idx;
+        }
+    } catch (...) {
+    }
+    if (invalid) {
+        *invalid = true;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const std::string& codec,
+                                             const std::filesystem::path& out, bool allowAmfAdapter) {
+    const bool isNvenc = codec.find("nvenc") != std::string::npos;
+    const bool isAmf = codec.find("amf") != std::string::npos;
+
     std::vector<std::string> a;
     a.push_back("-hide_banner");
     a.push_back("-loglevel");
     a.push_back("error");
     a.push_back("-y");
+#if defined(_WIN32)
+    // Optional Windows DXGI / D3D11 adapter selector for AMF on hybrid laptops
+    // (e.g. OPENOSV_AMF_ADAPTER=0 or 1).  Derives an AMF hwdevice from the
+    // chosen D3D11VA adapter; open() retries without it if ffmpeg rejects it.
+    if (isAmf && allowAmfAdapter) {
+        if (const auto adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER")); adapter.has_value()) {
+            a.push_back("-init_hw_device");
+            a.push_back("d3d11va=dx11:" + std::to_string(*adapter));
+            a.push_back("-init_hw_device");
+            a.push_back("amf=amf@dx11");
+            a.push_back("-filter_hw_device");
+            a.push_back("amf");
+        }
+    }
+#else
+    (void)allowAmfAdapter;
+#endif
     // Input 0: raw frames on stdin.
     a.push_back("-f");
     a.push_back("rawvideo");
@@ -306,9 +419,9 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
     a.push_back("-pix_fmt");
     a.push_back(o.pixFmt);
     // Quality knobs differ per encoder family.
-    if (codec.find("nvenc") != std::string::npos) {
+    if (isNvenc) {
         a.push_back("-preset");
-        a.push_back("p5");
+        a.push_back("p7");
         a.push_back("-rc");
         a.push_back("vbr");
         a.push_back("-cq");
@@ -317,7 +430,21 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
         a.push_back("0");
         a.push_back("-profile:v");
         a.push_back("main10");
-    } else if (codec.find("amf") != std::string::npos) {
+        a.push_back("-tune");
+        a.push_back("hq");
+        a.push_back("-multipass");
+        a.push_back("fullres");
+        a.push_back("-rc-lookahead");
+        a.push_back("32");
+        a.push_back("-spatial-aq");
+        a.push_back("1");
+        a.push_back("-aq-strength");
+        a.push_back("8");
+        a.push_back("-g");
+        a.push_back("100");
+        a.push_back("-bf");
+        a.push_back("2");
+    } else if (isAmf) {
         // AMD AMF encoders (hevc_amf, h264_amf, av1_amf) do not accept -crf and
         // silently fall back to a low default bitrate (~25 Mbps at 8K) unless
         // Constant QP rate control (-rc cqp) with explicit I/P quantizers is set.
@@ -380,9 +507,31 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
     for (const std::string& extra : o.extraArgs) {
         a.push_back(extra);
     }
+    if (isNvenc) {
+        // Optional runtime override (e.g. "-multipass qres -rc-lookahead 16"):
+        // appended last before the output path so ffmpeg applies it over the
+        // defaults above without requiring a recompile.
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_NVENC_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+    } else if (isAmf) {
+        // Optional runtime override for AMF (e.g. "-quality quality -vbaq true -g 60 -bf 0"):
+        // parsed cleanly into argv tokens with no shell/cmd.exe expansion.
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_AMF_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+    }
     // Encode the output path as UTF-8 so non-ASCII filenames survive `widen()`.
     a.push_back(pathToUtf8(out));
     return a;
+}
+
+}  // namespace
+
+/// Build the ffmpeg argument vector for the given codec (see the header).
+std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::string& codec,
+                                         const std::filesystem::path& out) {
+    return buildFfmpegArgsImpl(o, codec, out, true);
 }
 
 struct FfmpegPipeWriter::Impl {
@@ -685,14 +834,37 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     const std::filesystem::path exe = resolveExecutable(options.ffmpegExe);
     FfmpegPipeWriter w;
     std::string error;
-    const auto args = buildFfmpegArgs(options, options.codec, out);
+    bool amfAdapterApplied = false;
+#if defined(_WIN32)
+    if (options.codec.find("amf") != std::string::npos) {
+        const std::string rawAdapter = readEnvUtf8("OPENOSV_AMF_ADAPTER");
+        bool invalidAdapter = false;
+        const auto parsedAdapter = parseAmfAdapter(rawAdapter, &invalidAdapter);
+        if (invalidAdapter) {
+            log::warn("ffmpeg: ignoring invalid OPENOSV_AMF_ADAPTER='{}' (expected non-negative adapter index like 0 or 1)",
+                      log::safe(rawAdapter));
+        } else if (parsedAdapter.has_value()) {
+            amfAdapterApplied = true;
+        }
+    }
+#endif
+    const auto args = buildFfmpegArgsImpl(options, options.codec, out, true);
     if (w.m_impl->start(exe, args, 1500, &error)) {
         log::info("ffmpeg: {}", w.m_impl->commandLine);
         return w;
     }
+    if (amfAdapterApplied) {
+        log::warn("ffmpeg with {} and OPENOSV_AMF_ADAPTER failed ({}), retrying with default AMF adapter",
+                  options.codec, error);
+        const auto defaultAmfArgs = buildFfmpegArgsImpl(options, options.codec, out, false);
+        if (w.m_impl->start(exe, defaultAmfArgs, 1500, &error)) {
+            log::info("ffmpeg: {}", w.m_impl->commandLine);
+            return w;
+        }
+    }
     log::warn("ffmpeg with {} failed ({}), retrying with {}", options.codec, error, options.fallbackCodec);
     if (!options.fallbackCodec.empty() && options.fallbackCodec != options.codec) {
-        const auto fallback = buildFfmpegArgs(options, options.fallbackCodec, out);
+        const auto fallback = buildFfmpegArgsImpl(options, options.fallbackCodec, out, false);
         if (w.m_impl->start(exe, fallback, 1500, &error)) {
             log::info("ffmpeg: {}", w.m_impl->commandLine);
             return w;

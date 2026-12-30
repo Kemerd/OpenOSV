@@ -61,9 +61,10 @@ struct FfmpegPipeOptions {
 ///
 /// Input 0 is the raw rgb48le frames on stdin; input 1, when
 /// `options.audioSource` is set, is that file, seeked to
-/// `options.audioStartSeconds` and its first audio stream copied.  Exposed
-/// so the exact command line can be checked without starting a process;
-/// open() uses nothing else.  Pure: no files, no environment, no logging.
+/// `options.audioStartSeconds` and its first audio stream copied.
+/// Optional codec-specific environment overrides (`OPENOSV_NVENC_EXTRA`,
+/// `OPENOSV_AMF_EXTRA`, and Windows `OPENOSV_AMF_ADAPTER`) are parsed into
+/// verbatim argv tokens without shell expansion.
 ///
 /// @param options  The pipe's options (size, rate, codec knobs, audio).
 /// @param codec    The encoder to name after -c:v (options.codec or its fallback).
