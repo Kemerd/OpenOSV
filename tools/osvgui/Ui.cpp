@@ -97,6 +97,20 @@ std::string qualityLabel(float value) {
     return format("%d  \xC2\xB7  %s", crf, grade);
 }
 
+std::string framesOrOffLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Off") : format("%d frames", n);
+}
+
+std::string gopOrAutoLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Auto") : format("%d frames", n);
+}
+
+std::string intSliderLabel(float value) {
+    return std::to_string(static_cast<int>(std::lround(value)));
+}
+
 /// Draw text with the bold face at `size`.
 void boldText(const char* text, float size, const ImVec4& colour) {
     ImGui::PushFont(style::fonts().bold, size);
@@ -1599,16 +1613,17 @@ void App::drawEncodingCard(float) {
 
     // ---- codec-specific FFmpeg tuning (passed via env vars, no cmd.exe quoting) -------------------
     const std::string activeCodec = effectiveCodec(s, m_tools.caps);
-    if (activeCodec.find("amf") != std::string::npos) {
-        ui::hairline();
-#if defined(_WIN32)
-        const float aw = ui::rowLabel("AMF adapter", on);
-        ImGui::BeginDisabled(!on);
-        if (ui::beginCombo("##amfAdapter", choiceLabel(kAmfAdapters, s.amfAdapter), aw, on)) {
-            for (const Choice& c : kAmfAdapters) {
-                const bool selected = s.amfAdapter == c.token;
+    const bool isAmf = activeCodec.find("amf") != std::string::npos;
+    const bool isNvenc = activeCodec.find("nvenc") != std::string::npos;
+    const auto comboRow = [&](const char* label, const char* id, std::span<const Choice> choices, std::string& val,
+                              bool enabled) {
+        const float cw = ui::rowLabel(label, enabled);
+        ImGui::BeginDisabled(!enabled);
+        if (ui::beginCombo(id, choiceLabel(choices, val), cw, enabled)) {
+            for (const Choice& c : choices) {
+                const bool selected = val == c.token;
                 if (ImGui::Selectable(c.label, selected)) {
-                    s.amfAdapter = c.token;
+                    val = c.token;
                 }
                 if (selected) {
                     ImGui::SetItemDefaultFocus();
@@ -1617,44 +1632,189 @@ void App::drawEncodingCard(float) {
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        ui::caption("DXGI/D3D11 adapter index (OPENOSV_AMF_ADAPTER). Falls back to default if unsupported.");
-#endif
-        const float fw = ui::rowLabel("AMF extra", on);
-        ImGui::SetNextItemWidth(fw);
-        ImGui::BeginDisabled(!on);
-        ImGui::PushFont(style::fonts().mono, style::kMonoSize);
-        ImGui::InputTextWithHint("##amfExtra", "-quality quality -vbaq true -g 60 -bf 0", &s.amfExtra);
-        ImGui::PopFont();
-        ImGui::EndDisabled();
-        if (ui::button("Quality preset", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
-            s.amfExtra = "-quality quality -vbaq true -g 60 -bf 0";
+    };
+
+    if (isAmf || isNvenc) {
+        ui::hairline();
+        const ImVec2 hPos = ImGui::GetCursorScreenPos();
+        const float hAvail = ImGui::GetContentRegionAvail().x;
+        const float hHeight = ImGui::GetFrameHeight();
+        if (ImGui::InvisibleButton("##encoderTuningHeader", ImVec2(hAvail, hHeight))) {
+            s.encoderTuningOpen = !s.encoderTuningOpen;
         }
-        if (!s.amfExtra.empty()) {
+        const bool hHovered = ImGui::IsItemHovered();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ui::drawIcon(dl, s.encoderTuningOpen ? ui::Icon::ChevronDown : ui::Icon::ChevronRight,
+                     ImVec2(hPos.x + px(8.0f), hPos.y + hHeight * 0.5f), px(11.0f),
+                     style::u32(hHovered ? p.text : p.text2));
+        const char* tuningTitle = isAmf ? "AMD AMF tuning" : "NVIDIA NVENC tuning";
+        ImGui::PushFont(style::fonts().bold, style::kSmallSize);
+        const ImVec2 titleSz = ImGui::CalcTextSize(tuningTitle);
+        dl->AddText(ImVec2(hPos.x + px(20.0f), hPos.y + (hHeight - titleSz.y) * 0.5f),
+                    style::u32(hHovered ? p.text : p.text2), tuningTitle);
+        ImGui::PopFont();
+
+        if (s.encoderTuningOpen && isAmf) {
+            if (ui::button("Quality + VBAQ", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                s.amfQuality = "quality";
+                s.amfUsage.clear();
+                s.amfRc = "cqp";
+                s.amfVbaq = "true";
+                s.amfPreanalysis.clear();
+                s.amfPaLookahead = 0;
+                s.amfHighMotionBoost.clear();
+                s.amfPreencode.clear();
+                s.amfGop = 60;
+                s.amfBFrames = "0";
+            }
             ImGui::SameLine();
-            if (ui::button("Clear", ui::Icon::None, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+            if (ui::button("Max Quality (PA)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                s.amfQuality = "high_quality";
+                s.amfUsage = "high_quality";
+                s.amfRc = "cqp";
+                s.amfVbaq = "true";
+                s.amfPreanalysis = "true";
+                s.amfPaLookahead = 16;
+                s.amfHighMotionBoost = "true";
+                s.amfPreencode = "true";
+                s.amfGop = 60;
+                s.amfBFrames = "0";
+            }
+            ImGui::SameLine();
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.amfAdapter.clear();
+                s.amfQuality.clear();
+                s.amfUsage.clear();
+                s.amfRc = "cqp";
+                s.amfVbaq.clear();
+                s.amfPreanalysis.clear();
+                s.amfPaLookahead = 0;
+                s.amfHighMotionBoost.clear();
+                s.amfPreencode.clear();
+                s.amfGop = 0;
+                s.amfBFrames.clear();
                 s.amfExtra.clear();
             }
-        }
-        ui::caption("OPENOSV_AMF_EXTRA tokens appended before output path.");
-    } else if (activeCodec.find("nvenc") != std::string::npos) {
-        ui::hairline();
-        const float nw = ui::rowLabel("NVENC extra", on);
-        ImGui::SetNextItemWidth(nw);
-        ImGui::BeginDisabled(!on);
-        ImGui::PushFont(style::fonts().mono, style::kMonoSize);
-        ImGui::InputTextWithHint("##nvencExtra", "-multipass qres -rc-lookahead 16", &s.nvencExtra);
-        ImGui::PopFont();
-        ImGui::EndDisabled();
-        if (ui::button("Faster (qres / 16)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
-            s.nvencExtra = "-multipass qres -rc-lookahead 16";
-        }
-        if (!s.nvencExtra.empty()) {
+
+#if defined(_WIN32)
+            comboRow("AMF adapter", "##amfAdapter", kAmfAdapters, s.amfAdapter, on);
+#endif
+            comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on);
+            comboRow("Usage", "##amfUsage", kAmfUsages, s.amfUsage, on);
+            comboRow("Rate control", "##amfRc", kAmfRcs, s.amfRc, on);
+            comboRow("VBAQ", "##amfVbaq", kTriState, s.amfVbaq, on);
+            comboRow("Pre-analysis", "##amfPreanalysis", kTriState, s.amfPreanalysis, on);
+            if (s.amfPreanalysis == "true") {
+                const float pw = ui::rowLabel("PA lookahead", on);
+                float pa = static_cast<float>(s.amfPaLookahead);
+                if (ui::slider("##amfPaLookahead", &pa, 0.0f, 41.0f, 16.0f, pw, &gopOrAutoLabel, on)) {
+                    s.amfPaLookahead = static_cast<int>(std::lround(pa));
+                }
+            }
+            comboRow("High-motion boost", "##amfHighMotion", kTriState, s.amfHighMotionBoost, on);
+            comboRow("Pre-encode", "##amfPreencode", kTriState, s.amfPreencode, on);
+            {
+                const float gw = ui::rowLabel("GOP length", on);
+                float gop = static_cast<float>(s.amfGop);
+                if (ui::slider("##amfGop", &gop, 0.0f, 300.0f, 60.0f, gw, &gopOrAutoLabel, on)) {
+                    s.amfGop = static_cast<int>(std::lround(gop));
+                }
+            }
+            comboRow("B-frames", "##amfBf", kAmfBFrames, s.amfBFrames, on);
+
+            const float fw = ui::rowLabel("Extra flags", on);
+            ImGui::SetNextItemWidth(fw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##amfExtra", "-pix_fmt p010le -pa_caq_strength high", &s.amfExtra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            ui::caption("Appended after the controls above via OPENOSV_AMF_EXTRA (no cmd.exe quoting).");
+        } else if (s.encoderTuningOpen && isNvenc) {
+            if (ui::button("Max HQ (p7 / fullres)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                s.nvencPreset = "p7";
+                s.nvencTune = "hq";
+                s.nvencRc = "vbr";
+                s.nvencMultipass = "fullres";
+                s.nvencLookahead = 32;
+                s.nvencSpatialAq = true;
+                s.nvencAqStrength = 8;
+                s.nvencTemporalAq = false;
+                s.nvencBFrames = "2";
+                s.nvencBRefMode.clear();
+                s.nvencGop = 100;
+            }
             ImGui::SameLine();
-            if (ui::button("Built-in HQ", ui::Icon::None, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+            if (ui::button("Balanced (p5 / qres)", ui::Icon::None, ui::ButtonKind::Secondary, 0.0f, 0.0f, on)) {
+                s.nvencPreset = "p5";
+                s.nvencTune = "hq";
+                s.nvencRc = "vbr";
+                s.nvencMultipass = "qres";
+                s.nvencLookahead = 16;
+                s.nvencSpatialAq = true;
+                s.nvencAqStrength = 8;
+                s.nvencTemporalAq = false;
+                s.nvencBFrames = "2";
+                s.nvencBRefMode.clear();
+                s.nvencGop = 100;
+            }
+            ImGui::SameLine();
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.nvencPreset = "p7";
+                s.nvencTune = "hq";
+                s.nvencRc = "vbr";
+                s.nvencMultipass = "fullres";
+                s.nvencLookahead = 32;
+                s.nvencSpatialAq = true;
+                s.nvencAqStrength = 8;
+                s.nvencTemporalAq = false;
+                s.nvencBFrames = "2";
+                s.nvencBRefMode.clear();
+                s.nvencGop = 100;
+                s.nvencGpu.clear();
                 s.nvencExtra.clear();
             }
+
+            comboRow("Preset", "##nvencPreset", kNvencPresets, s.nvencPreset, on);
+            comboRow("Tune", "##nvencTune", kNvencTunes, s.nvencTune, on);
+            comboRow("Rate control", "##nvencRc", kNvencRcs, s.nvencRc, on);
+            comboRow("Multipass", "##nvencMultipass", kNvencMultipasses, s.nvencMultipass, on);
+            {
+                const float lw = ui::rowLabel("Lookahead", on);
+                float la = static_cast<float>(s.nvencLookahead);
+                if (ui::slider("##nvencLookahead", &la, 0.0f, 32.0f, 32.0f, lw, &framesOrOffLabel, on)) {
+                    s.nvencLookahead = static_cast<int>(std::lround(la));
+                }
+            }
+            ui::toggleRow("Spatial AQ", &s.nvencSpatialAq, on);
+            if (s.nvencSpatialAq) {
+                const float aqw = ui::rowLabel("AQ strength", on);
+                float aq = static_cast<float>(s.nvencAqStrength);
+                if (ui::slider("##nvencAqStrength", &aq, 1.0f, 15.0f, 8.0f, aqw, &intSliderLabel, on)) {
+                    s.nvencAqStrength = static_cast<int>(std::lround(aq));
+                }
+            }
+            ui::toggleRow("Temporal AQ", &s.nvencTemporalAq, on);
+            comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, on);
+            comboRow("B-ref mode", "##nvencBRef", kNvencBRefModes, s.nvencBRefMode, on);
+            {
+                const float gw = ui::rowLabel("GOP length", on);
+                float gop = static_cast<float>(s.nvencGop);
+                if (ui::slider("##nvencGop", &gop, 0.0f, 300.0f, 100.0f, gw, &gopOrAutoLabel, on)) {
+                    s.nvencGop = static_cast<int>(std::lround(gop));
+                }
+            }
+            comboRow("NVENC GPU", "##nvencGpu", kNvencGpus, s.nvencGpu, on);
+
+            const float nw = ui::rowLabel("Extra flags", on);
+            ImGui::SetNextItemWidth(nw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##nvencExtra", "-nonref_p 1 -tf_level 4", &s.nvencExtra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            ui::caption("Appended after the controls above via OPENOSV_NVENC_EXTRA (no cmd.exe quoting).");
         }
-        ui::caption("Built-in: -preset p7 -tune hq -multipass fullres -rc-lookahead 32 -spatial-aq 1 -aq-strength 8 -g 100 -bf 2");
     }
 
     ui::hairline();

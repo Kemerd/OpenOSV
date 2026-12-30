@@ -128,6 +128,106 @@ inline constexpr Choice kAmfAdapters[] = {
     {"3", "Adapter 3"},
 };
 
+/// Tri-state toggle for optional FFmpeg boolean flags ("" = encoder default).
+inline constexpr Choice kTriState[] = {
+    {"", "Auto"},
+    {"true", "On"},
+    {"false", "Off"},
+};
+
+/// NVIDIA NVENC presets (`-preset`).
+inline constexpr Choice kNvencPresets[] = {
+    {"p7", "p7  (Slowest / Best)"},
+    {"p6", "p6  (Slower)"},
+    {"p5", "p5  (Slow)"},
+    {"p4", "p4  (Medium)"},
+    {"p3", "p3  (Fast)"},
+    {"p2", "p2  (Faster)"},
+    {"p1", "p1  (Fastest)"},
+};
+
+/// NVIDIA NVENC tuning (`-tune`).
+inline constexpr Choice kNvencTunes[] = {
+    {"hq", "HQ (High quality)"},
+    {"uhq", "UHQ (Ultra HQ, RTX 40/50)"},
+    {"ll", "Low latency"},
+    {"lossless", "Lossless"},
+};
+
+/// NVIDIA NVENC rate control (`-rc`).
+inline constexpr Choice kNvencRcs[] = {
+    {"vbr", "VBR (CQ quality)"},
+    {"constqp", "ConstQP"},
+};
+
+/// NVIDIA NVENC multipass (`-multipass`).
+inline constexpr Choice kNvencMultipasses[] = {
+    {"fullres", "Full-res (2-pass)"},
+    {"qres", "Quarter-res (2-pass)"},
+    {"disabled", "Disabled (1-pass)"},
+};
+
+/// NVIDIA NVENC B-frame reference mode (`-b_ref_mode`).
+inline constexpr Choice kNvencBRefModes[] = {
+    {"", "Auto"},
+    {"middle", "Middle"},
+    {"each", "Each"},
+    {"disabled", "Disabled"},
+};
+
+/// NVIDIA NVENC GPU selector (`-gpu`).
+inline constexpr Choice kNvencGpus[] = {
+    {"", "Any"},
+    {"0", "GPU 0"},
+    {"1", "GPU 1"},
+    {"2", "GPU 2"},
+    {"3", "GPU 3"},
+};
+
+/// AMD AMF quality presets (`-quality`).
+inline constexpr Choice kAmfQualities[] = {
+    {"", "Default"},
+    {"high_quality", "High Quality"},
+    {"quality", "Quality"},
+    {"balanced", "Balanced"},
+    {"speed", "Speed"},
+};
+
+/// AMD AMF usage profiles (`-usage`).
+inline constexpr Choice kAmfUsages[] = {
+    {"", "Default"},
+    {"transcoding", "Transcoding"},
+    {"high_quality", "High Quality"},
+    {"lowlatency", "Low Latency"},
+    {"lowlatency_high_quality", "Low Latency HQ"},
+};
+
+/// AMD AMF rate control (`-rc`).
+inline constexpr Choice kAmfRcs[] = {
+    {"cqp", "CQP (Constant QP)"},
+    {"qvbr", "QVBR (Quality VBR)"},
+    {"hqvbr", "HQVBR (High-Quality VBR)"},
+    {"vbr_peak", "VBR Peak"},
+};
+
+/// AMD AMF B-frame count (`-bf`, "" = encoder default).
+inline constexpr Choice kAmfBFrames[] = {
+    {"", "Auto"},
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2"},
+    {"3", "3"},
+};
+
+/// NVIDIA NVENC B-frame count (`-bf`).
+inline constexpr Choice kNvencBFrames[] = {
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2  (Default)"},
+    {"3", "3"},
+    {"4", "4"},
+};
+
 /// Colour themes of the window itself.
 inline constexpr Choice kThemes[] = {{"dark", "Dark"}, {"light", "Light"}};
 
@@ -191,9 +291,35 @@ struct GuiSettings {
     int crf = 18;                   ///< Quality (-crf / -cq), 0..51, lower is better.
     bool audio = true;              ///< Copy the clip's audio into the video.
     bool sphericalMetadata = true;  ///< Tag equirect video as 360 (when osvtool supports it).
-    std::string nvencExtra;         ///< Optional OPENOSV_NVENC_EXTRA flags for NVENC.
-    std::string amfExtra;           ///< Optional OPENOSV_AMF_EXTRA flags for AMF.
-    std::string amfAdapter;         ///< Optional Windows OPENOSV_AMF_ADAPTER (kAmfAdapters).
+
+    // ---- NVENC structured tuning (defaults match FfmpegPipe.cpp built-ins) ----------------
+    std::string nvencPreset = "p7";           ///< kNvencPresets
+    std::string nvencTune = "hq";             ///< kNvencTunes
+    std::string nvencRc = "vbr";              ///< kNvencRcs
+    std::string nvencMultipass = "fullres";   ///< kNvencMultipasses
+    int nvencLookahead = 32;                  ///< -rc-lookahead (0..32)
+    bool nvencSpatialAq = true;               ///< -spatial-aq (0/1)
+    int nvencAqStrength = 8;                  ///< -aq-strength (1..15)
+    bool nvencTemporalAq = false;             ///< -temporal-aq (0/1)
+    std::string nvencBFrames = "2";           ///< kNvencBFrames (-bf)
+    std::string nvencBRefMode;                ///< kNvencBRefModes (-b_ref_mode)
+    int nvencGop = 100;                       ///< -g (0 = auto, 1..300)
+    std::string nvencGpu;                     ///< kNvencGpus (-gpu)
+    std::string nvencExtra;                   ///< Extra OPENOSV_NVENC_EXTRA flags appended last.
+
+    // ---- AMF structured tuning (defaults match FfmpegPipe.cpp built-ins) ------------------
+    std::string amfAdapter;                   ///< Windows OPENOSV_AMF_ADAPTER (kAmfAdapters)
+    std::string amfQuality;                   ///< kAmfQualities (-quality)
+    std::string amfUsage;                     ///< kAmfUsages (-usage)
+    std::string amfRc = "cqp";                ///< kAmfRcs (-rc)
+    std::string amfVbaq;                      ///< kTriState (-vbaq)
+    std::string amfPreanalysis;               ///< kTriState (-preanalysis)
+    int amfPaLookahead = 0;                   ///< -pa_lookahead_buffer_depth (0 = auto, 1..41)
+    std::string amfHighMotionBoost;           ///< kTriState (-high_motion_quality_boost_enable)
+    std::string amfPreencode;                 ///< kTriState (-preencode)
+    int amfGop = 0;                           ///< -g (0 = auto, 1..300)
+    std::string amfBFrames;                   ///< kAmfBFrames (-bf)
+    std::string amfExtra;                     ///< Extra OPENOSV_AMF_EXTRA flags appended last.
 
     // ---- destination ------------------------------------------------------------------------
     std::string outputFolder;  ///< UTF-8; empty = next to each clip.
@@ -212,6 +338,7 @@ struct GuiSettings {
     bool showLog = false;        ///< Log pane open.
     bool batchPreview = false;   ///< Preview shows the whole-folder form.
     bool advancedOpen = false;   ///< The Advanced section is expanded.
+    bool encoderTuningOpen = true;  ///< Codec-specific NVENC/AMF tuning drawer is expanded.
     WindowState window;
 
     // ---- remembered facts ----------------------------------------------------------------------

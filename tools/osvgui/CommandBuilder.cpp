@@ -395,17 +395,110 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
     if (!outputIsVideo(settings)) {
         return env;
     }
+    const auto appendFlag = [](std::string& dst, std::string_view flag, std::string_view value) {
+        if (!dst.empty()) {
+            dst.push_back(' ');
+        }
+        dst.append(flag);
+        if (!value.empty()) {
+            dst.push_back(' ');
+            dst.append(value);
+        }
+    };
     const std::string codec = effectiveCodec(settings, caps);
     if (codec.find("nvenc") != std::string::npos) {
+        std::string extra;
+        // Built-in FfmpegPipe.cpp NVENC defaults:
+        // -preset p7 -rc vbr -cq <crf> -b:v 0 -profile:v main10 -tune hq
+        // -multipass fullres -rc-lookahead 32 -spatial-aq 1 -aq-strength 8 -g 100 -bf 2
+        if (settings.nvencPreset != "p7") {
+            appendFlag(extra, "-preset", settings.nvencPreset);
+        }
+        if (settings.nvencTune != "hq") {
+            appendFlag(extra, "-tune", settings.nvencTune);
+        }
+        if (settings.nvencRc != "vbr") {
+            appendFlag(extra, "-rc", settings.nvencRc);
+            if (settings.nvencRc == "constqp") {
+                appendFlag(extra, "-qp", std::to_string(settings.crf));
+            }
+        }
+        if (settings.nvencMultipass != "fullres") {
+            appendFlag(extra, "-multipass", settings.nvencMultipass);
+        }
+        if (settings.nvencLookahead != 32) {
+            appendFlag(extra, "-rc-lookahead", std::to_string(settings.nvencLookahead));
+        }
+        if (!settings.nvencSpatialAq) {
+            appendFlag(extra, "-spatial-aq", "0");
+        } else if (settings.nvencAqStrength != 8) {
+            appendFlag(extra, "-aq-strength", std::to_string(settings.nvencAqStrength));
+        }
+        if (settings.nvencTemporalAq) {
+            appendFlag(extra, "-temporal-aq", "1");
+        }
+        if (settings.nvencBFrames != "2") {
+            appendFlag(extra, "-bf", settings.nvencBFrames);
+        }
+        if (!settings.nvencBRefMode.empty()) {
+            appendFlag(extra, "-b_ref_mode", settings.nvencBRefMode);
+        }
+        if (settings.nvencGop > 0 && settings.nvencGop != 100) {
+            appendFlag(extra, "-g", std::to_string(settings.nvencGop));
+        }
+        if (!settings.nvencGpu.empty()) {
+            appendFlag(extra, "-gpu", settings.nvencGpu);
+        }
         if (!settings.nvencExtra.empty()) {
-            env.emplace_back("OPENOSV_NVENC_EXTRA", settings.nvencExtra);
+            appendFlag(extra, settings.nvencExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_NVENC_EXTRA", std::move(extra));
         }
     } else if (codec.find("amf") != std::string::npos) {
         if (!settings.amfAdapter.empty()) {
             env.emplace_back("OPENOSV_AMF_ADAPTER", settings.amfAdapter);
         }
+        std::string extra;
+        // Built-in FfmpegPipe.cpp AMF defaults: -rc cqp -qp_i <crf> -qp_p <crf>
+        if (!settings.amfQuality.empty()) {
+            appendFlag(extra, "-quality", settings.amfQuality);
+        }
+        if (!settings.amfUsage.empty()) {
+            appendFlag(extra, "-usage", settings.amfUsage);
+        }
+        if (settings.amfRc != "cqp") {
+            appendFlag(extra, "-rc", settings.amfRc);
+            if (settings.amfRc == "qvbr") {
+                appendFlag(extra, "-qvbr_quality_level", std::to_string(settings.crf));
+            }
+        }
+        if (!settings.amfVbaq.empty()) {
+            appendFlag(extra, "-vbaq", settings.amfVbaq);
+        }
+        if (!settings.amfPreanalysis.empty()) {
+            appendFlag(extra, "-preanalysis", settings.amfPreanalysis);
+            if (settings.amfPreanalysis == "true" && settings.amfPaLookahead > 0) {
+                appendFlag(extra, "-pa_lookahead_buffer_depth", std::to_string(settings.amfPaLookahead));
+            }
+        }
+        if (!settings.amfHighMotionBoost.empty()) {
+            appendFlag(extra, "-high_motion_quality_boost_enable", settings.amfHighMotionBoost);
+        }
+        if (!settings.amfPreencode.empty()) {
+            appendFlag(extra, "-preencode", settings.amfPreencode);
+        }
+        if (settings.amfGop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.amfGop));
+        }
+        if (!settings.amfBFrames.empty()) {
+            appendFlag(extra, "-bf", settings.amfBFrames);
+        }
         if (!settings.amfExtra.empty()) {
-            env.emplace_back("OPENOSV_AMF_EXTRA", settings.amfExtra);
+            appendFlag(extra, settings.amfExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_AMF_EXTRA", std::move(extra));
         }
     }
     return env;

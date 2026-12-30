@@ -220,6 +220,21 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kDevices, s.device, "auto");
         keepChoice(kHwAccels, s.hwAccel, "auto");
         keepChoice(kAmfAdapters, s.amfAdapter, "");
+        keepChoice(kNvencPresets, s.nvencPreset, "p7");
+        keepChoice(kNvencTunes, s.nvencTune, "hq");
+        keepChoice(kNvencRcs, s.nvencRc, "vbr");
+        keepChoice(kNvencMultipasses, s.nvencMultipass, "fullres");
+        keepChoice(kNvencBFrames, s.nvencBFrames, "2");
+        keepChoice(kNvencBRefModes, s.nvencBRefMode, "");
+        keepChoice(kNvencGpus, s.nvencGpu, "");
+        keepChoice(kAmfQualities, s.amfQuality, "");
+        keepChoice(kAmfUsages, s.amfUsage, "");
+        keepChoice(kAmfRcs, s.amfRc, "cqp");
+        keepChoice(kTriState, s.amfVbaq, "");
+        keepChoice(kTriState, s.amfPreanalysis, "");
+        keepChoice(kTriState, s.amfHighMotionBoost, "");
+        keepChoice(kTriState, s.amfPreencode, "");
+        keepChoice(kAmfBFrames, s.amfBFrames, "");
         keepChoice(kThemes, s.theme, "dark");
 
         // ---- numbers in the ranges osvtool and the sliders accept ----------------
@@ -230,6 +245,11 @@ void sanitise(GuiSettings& s) noexcept {
         s.pitch = clampFinite(s.pitch, -90.0, 90.0, 0.0);
         s.roll = clampFinite(s.roll, -180.0, 180.0, 0.0);
         s.crf = std::clamp(s.crf, 0, 51);
+        s.nvencLookahead = std::clamp(s.nvencLookahead, 0, 32);
+        s.nvencAqStrength = std::clamp(s.nvencAqStrength, 1, 15);
+        s.nvencGop = std::clamp(s.nvencGop, 0, 300);
+        s.amfPaLookahead = std::clamp(s.amfPaLookahead, 0, 41);
+        s.amfGop = std::clamp(s.amfGop, 0, 300);
 
         // ---- text ---------------------------------------------------------------------
         cleanText(s.outputFolder);
@@ -296,9 +316,31 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["crf"] = s.crf;
         encoding["audio"] = s.audio;
         encoding["sphericalMetadata"] = s.sphericalMetadata;
+        encoding["nvencPreset"] = s.nvencPreset;
+        encoding["nvencTune"] = s.nvencTune;
+        encoding["nvencRc"] = s.nvencRc;
+        encoding["nvencMultipass"] = s.nvencMultipass;
+        encoding["nvencLookahead"] = s.nvencLookahead;
+        encoding["nvencSpatialAq"] = s.nvencSpatialAq;
+        encoding["nvencAqStrength"] = s.nvencAqStrength;
+        encoding["nvencTemporalAq"] = s.nvencTemporalAq;
+        encoding["nvencBFrames"] = s.nvencBFrames;
+        encoding["nvencBRefMode"] = s.nvencBRefMode;
+        encoding["nvencGop"] = s.nvencGop;
+        encoding["nvencGpu"] = s.nvencGpu;
         encoding["nvencExtra"] = s.nvencExtra;
-        encoding["amfExtra"] = s.amfExtra;
         encoding["amfAdapter"] = s.amfAdapter;
+        encoding["amfQuality"] = s.amfQuality;
+        encoding["amfUsage"] = s.amfUsage;
+        encoding["amfRc"] = s.amfRc;
+        encoding["amfVbaq"] = s.amfVbaq;
+        encoding["amfPreanalysis"] = s.amfPreanalysis;
+        encoding["amfPaLookahead"] = s.amfPaLookahead;
+        encoding["amfHighMotionBoost"] = s.amfHighMotionBoost;
+        encoding["amfPreencode"] = s.amfPreencode;
+        encoding["amfGop"] = s.amfGop;
+        encoding["amfBFrames"] = s.amfBFrames;
+        encoding["amfExtra"] = s.amfExtra;
 
         Json& destination = root["destination"];
         destination["folder"] = s.outputFolder;
@@ -317,6 +359,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         ui["showLog"] = s.showLog;
         ui["batchPreview"] = s.batchPreview;
         ui["advancedOpen"] = s.advancedOpen;
+        ui["encoderTuningOpen"] = s.encoderTuningOpen;
         Json& window = ui["window"];
         window["x"] = s.window.x;
         window["y"] = s.window.y;
@@ -378,9 +421,31 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readInt(*e, "crf", out.crf);
             readBool(*e, "audio", out.audio);
             readBool(*e, "sphericalMetadata", out.sphericalMetadata);
+            readString(*e, "nvencPreset", out.nvencPreset);
+            readString(*e, "nvencTune", out.nvencTune);
+            readString(*e, "nvencRc", out.nvencRc);
+            readString(*e, "nvencMultipass", out.nvencMultipass);
+            readInt(*e, "nvencLookahead", out.nvencLookahead);
+            readBool(*e, "nvencSpatialAq", out.nvencSpatialAq);
+            readInt(*e, "nvencAqStrength", out.nvencAqStrength);
+            readBool(*e, "nvencTemporalAq", out.nvencTemporalAq);
+            readString(*e, "nvencBFrames", out.nvencBFrames);
+            readString(*e, "nvencBRefMode", out.nvencBRefMode);
+            readInt(*e, "nvencGop", out.nvencGop);
+            readString(*e, "nvencGpu", out.nvencGpu);
             readString(*e, "nvencExtra", out.nvencExtra);
-            readString(*e, "amfExtra", out.amfExtra);
             readString(*e, "amfAdapter", out.amfAdapter);
+            readString(*e, "amfQuality", out.amfQuality);
+            readString(*e, "amfUsage", out.amfUsage);
+            readString(*e, "amfRc", out.amfRc);
+            readString(*e, "amfVbaq", out.amfVbaq);
+            readString(*e, "amfPreanalysis", out.amfPreanalysis);
+            readInt(*e, "amfPaLookahead", out.amfPaLookahead);
+            readString(*e, "amfHighMotionBoost", out.amfHighMotionBoost);
+            readString(*e, "amfPreencode", out.amfPreencode);
+            readInt(*e, "amfGop", out.amfGop);
+            readString(*e, "amfBFrames", out.amfBFrames);
+            readString(*e, "amfExtra", out.amfExtra);
         }
         if (const Json* d = section(root, "destination")) {
             readString(*d, "folder", out.outputFolder);
@@ -399,6 +464,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readBool(*ui, "showLog", out.showLog);
             readBool(*ui, "batchPreview", out.batchPreview);
             readBool(*ui, "advancedOpen", out.advancedOpen);
+            readBool(*ui, "encoderTuningOpen", out.encoderTuningOpen);
             if (const Json* w = section(*ui, "window")) {
                 readInt(*w, "x", out.window.x);
                 readInt(*w, "y", out.window.y);
