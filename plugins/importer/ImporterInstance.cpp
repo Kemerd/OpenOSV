@@ -4781,15 +4781,36 @@ Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const Outpu
         return false;
     }
 
-    Status readerStatus = ensureReader();
-    if (!readerStatus.ok()) {
-        return readerStatus.error();
-    }
     m_rendererName = renderer.backend;
     if (renderer.backend == "cuda") {
         ensureCudaAnalyses();
+        if (m_gpuFrameState != GpuFrameState::Disabled) {
+            auto served = renderPackedOnCudaNvdec(index, geometry, draft, purpose, outRgb48, transfer, false,
+                                                  renderer.renderer.get(), *renderer.pool, renderer.backend);
+            if (served.ok() && served.value()) {
+                m_gpuFrameFailures = 0;
+                return true;
+            }
+            if (!served.ok()) {
+                ++m_gpuFrameFailures;
+                PluginLog::warn("video: '{}' NVDEC packed rgb48 frame {} failed ({}); falling back to host decode{}",
+                                m_path.filename().string(), index, served.error().message,
+                                m_gpuFrameFailures >= 3 ? " - three in a row, staying on host decode" : "");
+                if (m_gpuFrameFailures >= 3) {
+                    m_gpuFrameState = GpuFrameState::Disabled;
+                    if (m_gpuFrameContext) {
+                        m_gpuDecoders.erase(m_gpuFrameContext);
+                    }
+                }
+            }
+        }
     } else if (renderer.backend == "hip") {
         ensureHipAnalyses();
+    }
+
+    Status readerStatus = ensureReader();
+    if (!readerStatus.ok()) {
+        return readerStatus.error();
     }
 
     using StageClock = std::chrono::steady_clock;
@@ -4880,15 +4901,36 @@ Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const Output
         return false;
     }
 
-    Status readerStatus = ensureReader();
-    if (!readerStatus.ok()) {
-        return readerStatus.error();
-    }
     m_rendererName = renderer.backend;
     if (renderer.backend == "cuda") {
         ensureCudaAnalyses();
+        if (m_gpuFrameState != GpuFrameState::Disabled) {
+            auto served = renderPackedOnCudaNvdec(index, geometry, draft, purpose, outP010, transfer, true,
+                                                  renderer.renderer.get(), *renderer.pool, renderer.backend);
+            if (served.ok() && served.value()) {
+                m_gpuFrameFailures = 0;
+                return true;
+            }
+            if (!served.ok()) {
+                ++m_gpuFrameFailures;
+                PluginLog::warn("video: '{}' NVDEC packed p010 frame {} failed ({}); falling back to host decode{}",
+                                m_path.filename().string(), index, served.error().message,
+                                m_gpuFrameFailures >= 3 ? " - three in a row, staying on host decode" : "");
+                if (m_gpuFrameFailures >= 3) {
+                    m_gpuFrameState = GpuFrameState::Disabled;
+                    if (m_gpuFrameContext) {
+                        m_gpuDecoders.erase(m_gpuFrameContext);
+                    }
+                }
+            }
+        }
     } else if (renderer.backend == "hip") {
         ensureHipAnalyses();
+    }
+
+    Status readerStatus = ensureReader();
+    if (!readerStatus.ok()) {
+        return readerStatus.error();
     }
 
     using StageClock = std::chrono::steady_clock;
@@ -4931,6 +4973,141 @@ Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const Output
                      renderer.backend, index, geometry.width, geometry.height, stageMs(tDecode, tEnd),
                      stageMs(tDecode, tJob), stageMs(tJob, tRender), stageMs(tRender, tEnd));
     return true;
+}
+
+Result<bool> ImporterInstance::renderPackedOnCudaNvdec(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                       RenderPurpose purpose, render::Rgb48Buffer& outBuf,
+                                                       int transfer, bool p010, render::IRenderer* renderer,
+                                                       ThreadPool& pool, std::string_view backend) {
+#if defined(OSV_HAVE_CUDA)
+    const auto disable = [this](const std::string& reason) {
+        m_gpuFrameState = GpuFrameState::Disabled;
+        PluginLog::info("video: '{}' keeps host decode for packed output ({})", m_path.filename().string(), reason);
+        return false;
+    };
+
+    if (m_gpuFrameState == GpuFrameState::Untried) {
+        if (importerGpuDecodeDisabledByEnvironment()) {
+            return disable("OPENOSV_IMPORTER_NO_GPU_DECODE is set");
+        }
+        if (m_hwDecodeFailed) {
+            return disable("hardware decoding already failed on this clip");
+        }
+    }
+    if (m_hwDecodeOverride.has_value() && *m_hwDecodeOverride != video::HwAccel::Auto &&
+        *m_hwDecodeOverride != video::HwAccel::Cuda) {
+        return false;
+    }
+    if (!renderer || backend != "cuda") {
+        return false;
+    }
+    auto* cuda = dynamic_cast<render::CudaRenderer*>(renderer);
+    if (!cuda) {
+        return disable("the CUDA backend is not a CudaRenderer");
+    }
+
+    if (!m_gpuReadback || m_gpuReadback->device() != cuda->deviceIndex()) {
+        auto readback = GpuReadback::acquire(cuda->deviceIndex());
+        if (!readback.ok()) {
+            return disable("CUDA primary context unavailable: " + readback.error().message);
+        }
+        m_gpuReadback = std::move(readback).value();
+    }
+    CudaContextScope scope(m_gpuReadback->context());
+    if (!scope.ok()) {
+        return Error{ErrorCode::Gpu, "cannot make the primary CUDA context current"};
+    }
+
+    auto decoder = m_gpuDecoders.find(m_gpuReadback->context());
+    if (decoder == m_gpuDecoders.end() || !decoder->second) {
+        video::GpuDecoderOptions options;
+        options.cuContext = nullptr;
+        options.cudaDevice = cuda->deviceIndex();
+        const auto t0 = std::chrono::steady_clock::now();
+        bool warm = false;
+        auto opened = takeOrOpenGpuDecoder(options, m_gpuReadback->context(), warm);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!opened.ok()) {
+            return disable("NVDEC decoder unavailable: " + opened.error().message);
+        }
+        if (!opened.value() || opened.value()->cuContext() != m_gpuReadback->context()) {
+            return disable("the NVDEC decoder did not open in the renderer's context");
+        }
+        const video::GpuDecoderStats stats = opened.value()->stats();
+        if (warm) {
+            PluginLog::info("video: '{}' packed frames decode on NVDEC again (warm decoder in {:.1f} ms, {} frame(s) "
+                            "cached)",
+                            m_path.filename().string(), ms, stats.cachedFrames);
+        } else {
+            PluginLog::info("video: '{}' packed frames now decode on NVDEC into VRAM and stitch in place (decoder "
+                            "opened in {:.0f} ms, frame cache {} x {:.1f} MiB)",
+                            m_path.filename().string(), ms, stats.capacitySlots,
+                            static_cast<double>(stats.slotBytes) / (1024.0 * 1024.0));
+        }
+        m_gpuFrameContext = m_gpuReadback->context();
+        decoder = m_gpuDecoders.insert_or_assign(m_gpuFrameContext, std::move(opened).value()).first;
+    }
+
+    using StageClock = std::chrono::steady_clock;
+    const auto stageMs = [](StageClock::time_point a, StageClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const StageClock::time_point tDecode = StageClock::now();
+
+    OSV_TRY_ASSIGN(video::GpuFrameLease frame, decoder->second->acquire(index));
+    if (!frame.valid() || !frame.pair().onDevice()) {
+        return Error{ErrorCode::Decoder, "NVDEC returned no device frame"};
+    }
+    if (frame.pair().device[0].deviceIndex != cuda->deviceIndex()) {
+        return Error{ErrorCode::Internal, "the decoded frame lives on another CUDA device than the renderer"};
+    }
+    const StageClock::time_point tJob = StageClock::now();
+
+    AnalysisOutcome analyses;
+    const ScopedPointer<video::GpuClipDecoder> analysisDecoder(m_analysisGpuDecoder, decoder->second.get());
+    OSV_TRY_ASSIGN(render::RenderJob job,
+                   buildEquirectJob(index, frame.pair(), geometry, draft, purpose, pool, analyses, transfer));
+    if (!job.planesOnDevice[0] || !job.planesOnDevice[1]) {
+        return Error{ErrorCode::Internal, "the stitch job does not reference the device frames"};
+    }
+    const StageClock::time_point tRender = StageClock::now();
+
+    m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
+    Status rendered = okStatus();
+    {
+        std::lock_guard<std::mutex> outputLock(cudaRendererOutputMutex());
+        rendered = p010 ? cuda->renderIntoP010(job, outBuf) : cuda->renderIntoRgb48(job, outBuf);
+    }
+    // renderIntoP010 / renderIntoRgb48 synchronised the CUDA stream: clear the
+    // job's owner refs and unpin the NVDEC VRAM slot immediately.
+    job = render::RenderJob{};
+    frame.release();
+    if (!rendered.ok()) {
+        return rendered.error();
+    }
+    const StageClock::time_point tEnd = StageClock::now();
+    m_gpuFrameState = GpuFrameState::Active;
+    m_lastFramePath.store(static_cast<int>(FramePath::Gpu), std::memory_order_relaxed);
+    m_lastRenderExact = analyses.exact;
+    PluginLog::debug("frame-cost path=cuda-nvdec-{} frame={} size={}x{} total={:.2f} decode={:.2f} job={:.2f} "
+                     "render={:.2f}",
+                     p010 ? "p010" : "rgb48", index, geometry.width, geometry.height, stageMs(tDecode, tEnd),
+                     stageMs(tDecode, tJob), stageMs(tJob, tRender), stageMs(tRender, tEnd));
+    return true;
+#else
+    (void)index;
+    (void)geometry;
+    (void)draft;
+    (void)purpose;
+    (void)outBuf;
+    (void)transfer;
+    (void)p010;
+    (void)renderer;
+    (void)pool;
+    (void)backend;
+    m_gpuFrameState = GpuFrameState::Disabled;
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------

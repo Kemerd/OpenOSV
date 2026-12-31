@@ -1587,6 +1587,15 @@ private:
                                                 RenderPurpose purpose, const pixelcopy::HostFrame& dst,
                                                 pixelcopy::HostPixelFormat format, int outputTransfer);
 
+    /// Zero-copy NVDEC -> CUDA VRAM decode + packed GPU output (p010le or rgb48le)
+    /// for renderFrameP010() / renderFrameRgb48() when running on CUDA.  Returns
+    /// true when served directly from VRAM, false when falling back to host decode.
+    /// Caller holds m_mutex.
+    [[nodiscard]] Result<bool> renderPackedOnCudaNvdec(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                       RenderPurpose purpose, render::Rgb48Buffer& outBuf,
+                                                       int transfer, bool p010, render::IRenderer* renderer,
+                                                       ThreadPool& pool, std::string_view backend);
+
     /// [WP-V-GPU] Count one failure of renderFrameToDevice()'s NVDEC path -
     /// three in a row move the clip to host decoding (renderFrameToHost()'s
     /// rule, on the same state) - and hand `error` back.  Caller holds m_mutex.
