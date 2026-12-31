@@ -105,8 +105,11 @@ Write-Host "Built Native HIP osvtool: $exe" -ForegroundColor Green
 
 if ($RunSelfcheck) {
     Write-Host "Running Native HIP osvtool --version & selfcheck..." -ForegroundColor Yellow
+    # Native exit codes do not trip $ErrorActionPreference: check each one.
     & $exe --version
+    if ($LASTEXITCODE -ne 0) { throw "osvtool --version failed (exit code $LASTEXITCODE)" }
     & $exe selfcheck
+    if ($LASTEXITCODE -ne 0) { throw "osvtool selfcheck FAILED (exit code $LASTEXITCODE)" }
 }
 
 Write-Section "Done"

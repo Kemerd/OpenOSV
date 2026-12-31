@@ -2372,6 +2372,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         supported = rendered.value();
         if (supported) {
             final = clip->lastRenderExact();
+        } else {
+            // The encoder is already open on CUDA surfaces, so there is no
+            // other path to fall back to: the caller stops, and says why.
+            std::fprintf(stderr,
+                         "error: frame %u: the CUDA renderer can no longer write NVENC surfaces "
+                         "(set OPENOSV_DIRECT_NVENC=0 to encode through the ffmpeg pipe)\n",
+                         f);
         }
         return true;
     };
