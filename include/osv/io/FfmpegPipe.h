@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,10 @@ struct FfmpegPipeOptions {
     /// `audioSource`.
     double audioStartSeconds = 0.0;
     std::vector<std::string> extraArgs;    ///< Appended verbatim before the output path.
+    /// Optional VRAM-aware cap for hevc_nvenc `-rc-lookahead` (appended after
+    /// `OPENOSV_NVENC_EXTRA` so piped NVENC respects the same VRAM guard as
+    /// DirectNvencWriter).  Ignored for non-NVENC codecs or when unset.
+    std::optional<int> nvencLookaheadCap;
 };
 
 /// The ffmpeg argument vector (WITHOUT the executable itself) that

@@ -706,6 +706,10 @@ public:
                     fo.inputPixFmt = "p010le";
                     m_p010Pipe = true;
                 }
+                if (directCudaDevice >= 0 && o.codec == "hevc_nvenc") {
+                    fo.nvencLookaheadCap = DirectNvencWriter::computeSafeLookahead(
+                        directCudaDevice, fo.width, fo.height, /*forPipeFallback=*/true);
+                }
                 fo.transfer = pipeTransfer;
                 if (!o.noAudio) {
                     fo.audioSource = o.pipeline.input;

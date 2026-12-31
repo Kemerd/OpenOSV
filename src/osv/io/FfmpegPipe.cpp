@@ -674,6 +674,12 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         if (const std::string envExtra = readEnvUtf8("OPENOSV_NVENC_EXTRA"); !envExtra.empty()) {
             appendSplitArgs(envExtra, a);
         }
+        // Apply caller-computed VRAM lookahead guard after OPENOSV_NVENC_EXTRA
+        // so pipe-fallback NVENC respects the same 8-12 GB VRAM cap as Direct NVENC.
+        if (o.nvencLookaheadCap.has_value() && *o.nvencLookaheadCap >= 0) {
+            a.push_back("-rc-lookahead");
+            a.push_back(std::to_string(*o.nvencLookaheadCap));
+        }
     } else if (isAmf) {
         // Optional runtime override for AMF (e.g. "-quality quality -vbaq true -g 60 -bf 0"):
         // parsed cleanly into argv tokens with no shell/cmd.exe expansion.

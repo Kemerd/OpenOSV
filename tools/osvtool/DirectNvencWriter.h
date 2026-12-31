@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 struct AVFrame;
@@ -71,6 +72,14 @@ public:
 
     /// True when OPENOSV_DIRECT_NVENC=0 is set in the environment.
     [[nodiscard]] static bool disabledByEnv() noexcept;
+
+    /// Query free VRAM on `cudaDevice` and compute a safe NVENC `-rc-lookahead`
+    /// cap for `width` x `height` (respecting OPENOSV_NVENC_EXTRA and
+    /// OPENOSV_NVENC_NO_VRAM_CAP).  Returns std::nullopt when no cap is needed
+    /// or CUDA is unavailable.  When `forPipeFallback` is true, reserves extra
+    /// VRAM for child ffmpeg.exe's separate CUDA context and larger pipe cache.
+    [[nodiscard]] static std::optional<int> computeSafeLookahead(int cudaDevice, std::uint32_t width,
+                                                                 std::uint32_t height, bool forPipeFallback);
 
     /// Open a zero-copy CUDA -> hevc_nvenc MP4/MOV writer on `opt.cudaDevice`.
     /// Returns Error (usually Unsupported) if direct NVENC cannot handle these

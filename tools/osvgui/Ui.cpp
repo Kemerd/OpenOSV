@@ -2184,8 +2184,8 @@ void App::drawEncodingCard(float) {
                     "Tune", on,
                     "Optimizes NVENC's internal encoding strategy for quality, latency, or lossless output.\n\n"
                     "Recommendations:\n"
-                    "- General 8K 360 exports: HQ (default; fastest and lowest VRAM).\n"
-                    "- Maximum compression efficiency & fine detail (RTX 40/50): UHQ (requires 4 B-frames and uses ~2 GB more VRAM; on 12 GB GPUs at 8K, osvtool auto-caps Lookahead to stay in VRAM).\n"
+                    "- General 8K 360 exports: HQ (default; fastest and lowest VRAM, stays 100% in VRAM on 8 GB GPUs).\n"
+                    "- Maximum compression efficiency & fine detail (RTX 40/50, 10-12+ GB VRAM at 8K): UHQ (requires 4 B-frames and ~9-10 GB VRAM at 8K; on 12 GB GPUs osvtool auto-caps Lookahead, while on 8 GB GPUs HQ is ~15% faster with zero paging and UHQ auto-disables Lookahead).\n"
                     "- Lossless intermediate master: Lossless (very large files).");
                 ImGui::BeginDisabled(!on);
                 if (ui::beginCombo("##nvencTune", choiceLabel(kNvencTunes, s.nvencTune), tw, on)) {
@@ -2235,8 +2235,8 @@ void App::drawEncodingCard(float) {
                     "Lookahead", on,
                     "Buffers future frames (-rc-lookahead) to improve scene-cut detection, adaptive B-frames, and rate control.\n\n"
                     "Recommendations:\n"
-                    "- Final exports & high-motion 360 (Tune HQ): 24-32 frames.\n"
-                    "- 8K Tune UHQ on 12 GB GPUs (RTX 4070 Ti / 4070 Super): 12-16 frames (osvtool also auto-caps Lookahead if free VRAM is tight).\n"
+                    "- Final exports & high-motion 360 (Tune HQ): 24-32 frames on 12+ GB GPUs, 12-16 frames on 8 GB GPUs (osvtool auto-caps Lookahead from free VRAM).\n"
+                    "- 8K Tune UHQ on 12 GB GPUs (RTX 4070 Ti / 4070 Super): 12-16 frames (auto-capped to 0 on 8 GB GPUs).\n"
                     "- Off (0): Lowest VRAM and latency.");
                 float la = static_cast<float>(s.nvencLookahead);
                 if (ui::slider("##nvencLookahead", &la, 0.0f, 32.0f, 32.0f, lw, &framesOrOffLabel, on)) {
