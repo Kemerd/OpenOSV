@@ -13,6 +13,7 @@
 
 namespace {
 
+using osv::render::hip::OsvHipFrameArgs;
 using osv::render::hip::OsvHipPlanePair;
 
 __device__ __forceinline__ std::uint16_t packRgb16(float v) {
@@ -23,17 +24,17 @@ __device__ __forceinline__ std::uint16_t packRgb16(float v) {
     return 0u;
 }
 
-__global__ void osvHipReframeKernel(const OsvRenderParams params, const OsvHipPlanePair planes,
+__global__ void osvHipReframeKernel(const OsvHipFrameArgs* __restrict__ args, int outW, int outH,
                                     const float* __restrict__ seam, const float* __restrict__ warp,
                                     const float* __restrict__ blendSeam, const float* __restrict__ photo,
                                     const float* __restrict__ seamLow, float* __restrict__ out, int outPitchFloats) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (x >= params.outW || y >= params.outH) {
+    if (x >= outW || y >= outH) {
         return;
     }
     float rgba[4];
-    osvShadePixelWSPL(&params, planes.p, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
+    osvShadePixelWSPL(&args->params, args->planes.p, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
     float* dst = out + static_cast<size_t>(y) * static_cast<size_t>(outPitchFloats) + static_cast<size_t>(x) * 4u;
     if ((outPitchFloats & 3) == 0) {
         *reinterpret_cast<float4*>(dst) = make_float4(rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -45,19 +46,19 @@ __global__ void osvHipReframeKernel(const OsvRenderParams params, const OsvHipPl
     }
 }
 
-__global__ void osvHipReframeRgb48Kernel(const OsvRenderParams params, const OsvHipPlanePair planes,
+__global__ void osvHipReframeRgb48Kernel(const OsvHipFrameArgs* __restrict__ args, int outW, int outH,
                                          const float* __restrict__ seam, const float* __restrict__ warp,
                                          const float* __restrict__ blendSeam, const float* __restrict__ photo,
                                          const float* __restrict__ seamLow, std::uint16_t* __restrict__ outRgb48) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (x >= params.outW || y >= params.outH) {
+    if (x >= outW || y >= outH) {
         return;
     }
     float rgba[4];
-    osvShadePixelWSPL(&params, planes.p, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
+    osvShadePixelWSPL(&args->params, args->planes.p, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
     std::uint16_t* dst =
-        outRgb48 + (static_cast<size_t>(y) * static_cast<size_t>(params.outW) + static_cast<size_t>(x)) * 3u;
+        outRgb48 + (static_cast<size_t>(y) * static_cast<size_t>(outW) + static_cast<size_t>(x)) * 3u;
     dst[0] = packRgb16(rgba[0]);
     dst[1] = packRgb16(rgba[1]);
     dst[2] = packRgb16(rgba[2]);
@@ -118,32 +119,32 @@ __global__ void osvHipSeamLowBlurKernel(const OsvRenderParams params, const floa
 
 extern "C" {
 
-hipError_t osvHipLaunchReframe(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
-                               const float* seam, const float* warp, const float* blendSeam, const float* photo,
-                               const float* seamLow, float* out, int outPitchFloats, hipStream_t stream) {
-    if (!params || !planes || !out || params->outW <= 0 || params->outH <= 0 || outPitchFloats <= 0) {
+hipError_t osvHipLaunchReframe(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH, const float* seam,
+                               const float* warp, const float* blendSeam, const float* photo, const float* seamLow,
+                               float* out, int outPitchFloats, hipStream_t stream) {
+    if (!devArgs || !out || outW <= 0 || outH <= 0 || outPitchFloats <= 0) {
         return hipErrorInvalidValue;
     }
     // 16x16 = 256 threads (8 Wave32 wavefronts on RDNA2 gfx1032).
     const dim3 block(16, 16);
-    const dim3 grid((static_cast<unsigned>(params->outW) + block.x - 1u) / block.x,
-                    (static_cast<unsigned>(params->outH) + block.y - 1u) / block.y);
-    hipLaunchKernelGGL(osvHipReframeKernel, grid, block, 0, stream, *params, *planes, seam, warp, blendSeam, photo,
+    const dim3 grid((static_cast<unsigned>(outW) + block.x - 1u) / block.x,
+                    (static_cast<unsigned>(outH) + block.y - 1u) / block.y);
+    hipLaunchKernelGGL(osvHipReframeKernel, grid, block, 0, stream, devArgs, outW, outH, seam, warp, blendSeam, photo,
                        seamLow, out, outPitchFloats);
     return hipGetLastError();
 }
 
-hipError_t osvHipLaunchReframeRgb48(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+hipError_t osvHipLaunchReframeRgb48(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH,
                                     const float* seam, const float* warp, const float* blendSeam, const float* photo,
                                     const float* seamLow, std::uint16_t* outRgb48, hipStream_t stream) {
-    if (!params || !planes || !outRgb48 || params->outW <= 0 || params->outH <= 0) {
+    if (!devArgs || !outRgb48 || outW <= 0 || outH <= 0) {
         return hipErrorInvalidValue;
     }
     const dim3 block(16, 16);
-    const dim3 grid((static_cast<unsigned>(params->outW) + block.x - 1u) / block.x,
-                    (static_cast<unsigned>(params->outH) + block.y - 1u) / block.y);
-    hipLaunchKernelGGL(osvHipReframeRgb48Kernel, grid, block, 0, stream, *params, *planes, seam, warp, blendSeam, photo,
-                       seamLow, outRgb48);
+    const dim3 grid((static_cast<unsigned>(outW) + block.x - 1u) / block.x,
+                    (static_cast<unsigned>(outH) + block.y - 1u) / block.y);
+    hipLaunchKernelGGL(osvHipReframeRgb48Kernel, grid, block, 0, stream, devArgs, outW, outH, seam, warp, blendSeam,
+                       photo, seamLow, outRgb48);
     return hipGetLastError();
 }
 

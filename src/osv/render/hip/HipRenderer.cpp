@@ -26,6 +26,7 @@ namespace osv::render {
 
 namespace {
 
+using hip::OsvHipFrameArgs;
 using hip::OsvHipPlanePair;
 
 std::mutex& preferredDeviceMutex() {
@@ -223,12 +224,14 @@ struct HipRenderer::Impl {
     DeviceBuffer seamLowScratch;
     DeviceBuffer out;
     FlatDeviceBuffer outRgb48;
+    FlatDeviceBuffer frameArgs;
     PinnedBuffer uploadStaging;
     PinnedBuffer staging;
     std::mutex mutex;
 
     struct PreparedInputs {
         OsvHipPlanePair pair{};
+        const OsvHipFrameArgs* devArgs = nullptr;
         const float* seamPtr = nullptr;
         const float* warpPtr = nullptr;
         const float* blendSeamPtr = nullptr;
@@ -254,6 +257,7 @@ struct HipRenderer::Impl {
         seamLowScratch.release();
         out.release();
         outRgb48.release();
+        frameArgs.release();
         uploadStaging.release();
         staging.release();
     }
@@ -351,7 +355,7 @@ struct HipRenderer::Impl {
             return failStatus(ErrorCode::Gpu, hipErrMessage("hipSetDevice", err));
         }
 
-        std::size_t totalUploadBytes = 0;
+        std::size_t totalUploadBytes = alignUp64(sizeof(OsvHipFrameArgs));
         for (int i = 0; i < 2; ++i) {
             if (!job.planesOnDevice[static_cast<std::size_t>(i)]) {
                 totalUploadBytes += planeUploadBytes(job.planes[static_cast<std::size_t>(i)]);
@@ -421,6 +425,17 @@ struct HipRenderer::Impl {
         prep.pair.p[0] = devPlanes[0];
         prep.pair.p[1] = devPlanes[1];
 
+        OSV_TRY(frameArgs.ensure(sizeof(OsvHipFrameArgs)));
+        auto* pinnedArgs = reinterpret_cast<OsvHipFrameArgs*>(pinnedBase + pinnedOffset);
+        pinnedOffset += alignUp64(sizeof(OsvHipFrameArgs));
+        pinnedArgs->params = job.params;
+        pinnedArgs->planes = prep.pair;
+        err = hipMemcpyAsync(frameArgs.ptr, pinnedArgs, sizeof(OsvHipFrameArgs), hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage("upload frame args", err));
+        }
+        prep.devArgs = static_cast<const OsvHipFrameArgs*>(frameArgs.ptr);
+
         if (job.params.seamSmoothEnabled && prep.blendSeamPtr) {
             const std::size_t bytes = seamLowTableFloats(job.params) * sizeof(float);
             if (bytes == 0) {
@@ -446,8 +461,8 @@ struct HipRenderer::Impl {
         OSV_TRY(out.ensure(outWidthBytes, static_cast<std::size_t>(job.params.outH)));
         const int outPitchFloats = static_cast<int>(out.pitch / sizeof(float));
 
-        const hipError_t err = osvHipLaunchReframe(&job.params, &prep.pair, prep.seamPtr, prep.warpPtr,
-                                                   prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
+        const hipError_t err = osvHipLaunchReframe(prep.devArgs, job.params.outW, job.params.outH, prep.seamPtr,
+                                                   prep.warpPtr, prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
                                                    static_cast<float*>(out.ptr), outPitchFloats, stream);
         if (err != hipSuccess) {
             return failStatus(ErrorCode::Gpu, hipErrMessage("kernel launch", err));
@@ -463,8 +478,8 @@ struct HipRenderer::Impl {
             static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 6u;
         OSV_TRY(outRgb48.ensure(totalBytes));
 
-        const hipError_t err = osvHipLaunchReframeRgb48(&job.params, &prep.pair, prep.seamPtr, prep.warpPtr,
-                                                        prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
+        const hipError_t err = osvHipLaunchReframeRgb48(prep.devArgs, job.params.outW, job.params.outH, prep.seamPtr,
+                                                        prep.warpPtr, prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
                                                         static_cast<std::uint16_t*>(outRgb48.ptr), stream);
         if (err != hipSuccess) {
             return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 kernel launch", err));
