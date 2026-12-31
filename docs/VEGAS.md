@@ -173,10 +173,12 @@ Put it under the generator, lined up with the generator's first frame (or with
 
 VEGAS hands an OpenFX plug-in **CPU images only**, never GPU ones. So the
 plug-ins don't hand the pixels back and forth: decode, stitch, framing, the
-levels and the final packing all stay on the GPU (CUDA on NVIDIA), and only the
+levels and the final packing all stay on the GPU (CUDA), and only the
 finished view crosses back to VEGAS's memory. An NVIDIA card is the
-recommendation here, more than it is in Premiere; without a usable one the
-effects still run, on a slower path.
+recommendation here, more than it is in Premiere. On AMD and Intel the stitch
+and the framing run on the GPU too (AMD HIP in an
+[`openosv-remix` build](AMD_BUILD.md), else OpenCL), but decoding and the levels
+are separate steps. With no usable GPU the effects still run, on the CPU.
 
 **The Preview window's quality decides how hard OpenOSV Source works.** VEGAS
 names a quality with every frame it asks for, and OpenOSV reads it:
@@ -196,7 +198,7 @@ sphere, and no 472 MB sphere in VRAM. They are resampled once instead of
 twice, so the view is sharper too. `OPENOSV_OFX_DIRECT=0` frames the view
 out of the stitched sphere instead, as 0.4.1 did.
 
-The GPU path is on by default in VEGAS only. Set `OPENOSV_OFX_GPU=0` before
+The GPU path is on by default in VEGAS and DaVinci Resolve. Set `OPENOSV_OFX_GPU=0` before
 starting VEGAS to switch it off (every frame then takes the CPU path), or
 `OPENOSV_OFX_GPU=1` to use it in other OpenFX hosts too. The first frame of
 every effect instance logs which path served it. With

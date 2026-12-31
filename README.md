@@ -14,7 +14,7 @@ DJI Avata 360 clips open too (new: not yet tested on Avata footage here).
 ![DaVinci Resolve (preview)](https://img.shields.io/badge/DaVinci%20Resolve-preview-233A51.svg)
 ![VEGAS Pro 17.0 (experimental)](https://img.shields.io/badge/VEGAS%20Pro%2017.0-experimental-3B3B3B.svg)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)
-![GPU: CUDA | OpenCL | Metal](https://img.shields.io/badge/GPU-CUDA%20%7C%20OpenCL%20%7C%20Metal-76B900.svg)
+![GPU: CUDA | HIP | OpenCL | Metal](https://img.shields.io/badge/GPU-CUDA%20%7C%20HIP%20%7C%20OpenCL%20%7C%20Metal-76B900.svg)
 ![HDR: Rec.2100 PQ / HLG](https://img.shields.io/badge/HDR-Rec.2100%20PQ%20%7C%20HLG-orange.svg)
 
 <img src="img/sequence_demo.png" alt="An Osmo 360 clip reframed live in Premiere Pro's Program Monitor, with OpenOSV's on-screen read-out of Pan, Tilt, Roll, Zoom, FOV and Correction" width="900">
@@ -27,6 +27,13 @@ DJI Avata 360 clips open too (new: not yet tested on Avata footage here).
 
 </div>
 
+> **This is OpenOSV Remix**, a fork of
+> [Kemerd/OpenOSV](https://github.com/Kemerd/OpenOSV) 0.6.5. It adds native AMD
+> GPU rendering, faster exports, an on-screen camera in DaVinci Resolve, and
+> encoder controls in OpenOSV Studio: see [what it adds](#what-this-fork-adds).
+> **It has no downloads of its own.** The release zips are the original's and
+> have none of this, so [build it from source](#build-from-source).
+>
 > **macOS is community-tested, and DaVinci Resolve is a preview.** Premiere
 > Pro on Windows is what OpenOSV is built and tested on. The macOS build and
 > the DaVinci Resolve plug-ins compile and pass their tests on CI. Resolve has
@@ -78,7 +85,8 @@ you edit:
 * **DaVinci Resolve too (preview, free or Studio).** Same stitch, same
   camera, same controls, as two OpenFX effects: **OpenOSV Source** opens an
   `.OSV` and stitches it with the importer's own engine, and **OpenOSV 360
-  Reframe** reframes any 360 clip, with CUDA on NVIDIA. See
+  Reframe** reframes any 360 clip, on the GPU with NVIDIA or AMD. Drag the
+  picture in the viewer to aim either one. See
   [`docs/RESOLVE.md`](docs/RESOLVE.md).
 * **VEGAS Pro 17.0 too (experimental).** The same two effects, plus an extension that
   does what an OpenFX generator can't: **Tools > Extensions > OpenOSV > Import OSV...**
@@ -87,6 +95,31 @@ you edit:
 
 Under all of that is a stitcher built to beat the stock one: it measures each
 clip, works out where the lenses disagree, and fixes it.
+
+## What this fork adds
+
+Everything here is new since OpenOSV 0.6.5. The [changelog](CHANGELOG.md) has
+the full list.
+
+* **AMD Radeon cards, natively.** Stitching, optical flow, seam analysis and
+  sun ghost removal run on AMD's HIP runtime. One build covers AMD, NVIDIA and
+  laptops with both. [`docs/AMD_BUILD.md`](docs/AMD_BUILD.md)
+* **Faster 360 exports.** On NVIDIA, frames go from the renderer to the encoder
+  without leaving video memory. On both makes, the next stretch of seam is
+  measured while the current one renders. [`docs/OSVTOOL.md`](docs/OSVTOOL.md)
+* **Drag the picture in DaVinci Resolve.** Both effects have on-screen camera
+  controls, like the Premiere effect's.
+  [`docs/RESOLVE.md`](docs/RESOLVE.md#aiming-in-the-viewer)
+* **More of Resolve on the GPU.** OpenOSV Source can render straight into
+  Resolve's CUDA memory, and OpenOSV 360 Reframe now also runs in Resolve's
+  OpenCL pipeline, which it uses on AMD.
+* **Encoder controls in OpenOSV Studio** for NVENC, AMF, Quick Sync and x265,
+  showing only what your card supports, with a hint on every setting.
+  [`docs/STUDIO.md`](docs/STUDIO.md#encoder-tuning)
+* **The right GPU on laptops and multi-GPU PCs.** The discrete card is picked
+  by default, and you can choose the rendering and encoding GPU yourself.
+* **8K without running out of video memory.** NVENC's lookahead is fitted to
+  the memory that's free.
 
 ## OpenOSV vs DJI's tools
 
@@ -308,8 +341,9 @@ Resolve can't open an `.OSV` on its own, so the clip comes in through a
 generator. It's a preview; [`docs/RESOLVE.md`](docs/RESOLVE.md) has the
 details and what's been checked.
 
-1. **Install** the Resolve zip (see [Download](#download)), then start
-   Resolve. It only looks for plug-ins when it starts.
+1. **Install** the Resolve zip (see [Download](#download)) or, for this fork,
+   [your own build](#build-from-source), then start Resolve. It only looks for
+   plug-ins when it starts.
 2. **Find the effects.** On the Edit page, open **Effects**, select
    **Open FX** and search for **OpenOSV**. The search only looks inside the
    category selected on the left, so select Open FX first.
@@ -319,8 +353,11 @@ details and what's been checked.
    shows how long it is.
 5. **Trim the generator** to that length. OpenFX gives a generator no way to
    tell Resolve how long it is; past the end it renders transparent.
-6. **Aim the camera** with **Preset**, **Pan / Tilt / Roll** and **Zoom**.
-   Every control keyframes with the Inspector's diamonds, and **Keyframe
+6. **Aim the camera** by dragging the picture: choose **Open FX Overlay** in
+   the menu at the viewer's lower left first
+   ([how it works](docs/RESOLVE.md#aiming-in-the-viewer)). Or use **Preset**,
+   **Pan / Tilt / Roll** and **Zoom** in the Inspector. Every control
+   keyframes with the Inspector's diamonds, and **Keyframe
    Easing** gives you DJI Studio's curves. **Output: 360 equirect** hands you
    the whole sphere instead.
 7. **Colour.** **Colour Output** starts at Rec. 709, which suits a new
@@ -329,7 +366,8 @@ details and what's been checked.
    **D-Log M** to grade it yourself with the LUTs in the zip's `LUTs` folder.
 8. **Audio.** A generator has none. `cli\osvtool.exe extract CAM_0001.OSV
    --audio CAM_0001.wav` pulls the clip's track out, lined up with the first
-   frame; put it under the generator.
+   frame; put it under the generator. For more than a clip or two, give
+   [each clip its own timeline](docs/RESOLVE.md#one-timeline-per-clip).
 9. **Any other 360 clip**, like an exported equirect: drop **OpenOSV 360
    Reframe** (Open FX > Filters) on it, and set the clip's **Scaling** to
    **Stretch** (Inspector > Retime and Scaling) so the sphere fills the frame.
@@ -507,11 +545,18 @@ Measured on an RTX 5090 with the 6K test clip.
 | Parallax optical flow across the seam | **2.1–2.7 ms** on the GPU (21–23 ms on 32 CPU threads) |
 | Lens alignment | **0.16–0.33 s**, once per clip, then cached on disk |
 
+Export speeds for 8K 360 video on an RTX 4070 Ti and an RX 6700S are in
+[`docs/OSVTOOL.md`](docs/OSVTOOL.md#speed).
+
 ---
 
 ## Install
 
 ### Download
+
+**These are the original OpenOSV's downloads.** They don't include
+[what this fork adds](#what-this-fork-adds); for that,
+[build it from source](#openosv-remix-amd-and-nvidia).
 
 One download per editor, on the
 [latest release](https://github.com/Kemerd/OpenOSV/releases/latest). Each has
@@ -552,7 +597,8 @@ and batch-render them without an editor
 DaVinci Resolve, free or Studio (first run on 21), or VEGAS Pro 17.0 or later
 (tested on 17.0; 14 to 16 best effort; NVIDIA GPU recommended).
 **GPU:** CUDA on NVIDIA GTX 16 / RTX 20 and newer (Turing, Ampere, Ada,
-Blackwell); OpenCL on AMD and Intel; the CPU when there's nothing else. On an
+Blackwell); HIP on AMD Radeon in this fork's build; OpenCL on other AMD and
+Intel GPUs; the CPU when there's nothing else. On an
 older NVIDIA card, set **Render Device** to OpenCL (Source Settings in
 Premiere, OpenOSV Source > Advanced in Resolve and VEGAS).
 
@@ -570,6 +616,26 @@ the Premiere plug-ins come along when Adobe's SDKs are there:
 Adobe's SDKs may not be redistributed, so they are never committed:
 [`docs/BUILDING.md`](docs/BUILDING.md) (Windows) and
 [`docs/BUILDING_MAC.md`](docs/BUILDING_MAC.md) (macOS) say where to put them.
+
+#### OpenOSV Remix (AMD and NVIDIA)
+
+Builds `osvtool`, OpenOSV Studio and the Resolve / VEGAS bundle for both makes
+of GPU. You need Visual Studio 2022, CMake 3.28+, vcpkg, **both** CUDA 12.8+ and
+the AMD HIP SDK 6.4, whichever card you have:
+
+```powershell
+$env:VCPKG_ROOT = "C:\vcpkg"
+scripts\vsdev.cmd cmake --preset openosv-remix
+scripts\vsdev.cmd cmake --build --preset openosv-remix
+scripts\vsdev.cmd cmake --build build\openosv-remix --target OpenOSVBundleTool
+scripts\install_ofx.ps1 -StageDir build\openosv-remix\plugins\ofx\OpenOSV.ofx.bundle
+```
+
+`osvtool.exe` and `osvgui.exe` are in `build\openosv-remix\bin`. The last two
+lines are for Resolve; close it first. No CUDA toolkit, or no HIP SDK? See
+[`docs/BUILDING.md`](docs/BUILDING.md#openosv-remix-amd-and-nvidia-in-one-build).
+
+#### The original's builds
 
 **Premiere Pro on Windows.** You need Windows 10/11, Visual Studio 2022,
 CMake 3.28+, vcpkg and, for the GPU paths, CUDA 12.9:
@@ -686,11 +752,15 @@ and it runs the `osvtool.exe` beside it (or the one on your `PATH`).
 3. **Check the command.** The **Command** box shows exactly what runs for
    the next clip; **Whole folder** turns it into a loop you can script.
    **Extra arguments** (under Advanced) go on the end of every command:
-   `--range 0-299` renders the first five seconds.
+   `--range 0-299` renders the first 300 frames.
 4. **Start.** Every clip shows its progress and time left, the footer the
    whole batch. **Pause after this clip** stops when the current one is done;
    **Stop** ends it now and deletes the unfinished file. **Log** shows
    osvtool's own output.
+
+**Encoder tuning** opens the settings of the encoder in use, and **Advanced**
+picks the rendering GPU and the decoder. Rest the pointer on any setting for
+what it does and what to choose.
 
 Video needs FFmpeg, as below. The app finds it, links to a download when
 it's missing, and picks the fastest HEVC encoder that works on your machine
@@ -818,7 +888,9 @@ osvtool lut --fit dji --out-transfer pq --size 65 dlogm_to_pq.cube
 | `--no-audio` | Leave the audio out |
 | `--no-spherical-metadata` | Don't tag an equirect video as 360 |
 | `--use-user-defaults` | Start from the Source Settings you saved in Premiere |
-| `--device cpu \| cuda \| opencl` | Force a renderer (default: the best GPU there is) |
+| `--device cpu \| cuda \| hip \| opencl` | Force a renderer (default: the best GPU there is). `hip` is AMD |
+| `--gpu N`, `--encoder-gpu N` | Which GPU renders, and which encodes (default: the discrete one) |
+| `--hw auto \| cuda \| d3d11va \| none` | The video decoder (default: the GPU's, when it has one) |
 
 `osvtool --help` lists the commands, and `osvtool render --help` every
 render option.
@@ -829,7 +901,9 @@ render option.
   engine: parallax correction, carved seam, sky seam fix, lens shading, sun
   ghost removal, stabilisation. Anything you don't set starts at the Source
   Settings defaults. It uses the GPU when there is one: NVDEC and CUDA on
-  NVIDIA, hardware decoding and OpenCL on AMD and Intel.
+  NVIDIA, hardware decoding and HIP on AMD, OpenCL on the rest.
+* **GPUs, encoder tuning and speed** have a page of their own:
+  [`docs/OSVTOOL.md`](docs/OSVTOOL.md).
 * **360 metadata.** An `--mode equirect` `.mp4` / `.mov` comes out tagged as
   360 video (Spherical Video V1 and V2), so YouTube, VR players and 360
   editors open it as a sphere. No Spatial Media Metadata Injector needed.
@@ -849,9 +923,9 @@ For the engineers: what went into this, and where to read about it.
 * **About 87,000 lines of C++20**, with 69,000 more lines of tests: 900+
   automated tests, many of them rendering the real 6K test clip end to end
   on the GPU. The panel has its own JavaScript test suite.
-* **One pixel kernel, three backends.** The same C-subset shader compiles as
-  C++, CUDA and OpenCL, and the three renderers are tested against each
-  other. Strict floating-point flags keep them in agreement.
+* **One pixel kernel, every backend.** The same C-subset shader compiles as
+  C++, CUDA, HIP, OpenCL and Metal, and the renderers are tested against the
+  CPU's. Strict floating-point flags keep them in agreement.
 * **Everything parsed from scratch:** an ISO-BMFF (MP4) walker, a
   hand-written protobuf decoder for the camera's metadata, and the camera's
   own index and nested movie boxes. Every read is bounds-checked, and the
@@ -885,7 +959,7 @@ For the engineers: what went into this, and where to read about it.
 | `osv::geom` | Fisheye model, extrinsics, virtual cameras, gyro attitude, stabilisation, seam search |
 | `osv::color` | D-Log M, BT.2100 PQ / HLG, looks, `.cube` export, colour-mode detection |
 | `osv::video` | FFmpeg (LGPL) HEVC decoding, frame-accurate seek, NVDEC / D3D11VA |
-| `osv::render` | The shared kernel and its CPU, CUDA and OpenCL renderers, plus the stitch analyses |
+| `osv::render` | The shared kernel and its CPU, CUDA, HIP, OpenCL and Metal renderers, plus the stitch analyses |
 | `osv::io` | PNG / TIFF / EXR writers, MP4 through `ffmpeg.exe`, gyro CSV |
 
 **Read more:**
@@ -894,6 +968,9 @@ For the engineers: what went into this, and where to read about it.
 * [`docs/COLOR.md`](docs/COLOR.md): the colour pipeline.
 * [`docs/GEOMETRY.md`](docs/GEOMETRY.md) and [`docs/FORMAT.md`](docs/FORMAT.md): the lens model and the `.OSV` format.
 * [`docs/DIRECT_GPU.md`](docs/DIRECT_GPU.md): the GPU render path.
+* [`docs/OSVTOOL.md`](docs/OSVTOOL.md): choosing GPUs, encoding, tuning and speed.
+* [`docs/AMD_BUILD.md`](docs/AMD_BUILD.md): AMD Radeon cards.
+* [`docs/STUDIO.md`](docs/STUDIO.md) and [`docs/RESOLVE.md`](docs/RESOLVE.md): the batch app and the Resolve plug-ins.
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): how the pieces fit together.
 * [`docs/CITATIONS.md`](docs/CITATIONS.md): every paper and standard the project builds on.
 * [`docs/ROADMAP.md`](docs/ROADMAP.md): what's next.
@@ -911,7 +988,8 @@ and DJI Studio are trademarks of SZ DJI Technology Co., Ltd.; Adobe, Premiere
 Pro and After Effects are trademarks of Adobe Inc.; DaVinci Resolve is a
 trademark of Blackmagic Design Pty. Ltd.; VEGAS and VEGAS Pro are trademarks of
 their respective owners; NVIDIA and CUDA are trademarks of
-NVIDIA Corporation; Apple, macOS and Metal are trademarks of Apple Inc.;
+NVIDIA Corporation; AMD, Radeon and ROCm are trademarks of Advanced Micro
+Devices, Inc.; Apple, macOS and Metal are trademarks of Apple Inc.;
 Windows is a trademark of Microsoft Corporation; OpenCL is a trademark of
 Apple Inc. used by permission by Khronos. All other trademarks belong to
 their owners. The names are used only to say what OpenOSV works with.

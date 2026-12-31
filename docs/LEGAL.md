@@ -28,7 +28,8 @@ DJI, Osmo and Osmo 360 are trademarks of SZ DJI Technology Co., Ltd. Adobe,
 Premiere Pro and After Effects are trademarks of Adobe Inc. DaVinci Resolve
 is a trademark of Blackmagic Design Pty. Ltd. VEGAS and VEGAS Pro are trademarks
 of their respective owners. NVIDIA and CUDA are trademarks
-of NVIDIA Corporation. Apple, macOS and Metal are trademarks of Apple Inc.
+of NVIDIA Corporation. AMD, Radeon and ROCm are trademarks of Advanced Micro
+Devices, Inc. Apple, macOS and Metal are trademarks of Apple Inc.
 Windows is a trademark of Microsoft Corporation. OpenCL is a trademark of
 Apple Inc. used by permission by Khronos. All other names belong to their
 owners.

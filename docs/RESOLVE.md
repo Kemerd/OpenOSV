@@ -1,9 +1,10 @@
 # DaVinci Resolve (OpenFX)
 
-**Status: a preview, with one run inside DaVinci Resolve so far:** Resolve
-21 (free) on Windows, where both effects load and OpenOSV Source stitches and
-frames a clip. OpenOSV 360 Reframe hasn't been tried inside Resolve yet, and
-nobody has run either effect in Resolve on macOS. Both pass their tests
+**Status: a preview.** OpenOSV Source has been used inside Resolve 21 (free)
+and Resolve 21.2.2 on Windows. OpenOSV 360 Reframe loads there but
+hasn't been tried in a real edit yet. On macOS,
+[one user](https://github.com/Kemerd/OpenOSV/issues/2) has the plug-ins
+working on an M4. Both effects pass their tests
 against a strict mock OpenFX host that loads the real `OpenOSV.ofx` and
 drives it the way a host does (`tests/ofx`). If you try it, especially on a
 Mac, please report what you see, or send a fix: see
@@ -19,7 +20,7 @@ so that one search finds both:
 | Effect | Kind | What it does |
 |---|---|---|
 | **OpenOSV Source** | Generator | Opens a DJI Osmo 360 `.OSV` (or its `.LRF` proxy) and stitches it with the Premiere importer's engine. It outputs either a reframed view or the whole 360 sphere. |
-| **OpenOSV 360 Reframe** | Filter | Points the Premiere effect's virtual camera into any equirectangular clip. On Windows it renders on the GPU (CUDA) when Resolve hands over CUDA images; otherwise, and on a Mac, on all CPU cores. |
+| **OpenOSV 360 Reframe** | Filter | Points the Premiere effect's virtual camera into any equirectangular clip. On Windows it renders on the GPU when Resolve hands over CUDA images (NVIDIA) or OpenCL ones (AMD, Intel); otherwise, and on a Mac, on all CPU cores. |
 
 Both effects compile the Premiere plug-ins' own source files, not a port of
 them:
@@ -43,10 +44,25 @@ Resolve only looks for plug-ins when it starts, so close it first.
 the plug-ins out again. The Premiere Pro plug-ins are the other download;
 the two install independently.
 
+The release is the original OpenOSV's. The viewer controls and the AMD support
+described here are only in this fork, so build it from source.
+
 **From source.** The bundle needs **no Adobe SDK**: every build makes it
 (`OSV_BUILD_OFX`, on by default), with or without the Premiere plug-ins.
 
-Windows (Visual Studio 2022, CMake, vcpkg; CUDA for the GPU path):
+OpenOSV Remix on Windows, for NVIDIA and AMD
+([what it needs](BUILDING.md#openosv-remix-amd-and-nvidia-in-one-build)):
+
+```powershell
+$env:VCPKG_ROOT = "C:\vcpkg"
+scripts\vsdev.cmd cmake --preset openosv-remix
+scripts\vsdev.cmd cmake --build --preset openosv-remix
+scripts\vsdev.cmd cmake --build build\openosv-remix --target OpenOSVBundleTool
+scripts\install_ofx.ps1 -StageDir build\openosv-remix\plugins\ofx\OpenOSV.ofx.bundle
+```
+
+Windows, without AMD's HIP (Visual Studio 2022, CMake, vcpkg; CUDA for the GPU
+path):
 
 ```powershell
 $env:VCPKG_ROOT = "C:\vcpkg"
@@ -95,7 +111,36 @@ Resolve can't open `.OSV` files, so the clip comes in through the generator.
    controls: Preset, Lens, Pan / Tilt / Roll, FOV, Correction Angle and Zoom
    (DJI lens), Classic FOV / Distortion (Classic lens), Keyframe Easing and
    Smooth Keyframes. They keyframe in the Inspector. Choosing a preset,
-   switching lens or typing a Zoom behaves exactly as in Premiere.
+   switching lens or typing a Zoom behaves exactly as in Premiere. Or
+   [drag the picture](#aiming-in-the-viewer).
+
+### Aiming in the viewer
+
+Both effects have the Premiere effect's on-screen controls. Select the clip,
+then choose **Open FX Overlay** in the menu at the viewer's lower left. A
+crosshair, two side arcs and four corner grips appear, and the one under the
+pointer turns amber.
+
+| Drag | Does |
+|---|---|
+| The open picture | **Pan and tilt**: the scene follows the pointer |
+| `Shift` + the picture | Pan or tilt only, whichever way you move first |
+| A side arc, or `Alt` + the picture | **Roll** |
+| A corner grip, or `Ctrl` + the picture | **Zoom**: down is wider, up is tighter |
+
+* **`Shift`, `Ctrl` and `Alt`** can be pressed or let go mid-drag on the open
+  picture. If Resolve keeps one for itself, use the arcs and grips.
+* **Zoom on the DJI lens** moves FOV and Correction Angle together, as DJI
+  Studio does. On the Classic lens it moves the FOV alone.
+* **Keyframes:** a drag adds a keyframe only to a control that already has one.
+  Otherwise it changes the whole clip. To animate a move, first set a keyframe
+  in the Inspector on each control you want to move.
+* **Undo:** each drag is one step.
+* **OpenOSV Source** shows the overlay in **Reframed view** only; 360 equirect
+  has no camera to aim.
+* **The numbers:** a read-out of the angles appears where the host has OpenFX
+  1.5's drawing suite. Resolve 21.2.2 reports OpenFX 1.4, so expect the handles
+  without it there. The Inspector always has the values.
 
 **Output**
 
@@ -151,18 +196,63 @@ ffmpeg -i CAM_0001.aac -c copy CAM_0001.m4a
 ```
 
 Line the audio up with the generator's first frame, or with **Start Frame**
-if you moved it.
+if you moved it. Then select both and choose **Clip > Link Clips**, so they
+move together.
+
+### One timeline per clip
+
+A generator has no length or sound of its own, so cutting it up on the main
+timeline takes care. It's easier to give each `.OSV` its own timeline and edit
+with those: each then behaves like a normal clip, with its sound attached.
+
+1. **Make a template.** Create a timeline at the clip's own frame rate. Resolve
+   won't change it once there's something on the timeline, so untick **Use
+   Project Settings** and set it on the **Format** tab. `osvtool probe` and the
+   generator's **Clip** line both show the rate.
+2. **Fill it:** OpenOSV Source on a video track, its audio underneath from the
+   same frame, and your colour and stabilisation settings.
+3. **Duplicate it for each clip.** In the copy, choose the new `.OSV`, swap the
+   audio, and trim the generator to the new length.
+4. **Edit with the timelines.** Drag them from the Media Pool into your main
+   timeline and cut them there. To reframe a shot, open its own timeline.
+
+* The same clip used twice shares one framing. Duplicate its timeline for a
+  second angle.
+* Don't move or rename an `.OSV` afterwards: the generator holds its path.
+* If you lower **Sphere Size** to cut faster, set it back before exporting.
+
+### Stabilisation
+
+It uses the camera's gyro, which only the `.OSV` holds. **OpenOSV Source** can
+change it at any time. A stitched MP4 no longer has the gyro data, so set
+`--stab` (or Studio's **Stabilisation**) *when you render* a file for OpenOSV
+360 Reframe.
 
 ### Speed
 
-The generator stitches the whole native sphere (6000 x 3000 for 6K) for every
-frame, on the GPU through the importer's own CUDA or OpenCL renderer, then
-frames the view from it on the CPU. That is Premiere's default path too. For
-smoother playback, try one of these:
+In **Reframed view**, OpenOSV Source stitches only the pixels the camera sees,
+straight from the two fisheyes. A 1080p view is 2 megapixels, not the 29.5 of an
+8K sphere.
+
+| GPU | OpenOSV Source | OpenOSV 360 Reframe |
+|---|---|---|
+| **NVIDIA** | Decode, stitch and framing in video memory. The view goes straight into Resolve's CUDA image when Resolve gives it one, else it's downloaded once | On Resolve's own CUDA stream |
+| **AMD** | HIP, or OpenCL without AMD's runtime, decoding the next frame while this one renders | In Resolve's OpenCL pipeline |
+| **None** | All CPU cores | All CPU cores |
+
+For smoother playback, try one of these:
 
 - set **Sphere Size** to 4K or 2K while cutting;
 - use Resolve's proxy / render cache;
-- turn off **Seam Search** in Stitching.
+- turn off **Seam Search** in Stitching;
+- close other programs that use video memory. When too little is free, the clip
+  is decoded on the CPU, and the log says `VRAM budget of ... is smaller than one
+  frame pair`.
+
+Two environment variables, set before Resolve starts, help track down a
+problem. `OPENOSV_OFX_DIRECT=0` frames the view out of the whole stitched sphere.
+`OPENOSV_OFX_GPU=0` turns off the plug-in's own GPU path for the images Resolve
+hands over in system memory.
 
 ## Reframing other 360 footage
 
@@ -181,15 +271,17 @@ because the sphere is squeezed to the timeline's size first. For `.OSV`
 clips, use **OpenOSV Source** in Reframed view instead: it frames the view
 from the clip's native sphere with no squeeze.
 
-On an NVIDIA machine with Resolve's GPU processing mode set to CUDA, the
-filter renders on the GPU, on Resolve's own CUDA stream. Otherwise it renders
-on all CPU cores.
+The filter follows Resolve's GPU processing mode: CUDA on NVIDIA, OpenCL on
+AMD and Intel, both without the picture leaving video memory. Otherwise it
+renders on all CPU cores.
 
 ## Reporting a problem
 
 Please open an issue, or better, a pull request, at
 <https://github.com/Kemerd/OpenOSV/issues>. That goes double for a Mac:
-nobody on the project has one to test on.
+nobody on the project has one to test on. If you use this fork, say so, and
+check whether the original does it too: AMD HIP, the viewer controls and
+OpenCL in the filter are this fork's.
 
 Everything the plug-ins do is logged to
 `%LOCALAPPDATA%\OpenOSV\OpenOSVOfx.log`. Set `OSV_PLUGIN_LOG_LEVEL=debug`
@@ -214,7 +306,11 @@ The following is checked by `tests/ofx` on every build:
   that the plug-in's own writes are ignored.
 - The CUDA path on a CUDA device, against the CPU path: on the host's
   stream; with no stream; with no context current; after the host recreates
-  its context.
+  its context. For OpenOSV Source too: 360 equirect, the direct view and the
+  view through the sphere.
+- The filter's OpenCL path, with buffers and with images, against the CPU path.
+- The viewer controls: pan and tilt, roll, zoom, the read-out, and that they
+  step aside in 360 equirect and aren't offered to VEGAS.
 - On the sample clip:
   - the generator's sphere is the importer's stitch, with Start Frame
     working;
@@ -243,14 +339,19 @@ Seen in DaVinci Resolve 21 (free) on Windows:
 - **The Inspector** shows one lens's controls at a time
   (`kOfxParamPropSecret`, with `kOfxParamPropEnabled` as a fallback).
 
+Seen in Resolve 21.2.2 on Windows with an RTX 4070 Ti, in the plug-in's log:
+OpenOSV Source on `.OSV` and `.LRF` clips at timeline rates of 50 and 60,
+rendered on the plug-in's own CUDA path. Resolve reports OpenFX 1.4 with
+overlays and CUDA rendering supported.
+
 Not checked inside Resolve yet:
 
-- **OpenOSV 360 Reframe**, on the CPU or on Resolve's CUDA images.
+- **OpenOSV 360 Reframe** in a real edit, on any of its paths.
 - **Colour management.** How a colour-managed project interprets a
   generator's output. See [Colour](#colour).
 - **Playback speed inside Resolve.**
-- **macOS inside Resolve at all.** The bundle builds and passes its tests on
-  a Mac, but nobody has loaded it into Resolve on one. On a Mac the stitch
+- **macOS, by the project.** The bundle builds and passes its tests on a Mac,
+  and one user has it working in Resolve on an M4. On a Mac the stitch
   runs on the GPU (Metal, through the clip engine). OpenOSV 360 Reframe renders
   on the CPU: Resolve hands a Mac plug-in Metal buffers, and a Metal path for
   the filter isn't written yet.
@@ -262,7 +363,9 @@ Not checked inside Resolve yet:
 | `plugins/ofx/OfxMain.cpp` | Module exports, load / unload, DllMain |
 | `plugins/ofx/OfxHost.*` | Defensive wrappers around the OpenFX suites |
 | `plugins/ofx/OfxCamera.*` | The camera controls: describe, read (easing, smoothing), supervise |
-| `plugins/ofx/OfxReframe.*`, `OfxRender.*`, `OfxCuda.*`, `OfxReframeKernel.cu` | The filter, its CPU loop and its CUDA launch |
+| `plugins/ofx/OfxReframe.*`, `OfxRender.*`, `OfxCuda.*`, `OfxOpenCl.*`, `OfxReframeKernel.cu` | The filter, its CPU loop and its CUDA and OpenCL launches |
+| `plugins/ofx/OfxInteract.*` | The viewer controls, over `plugins/reframe/ReframeUi.*`, which Premiere's use too |
+| `plugins/ofx/OfxGpuView.*`, `OfxGpuPipeline.*` | The generator's own GPU path |
 | `plugins/ofx/OfxSource.*`, `OfxSourceParams.*`, `OfxFileDialog.*` | The generator, its stitch controls, the Choose File dialog |
 | `plugins/importer/EngineNoDirect.cpp` | The clip engine's answer when there is no direct GPU path, which an OpenFX host never has |
 | `plugins/ofx/openfx/` | OpenFX 1.5.1 headers, vendored (BSD-3-Clause) |

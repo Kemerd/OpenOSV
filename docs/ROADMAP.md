@@ -104,9 +104,22 @@ the presets - remains the one thing a human has to confirm.
   undocumented and were derived from the installed application; the evidence
   is recorded in `presets/README.md` and docs/PREMIERE.md.
 
+## OpenOSV Remix - this fork (DONE)
+
+Built on OpenOSV 0.6.5; the [changelog](../CHANGELOG.md) has the details.
+
+* Native AMD HIP rendering and analysis, and one build for AMD and NVIDIA.
+* Direct NVENC encoding from video memory, and seam measurement ahead of the
+  render.
+* Viewer controls in DaVinci Resolve, CUDA output from OpenOSV Source and
+  OpenCL rendering in OpenOSV 360 Reframe.
+* GPU selection and encoder tuning in `osvtool` and OpenOSV Studio.
+
+Still open: OpenOSV 360 Reframe in a real Resolve edit, AMD GPUs other than the
+RX 6700S, and HDR or colour-managed Resolve projects.
+
 ## Later
 
-* DaVinci Resolve OpenFX plug-in reusing the same kernel.
 * Lens shading: a per-camera flat-field calibration (a pan-head sky sweep)
   for footage without sky.  The per-clip correction measured from each lens's
   own sky exists (Source Settings "Lens Shading", WP-VIGNETTE).
