@@ -554,6 +554,9 @@ public:
     /// empty before the first frame).
     [[nodiscard]] std::string rendererName() const;
 
+    /// Same as rendererName(), for callers that already hold lock().
+    [[nodiscard]] const std::string& rendererNameLocked() const noexcept { return m_rendererName; }
+
     // ---- [WP-IMPORTER] the importer's own frame, straight into the PPix ----
     /// How the importer's own frames reach the host (see renderFrameToHost).
     enum class FramePath : int {

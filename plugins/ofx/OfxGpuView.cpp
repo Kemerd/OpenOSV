@@ -594,8 +594,10 @@ bool renderSourceToHostCuda(ImporterInstance& clip, std::uint32_t index, bool re
             src.isBgra = 0;
             src.flipY = 0;
             std::string launchErr;
-            // Synchronize (stream = nullptr) before releasing cudaRendererOutputMutex().
-            if (!cuda::launchReframe(view.params, src, frame.data, dstData, target, nullptr, launchErr)) {
+            // Synchronize before releasing cudaRendererOutputMutex(), handling
+            // both same-context and cross-context host CUDA buffers.
+            if (!cuda::launchReframeDeviceToHostCuda(view.params, src, frame.data, frame.cuContext, dstData, target,
+                                                     hostStream, launchErr)) {
                 return failStatus(ErrorCode::Gpu,
                                   launchErr.empty() ? std::string("CUDA sphere reframe failed") : launchErr);
             }

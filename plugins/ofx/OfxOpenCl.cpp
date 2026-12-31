@@ -265,10 +265,14 @@ bool programFor(cl_command_queue queue, CachedProgram& out, std::string& error) 
         return false;
     }
 
-    err = clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", nullptr, nullptr);
+    err = clBuildProgram(program, 1, &device,
+                         "-cl-std=CL1.2 -cl-fp32-correctly-rounded-divide-sqrt -cl-single-precision-constant",
+                         nullptr, nullptr);
     if (err != CL_SUCCESS) {
-        // Retry with empty options if the driver does not support the flag.
-        err = clBuildProgram(program, 1, &device, "", nullptr, nullptr);
+        // Retry without optional FP32 flags if the driver does not support them,
+        // keeping -cl-std=CL1.2 so OpenCL 3.0 compilers (NVIDIA/Intel) do not
+        // default to generic address spaces that reject OSV_PRIVATE pointers.
+        err = clBuildProgram(program, 1, &device, "-cl-std=CL1.2", nullptr, nullptr);
     }
     if (err != CL_SUCCESS) {
         size_t logLen = 0;

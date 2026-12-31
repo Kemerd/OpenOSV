@@ -983,7 +983,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
         return !(c == '0' || c == 'f' || c == 'F' || c == 'n' || c == 'N' ||
                  ((c == 'o' || c == 'O') && (d == 'f' || d == 'F')));
     }();
-    if (directWanted && frameW > 0 && frameH > 0) {
+    if (gpu::ownGpuWanted() && directWanted && frameW > 0 && frameH > 0) {
         bool directRefused = false;
         std::string refusal;
         const ImporterInstance::JobRetarget directRetarget = [&](render::RenderJob& stitchJob) -> Status {
@@ -1014,7 +1014,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
             PluginLog::oncef("ofx/source/direct-noncuda", PluginLog::Level::Info,
                              "ofx source: rendering reframed view directly from fisheyes on '{}' ({}x{} instead of "
                              "{}x{} sphere)",
-                             engine->rendererName(), frameW, frameH, sphere.width, sphere.height);
+                             engine->rendererNameLocked(), frameW, frameH, sphere.width, sphere.height);
             if (copyStitchedFrame(*directRendered.value(), *outputView, window, frame, levels, pool.get())) {
                 return kOfxStatOK;
             }

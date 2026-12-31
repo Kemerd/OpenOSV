@@ -58,6 +58,17 @@ namespace osv::ofx::cuda {
                                              void* srcContext, void* dstData, const OsvOfxTarget& target,
                                              void* hostStream, std::string& error) noexcept;
 
+/// Zero-copy OpenFX 1.5 CUDA sphere-reframe fallback for OpenOSV Source:
+/// reframe a top-down equirect device frame (`sourceRow0`, living in
+/// `srcContext`) into the host's bottom-up CUDA output image (`dstData`) on
+/// `hostStream`, handling both same-context and cross-context VRAM transfers
+/// and synchronizing before returning so the caller may release the renderer
+/// output lock.
+[[nodiscard]] bool launchReframeDeviceToHostCuda(const OsvReframeParams& params, const OsvRgbaSource& source,
+                                                 const void* sourceRow0, void* srcContext, void* dstData,
+                                                 const OsvOfxTarget& target, void* hostStream,
+                                                 std::string& error) noexcept;
+
 /// Forget every loaded module (called on the last kOfxActionUnload).  The
 /// modules themselves are NOT unloaded: by then the host may already have
 /// destroyed the contexts they live in, and unloading into a dead context is
