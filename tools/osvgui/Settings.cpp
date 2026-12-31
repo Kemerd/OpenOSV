@@ -262,6 +262,9 @@ void sanitise(GuiSettings& s) noexcept {
         s.pitch = clampFinite(s.pitch, -90.0, 90.0, 0.0);
         s.roll = clampFinite(s.roll, -180.0, 180.0, 0.0);
         s.crf = std::clamp(s.crf, 0, 51);
+        s.nvencBitrateMbps = std::clamp(s.nvencBitrateMbps, 0, 500);
+        s.nvencMaxrateMbps = std::clamp(s.nvencMaxrateMbps, 0, 500);
+        s.nvencBufsizeMbps = std::clamp(s.nvencBufsizeMbps, 0, 500);
         s.nvencLookahead = std::clamp(s.nvencLookahead, 0, 32);
         s.nvencAqStrength = std::clamp(s.nvencAqStrength, 1, 15);
         s.nvencGop = std::clamp(s.nvencGop, 0, 300);
@@ -354,6 +357,9 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["nvencPreset"] = s.nvencPreset;
         encoding["nvencTune"] = s.nvencTune;
         encoding["nvencRc"] = s.nvencRc;
+        encoding["nvencBitrateMbps"] = s.nvencBitrateMbps;
+        encoding["nvencMaxrateMbps"] = s.nvencMaxrateMbps;
+        encoding["nvencBufsizeMbps"] = s.nvencBufsizeMbps;
         encoding["nvencMultipass"] = s.nvencMultipass;
         encoding["nvencSplitEncode"] = s.nvencSplitEncode;
         encoding["nvencLookahead"] = s.nvencLookahead;
@@ -493,6 +499,9 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readString(*e, "nvencPreset", out.nvencPreset);
             readString(*e, "nvencTune", out.nvencTune);
             readString(*e, "nvencRc", out.nvencRc);
+            readInt(*e, "nvencBitrateMbps", out.nvencBitrateMbps);
+            readInt(*e, "nvencMaxrateMbps", out.nvencMaxrateMbps);
+            readInt(*e, "nvencBufsizeMbps", out.nvencBufsizeMbps);
             readString(*e, "nvencMultipass", out.nvencMultipass);
             readString(*e, "nvencSplitEncode", out.nvencSplitEncode);
             readInt(*e, "nvencLookahead", out.nvencLookahead);

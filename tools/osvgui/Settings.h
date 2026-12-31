@@ -399,6 +399,9 @@ struct GuiSettings {
     std::string nvencPreset = "p7";           ///< kNvencPresets
     std::string nvencTune = "hq";             ///< kNvencTunes
     std::string nvencRc = "vbr";              ///< kNvencRcs
+    int nvencBitrateMbps = 0;                 ///< -b:v <N>M (0 = uncapped CQ / -b:v 0, 1..500; VBR)
+    int nvencMaxrateMbps = 0;                 ///< -maxrate <N>M (0 = uncapped, 1..500; VBR / capped CQ)
+    int nvencBufsizeMbps = 0;                 ///< -bufsize <N>M (0 = auto, 1..500; VBR / capped CQ)
     std::string nvencMultipass = "fullres";   ///< kNvencMultipasses
     std::string nvencSplitEncode;             ///< kNvencSplitEncodeModes (-split_encode_mode)
     int nvencLookahead = 32;                  ///< -rc-lookahead (0..32)

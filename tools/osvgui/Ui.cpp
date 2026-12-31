@@ -2158,6 +2158,9 @@ void App::drawEncodingCard(float) {
                 s.nvencPreset = "p7";
                 s.nvencTune = "hq";
                 s.nvencRc = "vbr";
+                s.nvencBitrateMbps = 0;
+                s.nvencMaxrateMbps = 0;
+                s.nvencBufsizeMbps = 0;
                 s.nvencMultipass = "fullres";
                 s.nvencSplitEncode.clear();
                 s.nvencLookahead = 32;
@@ -2214,8 +2217,50 @@ void App::drawEncodingCard(float) {
             comboRow("Rate control", "##nvencRc", kNvencRcs, s.nvencRc, on,
                      "Controls how NVENC targets visual quality across scenes.\n\n"
                      "Recommendations:\n"
-                     "- VBR (CQ quality): Adapts bitrate to motion and detail using the Quality slider (recommended for almost all renders).\n"
+                     "- VBR (CQ quality): Adapts bitrate to motion and detail using the Quality slider (recommended for almost all renders). Leave Target at 0 for pure CQ, or set Max/Buffer for capped CQ.\n"
                      "- ConstQP: Locks a fixed quantizer on every frame (predictable quality for testing or mastering, larger files).");
+            if (s.nvencRc == "vbr") {
+                const float bw = ui::rowLabel(
+                    "Target (Mbps)", on,
+                    "Average target bitrate (-b:v) in megabits per second. Leave at 0 for quality-driven CQ (-b:v 0).\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360 / HDR (CQ quality): 0 (recommended — lets NVENC follow the Quality slider).\n"
+                    "- Fixed-budget 8K 360 VBR: 120-150 Mbps (with Max ~200 Mbps).\n"
+                    "- 4K 360 or reframed 4K: 45-80 Mbps.");
+                ImGui::SetNextItemWidth(bw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencBitrate", &s.nvencBitrateMbps, 0, 0)) {
+                    s.nvencBitrateMbps = std::clamp(s.nvencBitrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float mw = ui::rowLabel(
+                    "Max (Mbps)", on,
+                    "Peak bitrate ceiling (-maxrate) allowed during noisy, complex, or fast-motion scenes.\n\n"
+                    "Recommendations:\n"
+                    "- Uncapped archival CQ: 0 (no ceiling; noisy 8K scenes can spike >200 Mbps).\n"
+                    "- Capped CQ for VR headsets (Quest / Vision Pro) & predictable sizes: 150-200 Mbps (keep Target at 0).\n"
+                    "- Target VBR: ~1.3x-1.6x Target.");
+                ImGui::SetNextItemWidth(mw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencMaxrate", &s.nvencMaxrateMbps, 0, 0)) {
+                    s.nvencMaxrateMbps = std::clamp(s.nvencMaxrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float bfw = ui::rowLabel(
+                    "Buffer (Mbps)", on,
+                    "VBV decoder buffer size (-bufsize) controlling how long peak bitrate bursts may last.\n\n"
+                    "Recommendations:\n"
+                    "- Uncapped CQ: 0 (Auto).\n"
+                    "- Capped CQ / general 8K 360: 1.0x-1.5x Max (e.g. 200-300 Mbps for 200 Mbps Max).\n"
+                    "- Strict VR headset playback limits: equal to Max.");
+                ImGui::SetNextItemWidth(bfw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencBufsize", &s.nvencBufsizeMbps, 0, 0)) {
+                    s.nvencBufsizeMbps = std::clamp(s.nvencBufsizeMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                ui::caption("Bitrates in Mbps (0 = Uncapped / Auto, max 500). Leave Target at 0 for CQ quality.");
+            }
             comboRow("Multipass", "##nvencMultipass", kNvencMultipasses, s.nvencMultipass, on,
                      "Performs a second frame pass to refine bitrate and macroblock allocation.\n\n"
                      "Recommendations:\n"

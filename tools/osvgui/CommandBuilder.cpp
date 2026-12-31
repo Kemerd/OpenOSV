@@ -435,6 +435,16 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
             if (settings.nvencRc == "constqp") {
                 appendFlag(extra, "-qp", std::to_string(settings.crf));
             }
+        } else {
+            if (settings.nvencBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.nvencBitrateMbps) + "M");
+            }
+            if (settings.nvencMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.nvencMaxrateMbps) + "M");
+            }
+            if (settings.nvencBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.nvencBufsizeMbps) + "M");
+            }
         }
         if (settings.nvencMultipass != "fullres") {
             appendFlag(extra, "-multipass", settings.nvencMultipass);
