@@ -116,7 +116,7 @@ yours will differ.
 
 **Without start-up:** frames 31 to 300 of each export, median of two or three runs.
 
-| Version | D1_V8 (50 fps) | D4_V11 (30 fps) |
+| Version | Clip 1 (50 fps) | Clip 2 (30 fps) |
 |---|---|---|
 | OpenOSV 0.6.5 | 3.5 fps, 286 ms | 3.2 fps, 309 ms |
 | Remix, defaults | 11.5 fps, 87 ms | 10.4 fps, 96 ms |
@@ -127,7 +127,7 @@ yours will differ.
 Opening the clip, measuring it and finishing the file take a few seconds, which
 matters less the longer the export.
 
-| Version | D1_V8 (50 fps) | D4_V11 (30 fps) |
+| Version | Clip 1 (50 fps) | Clip 2 (30 fps) |
 |---|---|---|
 | OpenOSV 0.6.5 | 3.2 fps, 313 ms | 3.0 fps, 328 ms |
 | Remix, defaults | 8.8 fps, 114 ms | 8.2 fps, 122 ms |
@@ -146,25 +146,61 @@ matters less the longer the export.
   ran one at a time, alternating between versions.
 * **The original encodes with preset p5** in one pass; the remix defaults to p7
   in two passes with lookahead. Bitrates came out within 3% of each other: about
-  100 Mbps for D1_V8 and 49 for D4_V11.
+  100 Mbps for clip 1 and 49 for clip 2.
 * **The original decoded through D3D11VA** and piped 16-bit RGB to `ffmpeg.exe`.
   The remix decoded with NVDEC and encoded straight from video memory.
-* **The footage matters.** With the fast settings, the start of D4_V11 takes about
-  80 ms per frame to stitch, against 21 for D1_V8. It varies within a clip too:
-  300 frames from the middle of D4_V11 rendered more than twice as fast as its
+* **The footage matters.** With the fast settings, the start of clip 2 takes about
+  80 ms per frame to stitch, against 21 for clip 1. It varies within a clip too:
+  300 frames from the middle of clip 2 rendered more than twice as fast as its
   start.
 * **The log's own figure is lower.** `render timing` counts the clip's first
   measurements, about 3 seconds, so on a short export it reads well below the
   speed you'll see on a long one.
 
-### RX 6700S, before and after the look-ahead
+### RX 6700S, against the original
+
+300 frames of a 50 fps clip, timed from start to finish. One run each, so treat
+small differences with care:
+
+| Version | `--device` | Time | Speed |
+|---|---|---|---|
+| OpenOSV 0.6.5 | `opencl` | 403.9 s | 0.74 fps |
+| Remix | `opencl` | 339.6 s | 0.88 fps |
+| Remix | `hip` | 33.0 s | 9.1 fps |
+
+* **The command:** `osvtool render <clip> --range 0-299 --mode equirect --size
+  7680x3840 --device <device> --codec hevc_amf --crf 18`, with D3D11VA decoding
+  and Adrenalin 26.12.1.
+* **Two GPUs:** the laptop also has a Radeon 680M. OpenOSV 0.6.5 can't choose the
+  encoder's GPU, so it encoded there; the remix did everything on the RX 6700S.
+  The remix's OpenCL run did too, and it still spent 1,110 ms per frame
+  stitching, so the encoder isn't what holds OpenCL back.
+* **Stitching with HIP** took 98 ms per frame, counting the clip's first
+  measurements.
+
+### RX 6700S, step by step
+
+100 frames of a 30 fps clip with HIP, D3D11VA and `hevc_amf`. The speed
+is the log's `render timing`:
+
+| Commit | Change | Speed |
+|---|---|---|
+| `b0e100f` | Frames packed on the GPU | 1.2 fps |
+| `673c56e` | Kernel parameters moved out of scratch memory | 4.6 fps |
+| `41b1dc7` | Seam kernels, read-back, decoding one frame ahead | 4.5 fps (the GPU was faster, but FFmpeg's colour conversion held it back) |
+| `872894d` | 10-bit YCbCr packed on the GPU | 6.4 fps |
+| `26f89a6` | Kernel launch and upload | 6.8 fps |
+
+Longer exports run faster, because the start-up is spread over more frames: at
+`872894d`, a whole clip of 23,631 frames averaged 9.0 fps.
+
+Measuring seams ahead (`0a952cd`) came later. It was timed on short runs of
+two clips, leaving out the first frames:
 
 | Clip | Before | After |
 |---|---|---|
-| 1 | 93 ms per frame | 75 ms |
-| 2 | 97 ms per frame | 81 ms |
-
-With HIP, D3D11VA and `hevc_amf`. Both columns are the remix.
+| 1 | 92.7 ms per frame | 74.7 ms |
+| 2 | 97.4 ms per frame | 81.0 ms |
 
 ## Switches for troubleshooting
 

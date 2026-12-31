@@ -10,7 +10,7 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ### Added
 
-* **AMD HIP renderer and analyses.** The stitch, reframe, DIS optical flow, seam bands and sun ghost removal run natively on AMD Radeon GPUs (`--device hip`), over the same `osv_kernel.h` as every other backend. The automatic order is now CUDA, HIP, OpenCL, CPU. The presets compile for 17 RDNA 1-4 GPUs; it was developed on an RX 6700S. See `docs/AMD_BUILD.md`.
+* **AMD HIP renderer and analyses.** The stitch, reframe, DIS optical flow, seam bands and sun ghost removal run natively on AMD Radeon GPUs (`--device hip`), over the same `osv_kernel.h` as every other backend. The automatic order is now CUDA, HIP, OpenCL, CPU. The presets compile for 17 RDNA 1-4 GPUs; it was developed on an RX 6700S, where an 8K export went from 0.74 fps with 0.6.5 to 9.1. See `docs/AMD_BUILD.md`.
 * **One build for AMD and NVIDIA.** The `openosv-remix` preset builds CUDA, HIP and OpenCL into `osvtool`, OpenOSV Studio and `OpenOSV.ofx.bundle`. `amdhip64_6.dll` is delay-loaded, so it starts on PCs without AMD's runtime. `openosv-cuda`, `windows-msvc-hip-release` and `scripts/build_amd.ps1` build the halves.
 * **Viewer controls in DaVinci Resolve.** OpenOSV 360 Reframe and OpenOSV Source (Reframed view) draw the Premiere effect's on-screen camera: drag to pan and tilt, side arcs to roll, corner grips to zoom, `Shift` / `Ctrl` / `Alt` shortcuts, one undo step per drag. VEGAS Pro is unchanged.
 * **OpenOSV Source renders straight into CUDA images** when the OpenFX host supplies them, and **OpenOSV 360 Reframe renders in OpenCL** (buffers and images), the pipeline Resolve uses on AMD.

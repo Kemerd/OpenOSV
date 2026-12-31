@@ -48,18 +48,31 @@ GeForce RTX 4070 Ti, Osmo 360 clips exported to 8K (7680 x 3840) 10-bit HDR with
 
 [Settings, method and whole-export times](docs/OSVTOOL.md#speed).
 
-### AMD: remix before and after
+### AMD: original against remix
 
-Radeon RX 6700S, 8K clips, HIP with hardware decoding and `hevc_amf`:
+Radeon RX 6700S laptop, 300 frames of a 50 fps clip exported to 8K 10-bit HDR
+with `hevc_amf`, timed from start to finish:
+
+| Export | Speed |
+|---|---|
+| OpenOSV 0.6.5 (OpenCL) | 0.74 fps |
+| Remix with OpenCL | 0.88 fps (1.2x) |
+| **Remix with HIP, the default** | **9.1 fps** (12x) |
+
+That's one run on one clip. The laptop also has an integrated GPU: the original
+encoded on that one, while the remix used the Radeon for everything. It explains
+little of the gap, as the OpenCL row shows.
+
+The latest step was measuring seams ahead, which left the picture bit-identical.
+Remix before and after it, once under way:
 
 | Clip | Before | After | Gain |
 |---|---|---|---|
-| 1 | 10.8 fps (93 ms per frame) | 13.3 fps (75 ms) | 24% |
-| 2 | 10.3 fps (97 ms per frame) | 12.3 fps (81 ms) | 20% |
+| 1 | 10.8 fps | 13.4 fps | 24% |
+| 2 | 10.3 fps | 12.3 fps | 20% |
 
-Both columns are the remix, before and after it began measuring seams ahead. The
-picture is bit-identical. The fps figures are worked out from the time per frame.
-The original hasn't been timed on AMD yet.
+[Every step, with its settings](docs/OSVTOOL.md#rx-6700s-against-the-original).
+Playback and export speed inside DaVinci Resolve haven't been measured.
 
 ## Get it
 

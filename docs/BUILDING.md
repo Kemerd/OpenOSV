@@ -96,6 +96,10 @@ scripts\vsdev.cmd cmake --preset openosv-remix -B build\remix-tests -DOSV_BUILD_
 scripts\vsdev.cmd cmake --build build\remix-tests
 ```
 
+If the build stops with `No .NET SDKs were found`, install the .NET SDK, or add
+`-DOSV_BUILD_VEGAS_EXTENSION=OFF` to the first command. That leaves out only the
+VEGAS menu extension and its own tests.
+
 Then run them from `build\remix-tests\bin`:
 
 ```powershell
