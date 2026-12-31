@@ -49,6 +49,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace osv::io {
@@ -114,7 +115,28 @@ struct SphericalInjectReport {
 /// video track), Unsupported (fragmented MP4, auxiliary sample offsets, a
 /// 'moov' above kMaxSphericalMoovBytes, a 32-bit chunk offset that would
 /// overflow).  On any error the target is left as it was.
+/// Progress callback invoked periodically during the MP4 rewrite:
+/// `(bytesWritten, totalBytes)`.
+using SphericalProgressCallback = std::function<void(std::uint64_t, std::uint64_t)>;
+
+/// Optional controls for injectSphericalMetadata().
+struct SphericalInjectOptions {
+    /// When true and 'moov' currently follows 'mdat' (e.g. an MP4 muxed
+    /// without +faststart), relocate 'moov' immediately after 'ftyp' in the
+    /// same single rewrite pass — producing a faststart 360 file with one
+    /// disk rewrite instead of two.  Falls back to keeping 'moov' in place if
+    /// a 32-bit 'stco' offset would overflow 4 GB.
+    bool moveMoovToFront = false;
+
+    /// Optional progress callback called during streaming copy.
+    SphericalProgressCallback onProgress;
+};
+
 [[nodiscard]] Result<SphericalInjectReport> injectSphericalMetadata(const std::filesystem::path& input,
                                                                     const std::filesystem::path& output = {});
+
+[[nodiscard]] Result<SphericalInjectReport> injectSphericalMetadata(const std::filesystem::path& input,
+                                                                    const std::filesystem::path& output,
+                                                                    const SphericalInjectOptions& options);
 
 }  // namespace osv::io

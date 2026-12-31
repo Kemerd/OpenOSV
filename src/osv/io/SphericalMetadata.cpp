@@ -633,13 +633,16 @@ private:
 
 /// The part of the file the chunk offsets are judged against.
 struct OffsetFrame {
-    std::uint64_t moovStart = 0;  ///< Old 'moov' offset in the file.
-    std::uint64_t moovEnd = 0;    ///< One past the old 'moov'.
-    std::int64_t delta = 0;       ///< Bytes the 'moov' grew by.
-    std::uint64_t fileSize = 0;   ///< Size of the source file.
+    std::uint64_t moovStart = 0;        ///< Old 'moov' offset in the file.
+    std::uint64_t moovEnd = 0;          ///< One past the old 'moov'.
+    std::uint64_t relocatePos = 0;      ///< New 'moov' offset when relocating (< moovStart).
+    bool relocateMoov = false;          ///< True when moving 'moov' before 'mdat' (faststart).
+    std::int64_t deltaBeforeMoov = 0;   ///< Shift for offsets in [relocatePos, moovStart) when relocating.
+    std::int64_t delta = 0;             ///< Shift for offsets >= moovEnd (newMoov - oldMoov).
+    std::uint64_t fileSize = 0;         ///< Size of the source file.
 };
 
-/// Move the entries of one stco / co64 table that point past the old moov.
+/// Move the entries of one stco / co64 table that shift in the rewritten layout.
 Result<std::uint64_t> shiftTable(Bytes& moov, const BoxHeader& table, const OffsetFrame& frame) {
     const bool wide = table.type == Fourcc{"co64"};
     const std::uint64_t entryBytes = wide ? 8 : 4;
@@ -667,11 +670,16 @@ Result<std::uint64_t> shiftTable(Bytes& moov, const BoxHeader& table, const Offs
         if (old >= frame.moovStart && old < frame.moovEnd) {
             return Error{ErrorCode::Malformed, "chunk offset " + std::to_string(old) + " points inside 'moov'"};
         }
-        // Data before 'moov' does not move.
-        if (old < frame.moovEnd || frame.delta == 0) {
+        std::int64_t shift = 0;
+        if (old >= frame.moovEnd) {
+            shift = frame.delta;
+        } else if (frame.relocateMoov && old >= frame.relocatePos) {
+            shift = frame.deltaBeforeMoov;
+        }
+        if (shift == 0) {
             continue;
         }
-        const std::int64_t moved = static_cast<std::int64_t>(old) + frame.delta;
+        const std::int64_t moved = static_cast<std::int64_t>(old) + shift;
         if (moved < 0) {
             return Error{ErrorCode::Internal,
                          "chunk offset " + std::to_string(old) + " would move before the file start"};
@@ -817,9 +825,13 @@ Result<std::vector<TopBox>> scanTopLevel(std::ifstream& in, std::uint64_t fileSi
 }
 
 /// Stream [begin, end) of `in` to `out` in kCopyChunkBytes blocks.
-Status copyRange(std::ifstream& in, std::ofstream& out, std::uint64_t begin, std::uint64_t end, Bytes& buffer) {
+Status copyRange(std::ifstream& in, std::ofstream& out, std::uint64_t begin, std::uint64_t end, Bytes& buffer,
+                 std::uint64_t& bytesDone, std::uint64_t totalBytes, const SphericalProgressCallback& onProgress) {
     if (begin > end) {
         return failStatus(ErrorCode::Internal, "copy range is reversed");
+    }
+    if (begin == end) {
+        return okStatus();
     }
     in.clear();
     in.seekg(static_cast<std::streamoff>(begin), std::ios::beg);
@@ -838,25 +850,49 @@ Status copyRange(std::ifstream& in, std::ofstream& out, std::uint64_t begin, std
             return failStatus(ErrorCode::Io, "write failed (disk full?)");
         }
         remaining -= n;
+        bytesDone += n;
+        if (onProgress) {
+            onProgress(bytesDone, totalBytes);
+        }
     }
     return okStatus();
 }
 
-/// Write the new file: everything before the old moov, the new moov,
-/// everything after the old moov.
+/// Write the new file: either keeping moov in place, or relocating moov to
+/// `frame.relocatePos` (faststart) in the same single pass.
 Status writeRewritten(std::ifstream& in, std::uint64_t fileSize, const OffsetFrame& frame, const Bytes& moov,
-                      const std::filesystem::path& temp) {
+                      const std::filesystem::path& temp, const SphericalProgressCallback& onProgress) {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out) {
         return failStatus(ErrorCode::Io, "cannot create " + temp.string());
     }
     Bytes buffer(kCopyChunkBytes);
-    OSV_TRY(copyRange(in, out, 0, frame.moovStart, buffer));
-    out.write(reinterpret_cast<const char*>(moov.data()), static_cast<std::streamsize>(moov.size()));
-    if (!out) {
-        return failStatus(ErrorCode::Io, "write failed (disk full?)");
+    const std::uint64_t totalBytes = static_cast<std::uint64_t>(static_cast<std::int64_t>(fileSize) + frame.delta);
+    std::uint64_t bytesDone = 0;
+    if (frame.relocateMoov) {
+        OSV_TRY(copyRange(in, out, 0, frame.relocatePos, buffer, bytesDone, totalBytes, onProgress));
+        out.write(reinterpret_cast<const char*>(moov.data()), static_cast<std::streamsize>(moov.size()));
+        if (!out) {
+            return failStatus(ErrorCode::Io, "write failed (disk full?)");
+        }
+        bytesDone += moov.size();
+        if (onProgress) {
+            onProgress(bytesDone, totalBytes);
+        }
+        OSV_TRY(copyRange(in, out, frame.relocatePos, frame.moovStart, buffer, bytesDone, totalBytes, onProgress));
+        OSV_TRY(copyRange(in, out, frame.moovEnd, fileSize, buffer, bytesDone, totalBytes, onProgress));
+    } else {
+        OSV_TRY(copyRange(in, out, 0, frame.moovStart, buffer, bytesDone, totalBytes, onProgress));
+        out.write(reinterpret_cast<const char*>(moov.data()), static_cast<std::streamsize>(moov.size()));
+        if (!out) {
+            return failStatus(ErrorCode::Io, "write failed (disk full?)");
+        }
+        bytesDone += moov.size();
+        if (onProgress) {
+            onProgress(bytesDone, totalBytes);
+        }
+        OSV_TRY(copyRange(in, out, frame.moovEnd, fileSize, buffer, bytesDone, totalBytes, onProgress));
     }
-    OSV_TRY(copyRange(in, out, frame.moovEnd, fileSize, buffer));
     out.flush();
     out.close();
     if (!out) {
@@ -898,7 +934,8 @@ void removeQuietly(const std::filesystem::path& path) {
 }
 
 /// The body of injectSphericalMetadata (which only adds the exception fence).
-Result<SphericalInjectReport> inject(const std::filesystem::path& input, const std::filesystem::path& output) {
+Result<SphericalInjectReport> inject(const std::filesystem::path& input, const std::filesystem::path& output,
+                                     const SphericalInjectOptions& options) {
     // ---- the paths --------------------------------------------------------------
     if (input.empty()) {
         return Error{ErrorCode::InvalidArgument, "spherical metadata: no input file"};
@@ -964,9 +1001,57 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
     frame.moovEnd = moovBox->offset + moovBox->size;
     frame.delta = static_cast<std::int64_t>(rebuilt.bytes.size()) - static_cast<std::int64_t>(oldMoov.size());
     frame.fileSize = fileSize;
-    OSV_TRY_ASSIGN(const std::uint64_t shifted, shiftChunkOffsets(rebuilt.bytes, frame));
 
-    report.changed = rebuilt.bytes != oldMoov;
+    // Optional single-pass faststart: if 'moov' currently follows 'mdat',
+    // relocate it immediately after the leading 'ftyp' box so callers do not
+    // need a separate full-file FFmpeg +faststart rewrite before tagging.
+    bool wantRelocate = false;
+    std::uint64_t relocatePos = 0;
+    if (options.moveMoovToFront && !report.moovBeforeMdat) {
+        if (!top.empty() && top.front().type == Fourcc{"ftyp"}) {
+            relocatePos = top.front().offset + top.front().size;
+        }
+        bool mdatAfterRelocate = false;
+        bool mdatBeforeRelocate = false;
+        for (const TopBox& box : top) {
+            if (box.type == Fourcc{"mdat"}) {
+                if (box.offset >= relocatePos) {
+                    mdatAfterRelocate = true;
+                } else {
+                    mdatBeforeRelocate = true;
+                }
+            }
+        }
+        wantRelocate = mdatAfterRelocate && !mdatBeforeRelocate && relocatePos < moovBox->offset;
+    }
+
+    std::uint64_t shifted = 0;
+    if (wantRelocate) {
+        OffsetFrame relocFrame = frame;
+        relocFrame.relocateMoov = true;
+        relocFrame.relocatePos = relocatePos;
+        relocFrame.deltaBeforeMoov = static_cast<std::int64_t>(rebuilt.bytes.size());
+        Bytes candidate = rebuilt.bytes;
+        Result<std::uint64_t> relocShifted = shiftChunkOffsets(candidate, relocFrame);
+        if (relocShifted.ok()) {
+            rebuilt.bytes = std::move(candidate);
+            frame = relocFrame;
+            shifted = relocShifted.value();
+            report.moovBeforeMdat = true;
+        } else if (relocShifted.error().code == ErrorCode::Unsupported) {
+            // 32-bit 'stco' would cross 4 GB if 'moov' moved forward: keep
+            // 'moov' in place so tagging still succeeds safely.
+            log::warn("spherical metadata: skipping faststart relocation ({}); keeping 'moov' in place",
+                      relocShifted.error().message);
+            OSV_TRY_ASSIGN(shifted, shiftChunkOffsets(rebuilt.bytes, frame));
+        } else {
+            return relocShifted.error();
+        }
+    } else {
+        OSV_TRY_ASSIGN(shifted, shiftChunkOffsets(rebuilt.bytes, frame));
+    }
+
+    report.changed = (rebuilt.bytes != oldMoov) || frame.relocateMoov;
     report.replacedExisting = rebuilt.replaced;
     report.moovGrowth = frame.delta;
     report.chunkOffsetsShifted = shifted;
@@ -983,7 +1068,7 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
     // ---- 4. the temporary file beside the target ---------------------------------------
     std::filesystem::path temp = target;
     temp += ".osvtmp";
-    const Status written = writeRewritten(in, fileSize, frame, rebuilt.bytes, temp);
+    const Status written = writeRewritten(in, fileSize, frame, rebuilt.bytes, temp, options.onProgress);
     in.close();  // the source must be closed before an in-place replace
     if (!written.ok()) {
         removeQuietly(temp);
@@ -1052,10 +1137,16 @@ std::string sphericalV1Xml() {
 
 Result<SphericalInjectReport> injectSphericalMetadata(const std::filesystem::path& input,
                                                       const std::filesystem::path& output) {
+    return injectSphericalMetadata(input, output, SphericalInjectOptions{});
+}
+
+Result<SphericalInjectReport> injectSphericalMetadata(const std::filesystem::path& input,
+                                                      const std::filesystem::path& output,
+                                                      const SphericalInjectOptions& options) {
     // The library runs inside host applications: an allocation failure or a
     // filesystem exception must come back as an Error, never escape.
     try {
-        return inject(input, output);
+        return inject(input, output, options);
     } catch (const std::bad_alloc&) {
         return Error{ErrorCode::Internal, "spherical metadata: out of memory"};
     } catch (const std::exception& e) {

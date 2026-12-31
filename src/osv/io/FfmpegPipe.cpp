@@ -661,7 +661,7 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     a.push_back("-color_range");
     a.push_back("tv");
     a.push_back("-movflags");
-    a.push_back("+write_colr+faststart");
+    a.push_back(o.faststart ? "+write_colr+faststart" : "+write_colr");
     a.push_back("-tag:v");
     a.push_back("hvc1");
     for (const std::string& extra : o.extraArgs) {

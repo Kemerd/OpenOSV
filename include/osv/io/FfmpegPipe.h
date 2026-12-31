@@ -57,6 +57,10 @@ struct FfmpegPipeOptions {
     /// 0 (FfmpegPipeWriter::open logs a warning).  Ignored without
     /// `audioSource`.
     double audioStartSeconds = 0.0;
+    /// Emit +faststart in -movflags (relocating 'moov' before 'mdat' inside
+    /// ffmpeg).  Callers that immediately run injectSphericalMetadata with
+    /// moveMoovToFront=true set this to false to avoid rewriting large MP4s twice.
+    bool faststart = true;
     std::vector<std::string> extraArgs;    ///< Appended verbatim before the output path.
     /// Optional VRAM-aware cap for hevc_nvenc `-rc-lookahead` (appended after
     /// `OPENOSV_NVENC_EXTRA` so piped NVENC respects the same VRAM guard as

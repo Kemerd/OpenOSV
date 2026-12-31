@@ -38,6 +38,9 @@ struct DirectNvencOptions {
     io::PipeTransfer transfer = io::PipeTransfer::PQ;
     std::filesystem::path audioSource;
     double audioStartSeconds = 0.0;
+    /// Emit +faststart in movflags.  False when the caller immediately runs
+    /// injectSphericalMetadata(moveMoovToFront=true) in a single pass.
+    bool faststart = true;
 };
 
 /// One CUDA VRAM P010LE surface owned by DirectNvencWriter's AVHWFramesContext.

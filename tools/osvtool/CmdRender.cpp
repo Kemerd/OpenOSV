@@ -655,6 +655,24 @@ public:
         if (transfer == color::OutputTransfer::PQ) {
             m_tag.peakNits = pqPeakNits;
         }
+        // 360 metadata: only a standard equirect is a 360 video a player can
+        // map as it is.  The polar layout puts the lens axes at the poles
+        // (neither V1 nor V2 'equi' describes that), a reframe is flat, and
+        // stills are not MP4s.  An explicit request that cannot apply is
+        // reported; --no-spherical-metadata is always accepted quietly.
+        // Computed BEFORE opening the encoder so 360 videos skip the encoder's
+        // redundant +faststart rewrite and let injectSphericalMetadata() do
+        // both faststart ('moov' before 'mdat') and 360 tagging in one pass.
+        m_spherical = toVideo && o.sphericalMetadata && o.mode == "equirect";
+        if (o.sphericalMetadataGiven && o.sphericalMetadata && !m_spherical) {
+            const char* why = "--mode equirect-polar is not a standard 360 layout";
+            if (!toVideo) {
+                why = "only an .mp4 / .mov output carries it";
+            } else if (o.mode == "reframe") {
+                why = "--mode reframe writes flat video";
+            }
+            log::warn("--spherical-metadata ignored: {}", why);
+        }
         if (toVideo) {
             if (transfer == color::OutputTransfer::Linear || transfer == color::OutputTransfer::Passthrough) {
                 std::fprintf(stderr, "error: video output needs --color pq|hlg|709\n");
@@ -677,6 +695,7 @@ public:
                 dno.encoderGpu = o.encoderGpu;
                 dno.crf = o.crf;
                 dno.transfer = pipeTransfer;
+                dno.faststart = !m_spherical;
                 if (!o.noAudio) {
                     dno.audioSource = o.pipeline.input;
                     dno.audioStartSeconds = audioStartSeconds;
@@ -702,6 +721,7 @@ public:
                 fo.codec = o.codec;
                 fo.encoderGpu = o.encoderGpu;
                 fo.crf = o.crf;
+                fo.faststart = !m_spherical;
                 if (preferP010 && (w & 1) == 0 && (h & 1) == 0 && !p010DisabledByEnv()) {
                     fo.inputPixFmt = "p010le";
                     m_p010Pipe = true;
@@ -729,21 +749,6 @@ public:
                 }
                 m_pipe.emplace(std::move(pw).value());
             }
-        }
-        // 360 metadata: only a standard equirect is a 360 video a player can
-        // map as it is.  The polar layout puts the lens axes at the poles
-        // (neither V1 nor V2 'equi' describes that), a reframe is flat, and
-        // stills are not MP4s.  An explicit request that cannot apply is
-        // reported; --no-spherical-metadata is always accepted quietly.
-        m_spherical = toVideo && o.sphericalMetadata && o.mode == "equirect";
-        if (o.sphericalMetadataGiven && o.sphericalMetadata && !m_spherical) {
-            const char* why = "--mode equirect-polar is not a standard 360 layout";
-            if (!toVideo) {
-                why = "only an .mp4 / .mov output carries it";
-            } else if (o.mode == "reframe") {
-                why = "--mode reframe writes flat video";
-            }
-            log::warn("--spherical-metadata ignored: {}", why);
         }
         m_imageFormat = io::formatFromExtension(o.out);
         if (!toVideo && m_imageFormat == io::ImageFormat::Exr && transfer != color::OutputTransfer::Linear) {
@@ -906,9 +911,47 @@ public:
         }
         // ---- 360 metadata, once ffmpeg has written the whole file ------------
         // Only a render that succeeded is tagged.  The rewrite goes through a
-        // temporary file, so a failure leaves the finished video untouched.
+        // temporary file and relocates 'moov' before 'mdat' (faststart) in the
+        // same single pass so large MP4s are rewritten once instead of twice.
         if (hadVideo && m_spherical && exitCode == kExitOk) {
-            const Result<io::SphericalInjectReport> tagged = io::injectSphericalMetadata(pathFromUtf8(m_out));
+            const std::filesystem::path targetPath = pathFromUtf8(m_out);
+            std::error_code szEc;
+            const std::uint64_t rawBytes = std::filesystem::file_size(targetPath, szEc);
+            constexpr std::uint64_t kProgressMinBytes = std::uint64_t{128} << 20;
+            if (!szEc && rawBytes >= kProgressMinBytes) {
+                log::info("360 metadata: finalizing faststart + Spherical V1/V2 tags ({:.2f} GB)...",
+                          static_cast<double>(rawBytes) / (1024.0 * 1024.0 * 1024.0));
+            }
+            const auto tagStart = std::chrono::steady_clock::now();
+            auto lastPrint = tagStart;
+            int lastPctBucket = -1;
+            bool printedProgress = false;
+            io::SphericalInjectOptions injectOpts;
+            injectOpts.moveMoovToFront = true;
+            injectOpts.onProgress = [&](std::uint64_t done, std::uint64_t total) {
+                if (total < kProgressMinBytes || total == 0) {
+                    return;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                const double sec = std::chrono::duration<double>(now - tagStart).count();
+                if (sec < 0.25 && !printedProgress) {
+                    return;
+                }
+                const int pct = static_cast<int>((done * 100u) / total);
+                const int bucket = pct / 10;
+                const bool dueByTime = std::chrono::duration<double>(now - lastPrint).count() >= 5.0;
+                if ((bucket > lastPctBucket && pct > 0) || dueByTime || (done >= total && printedProgress)) {
+                    lastPctBucket = std::max(lastPctBucket, bucket);
+                    lastPrint = now;
+                    printedProgress = true;
+                    const double mbps = sec > 0.01 ? (static_cast<double>(done) / (1024.0 * 1024.0)) / sec : 0.0;
+                    std::fprintf(stderr, "  360 metadata: %d%% (%.2f / %.2f GB, %.0f MB/s)\n", pct,
+                                 static_cast<double>(done) / (1024.0 * 1024.0 * 1024.0),
+                                 static_cast<double>(total) / (1024.0 * 1024.0 * 1024.0), mbps);
+                    std::fflush(stderr);
+                }
+            };
+            const Result<io::SphericalInjectReport> tagged = io::injectSphericalMetadata(targetPath, {}, injectOpts);
             if (!tagged.ok()) {
                 std::fprintf(stderr,
                              "error: 360 metadata: %s (the video itself is complete; osvtool spherical retries the "
@@ -916,8 +959,8 @@ public:
                              log::safe(tagged.error().toString()).c_str());
                 exitCode = kExitRuntime;
             } else {
-                log::info("360 metadata: {} tagged as equirectangular 360 video (Spherical Video V1 + V2)",
-                          log::safe(m_out));
+                log::info("360 metadata: {} tagged as equirectangular 360 video (Spherical Video V1 + V2{})",
+                          log::safe(m_out), tagged.value().moovBeforeMdat ? ", faststart" : "");
             }
         }
         return exitCode;

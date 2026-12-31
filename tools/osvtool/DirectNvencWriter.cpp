@@ -901,7 +901,7 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
         }
     }
     AVDictionary* muxOpts = nullptr;
-    av_dict_set(&muxOpts, "movflags", "+write_colr+faststart", 0);
+    av_dict_set(&muxOpts, "movflags", opt.faststart ? "+write_colr+faststart" : "+write_colr", 0);
     ret = avformat_write_header(impl->fmtCtx, &muxOpts);
     av_dict_free(&muxOpts);
     if (ret < 0) {
