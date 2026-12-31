@@ -27,52 +27,24 @@ The [changelog](CHANGELOG.md) has the full list, fixes included.
 
 ## Speed
 
-### NVIDIA: original against remix
+8K (7680 x 3840) 10-bit HDR exports. Your speed will depend on the footage.
 
-GeForce RTX 4070 Ti, Osmo 360 clips exported to 8K (7680 x 3840) 10-bit HDR with
-`hevc_nvenc`. This is the speed once an export is under way, without start-up:
+**NVIDIA GeForce RTX 4070 Ti,** two clips, start-up not counted:
 
-| Export | Clip 1 (50 fps) | Clip 2 (30 fps) |
+| Export | Clip 1 | Clip 2 |
 |---|---|---|
 | OpenOSV 0.6.5 | 3.5 fps | 3.2 fps |
-| **Remix, default settings** | **11.5 fps** (3.3x) | **10.4 fps** (3.2x) |
-| Remix, encoder set like the original's | 30.9 fps (8.8x) | 12.8 fps (4.0x) |
-| Remix, fast encoder settings | 47.4 fps (13.6x) | 12.5 fps (3.9x) |
+| Remix, default settings (higher-quality encode) | 11.5 fps | 10.4 fps |
+| Remix, encoder set like the original's | 30.9 fps | 12.8 fps |
+| Remix, p5 with split encoding | 47.4 fps | 12.5 fps |
 
-* **Like for like is the third row.** The remix's defaults use a slower NVENC
-  preset than the original's.
-* **Start-up** adds a few seconds to every export. A 300-frame one, start to
-  finish, is 2.8x and 2.7x as fast as the original at default settings.
-* **It depends on the footage.** Some shots, like clip 2's, take longer to
-  stitch, and there a faster encoder doesn't help.
-
-[Settings, method and whole-export times](docs/OSVTOOL.md#speed).
-
-### AMD: original against remix
-
-Radeon RX 6700S laptop, 300 frames of a 50 fps clip exported to 8K 10-bit HDR
-with `hevc_amf`, timed from start to finish:
+**AMD Radeon RX 6700S,** one clip, start-up counted:
 
 | Export | Speed |
 |---|---|
 | OpenOSV 0.6.5 (OpenCL) | 0.74 fps |
-| Remix with OpenCL | 0.88 fps (1.2x) |
-| **Remix with HIP, the default** | **9.1 fps** (12x) |
-
-That's one run on one clip. The laptop also has an integrated GPU: the original
-encoded on that one, while the remix used the Radeon for everything. It explains
-little of the gap, as the OpenCL row shows.
-
-The latest step was measuring seams ahead, which left the picture bit-identical.
-Remix before and after it, once under way:
-
-| Clip | Before | After | Gain |
-|---|---|---|---|
-| 1 | 10.8 fps | 13.4 fps | 24% |
-| 2 | 10.3 fps | 12.3 fps | 20% |
-
-[Every step, with its settings](docs/OSVTOOL.md#rx-6700s-against-the-original).
-Playback and export speed inside DaVinci Resolve haven't been measured.
+| Remix with OpenCL | 0.88 fps |
+| Remix with HIP, the default | 9.1 fps |
 
 ## Get it
 
@@ -101,7 +73,7 @@ Missing one of the SDKs, or `vsdev.cmd` can't find Visual Studio? See
 ## Guides to the new parts
 
 * [AMD cards](docs/AMD_BUILD.md)
-* [Choosing GPUs, encoder tuning and speed](docs/OSVTOOL.md)
+* [Choosing GPUs and tuning the encoder](docs/OSVTOOL.md)
 * [DaVinci Resolve](docs/RESOLVE.md), including [aiming in the viewer](docs/RESOLVE.md#aiming-in-the-viewer)
 * [OpenOSV Studio](docs/STUDIO.md)
 
