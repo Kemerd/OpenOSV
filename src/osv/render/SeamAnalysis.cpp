@@ -533,7 +533,7 @@ Result<double> overlapNcc(const geom::LensRig& rig, const video::FramePair& fram
 
 Result<SeamProfile> searchSeam(const geom::LensRig& rig, const video::FramePair& frames,
                                const geom::BlendParams& blend, const SeamSearchParams& params, ThreadPool& pool,
-                               const std::vector<float>* seamPrior) {
+                               const std::vector<float>* seamPrior, LensBands* searched) {
     // Checked before the (comparatively expensive) band render.
     OSV_TRY(validateSearchParams(params));
     // Render a band wide enough to hold the search range on both sides.
@@ -541,7 +541,46 @@ Result<SeamProfile> searchSeam(const geom::LensRig& rig, const video::FramePair&
     const double rowsPerDeg = static_cast<double>(band.equirectW / 2) / 180.0;
     band.bandHalfDeg += static_cast<double>(params.maxShiftPx) / rowsPerDeg;
     OSV_TRY_ASSIGN(LensBands b, renderLensBands(rig, frames, blend, band, false, nullptr, pool));
-    return searchSeamFromBands(b, params, &pool, seamPrior);
+    auto profile = searchSeamFromBands(b, params, &pool, seamPrior);
+    if (searched != nullptr) {
+        *searched = std::move(b);
+    }
+    return profile;
+}
+
+LensBands cropLensBands(const LensBands& bands, const BandParams& band) {
+    LensBands out;
+    const std::uint32_t mapH = band.equirectW / 2;
+    const std::size_t plane = static_cast<std::size_t>(bands.w) * bands.h;
+    if (bands.w == 0 || bands.w != band.equirectW || bands.mapH != mapH || !(band.bandHalfDeg > 0.0) ||
+        band.bandHalfDeg > 45.0) {
+        return out;
+    }
+    // The rows of renderLensBands, computed the same way.
+    const double rowsPerDeg = static_cast<double>(mapH) / 180.0;
+    const auto halfRows = static_cast<std::uint32_t>(std::lround(band.bandHalfDeg * rowsPerDeg));
+    const std::uint32_t centre = mapH / 2;
+    const std::uint32_t row0 = centre > halfRows ? centre - halfRows : 0;
+    const std::uint32_t row1 = std::min(mapH, centre + halfRows);
+    if (row1 <= row0 || row0 < bands.rowOffset || row1 > bands.rowOffset + bands.h) {
+        return out;
+    }
+    for (int lens = 0; lens < 2; ++lens) {
+        if (bands.luma[lens].size() != plane || bands.alpha[lens].size() != plane) {
+            return out;
+        }
+    }
+    const auto from = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row0 - bands.rowOffset) * bands.w);
+    const auto to = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row1 - bands.rowOffset) * bands.w);
+    for (int lens = 0; lens < 2; ++lens) {
+        out.luma[lens].assign(bands.luma[lens].begin() + from, bands.luma[lens].begin() + to);
+        out.alpha[lens].assign(bands.alpha[lens].begin() + from, bands.alpha[lens].begin() + to);
+    }
+    out.w = bands.w;
+    out.h = row1 - row0;
+    out.rowOffset = row0;
+    out.mapH = mapH;
+    return out;
 }
 
 Result<SeamProfile> searchSeamFromBands(const LensBands& b, const SeamSearchParams& params, ThreadPool* pool,

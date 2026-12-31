@@ -2424,6 +2424,10 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     std::uint32_t heldRgb48Sample = 0;
     DirectNvencSurface heldDirect;
     std::uint32_t heldDirectSample = 0;
+    {
+        std::lock_guard<std::mutex> lock(clip->lock());
+        clip->setSequentialEndLocked(clip->ownSourceFrameFor(last));
+    }
     const auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t f = first; f <= last && !sink.failed() && exitCode == kExitOk; ++f) {
         bool final = false;

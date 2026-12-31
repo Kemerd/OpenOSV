@@ -272,9 +272,19 @@ struct SeamProfile {
 /// band column; a non-finite entry means "no prior here" (0).  Unmeasured
 /// columns ignore it (their prior is always 0).  A prior of the wrong size is
 /// ignored with a warning.
+///
+/// `searched` (optional) receives the rendered band, wider than params.band by
+/// the search range, for a caller that needs the same rows again
+/// (cropLensBands) - also when the search itself fails.
 Result<SeamProfile> searchSeam(const geom::LensRig& rig, const video::FramePair& frames,
                                const geom::BlendParams& blend, const SeamSearchParams& params, ThreadPool& pool,
-                               const std::vector<float>* seamPrior = nullptr);
+                               const std::vector<float>* seamPrior = nullptr, LensBands* searched = nullptr);
+
+/// The rows of `bands` that renderLensBands(.., band, ..) would have rendered:
+/// a band row depends only on its absolute map row, so a narrower band is an
+/// exact crop of a wider one of the same map.  Empty (w == 0) when `bands` is
+/// of another map or does not hold every row.
+LensBands cropLensBands(const LensBands& bands, const BandParams& band);
 
 /// The search and the smoother on bands already rendered (searchSeam renders
 /// them first).  `bands` must hold the search band: maxShiftPx rows of

@@ -616,6 +616,11 @@ public:
     /// of range or the host reader is not open.  Caller MUST hold lock().
     void hintSequentialPrefetchLocked(std::uint32_t nextSample);
 
+    /// The last sample a sequential render will ask for, so its look-ahead
+    /// (startSequentialLookaheadLocked) decodes and measures nothing past it.
+    /// Default: the end of the clip.  Caller MUST hold lock().
+    void setSequentialEndLocked(std::uint32_t lastSample) noexcept { m_sequentialEnd = lastSample; }
+
     /// @brief The float frame the most recent renderFrameToHost() converted
     /// into the host's buffer, for the importer's delivery check.
     ///
@@ -1129,6 +1134,13 @@ private:
     /// the last kMaxAnchorBands buckets.  m_mutex.
     std::map<std::uint32_t, std::shared_ptr<const render::LensBands>> m_anchorBands;
     static constexpr std::size_t kMaxAnchorBands = 4;
+    /// The band the last anchored seam search rendered, for the mesh prepared
+    /// right after it from the same frame: its raw bands are rows of this one
+    /// (render::cropLensBands), so they are not rendered twice.  Taken, and
+    /// emptied, by prepareMeshJobLocked().  m_mutex.
+    render::LensBands m_searchedBands;
+    std::uint32_t m_searchedBandsBucket = 0;
+    std::uint32_t m_searchedBandsFrame = 0;
     /// Exposure gains measured on a frame (Interactive, or a draft).  m_mutex.
     std::map<std::uint32_t, std::array<Vec3d, 2>> m_standInGains;
     static constexpr std::size_t kMaxStandInCache = 16;
@@ -1324,6 +1336,27 @@ private:
         /// null when the moment's own field renders as solved (Follows scene
         /// chosen, or the clip correction not measured).
         std::shared_ptr<const render::ParallaxWarpGrid> clipField;
+
+        /// Look-ahead: the bands are not cut yet - the worker does that too
+        /// (measureAheadBands), from this copy of what the render thread would
+        /// have read under m_mutex.  Null for a job whose bands are ready.
+        struct Ahead {
+            video::FramePair source;  ///< The bucket's anchor, host planes.
+            geom::LensRig rig;
+            geom::BlendParams blend;
+            bool wantSeam = false;
+        };
+        std::shared_ptr<const Ahead> ahead;
+    };
+
+    /// What a look-ahead measurement leaves for the caches m_mutex guards.  The
+    /// worker may not take m_mutex, so it parks them here and the render thread
+    /// collects them (collectAheadLocked).
+    struct AheadResult {
+        std::uint32_t bucket = 0;
+        std::uint64_t generation = 0;
+        std::optional<SeamTableEntry> table;
+        std::shared_ptr<const render::LensBands> bands;
     };
 
     /// The render-thread half of a mesh measurement of bucket `bucket` on
@@ -1337,6 +1370,26 @@ private:
     [[nodiscard]] Result<ParallaxJob> prepareMeshJobLocked(std::uint32_t bucket, const video::FramePair& source,
                                                            const std::vector<float>* table, bool standIn,
                                                            ThreadPool& pool);
+    /// The band half of prepareMeshJobLocked(), touching no member: `raw` when
+    /// the caller has the raw bands already (w == 0: rendered here), then the
+    /// table's lift and the bands through it.
+    [[nodiscard]] static Status cutMeshBands(ParallaxJob& job, const geom::LensRig& rig,
+                                             const geom::BlendParams& blend, const video::FramePair& source,
+                                             const std::vector<float>* table, render::LensBands raw,
+                                             const std::string& clipName, ThreadPool& pool);
+    /// Worker side of a look-ahead job: the seam search and the bands, exactly
+    /// as measureMeshOnAnchorLocked() does them.  False: nothing is stored and
+    /// the frame that needs the bucket measures it itself.
+    [[nodiscard]] bool measureAheadBands(ParallaxJob& job, AheadResult& result, ThreadPool& pool) const;
+    /// Move a finished look-ahead of `bucket` into m_seamTables and
+    /// m_anchorBands.  Caller holds m_mutex; takes m_parallaxMutex.
+    void collectAheadLocked(std::uint32_t bucket);
+    /// A sequential Exact host-decoded render, after frame `index`'s job is
+    /// built: decode the next frames ahead and, once the next bucket's anchor
+    /// is among them, measure that bucket's mesh on the worker while this
+    /// bucket's frames render.  Caller holds m_mutex.
+    void startSequentialLookaheadLocked(std::uint32_t index, std::uint32_t nextSample, bool draft,
+                                        RenderPurpose purpose, bool onDevice);
 
     /// The expensive half: the lines, the flows and the solve of `job`, with
     /// `pool` (Exact) or none (the background worker).  Touches no member
@@ -1393,6 +1446,7 @@ private:
     /// older one that has not started rather than queueing behind it.
     std::optional<ParallaxJob> m_parallaxPending;
     std::optional<std::uint32_t> m_parallaxBusyBucket;  ///< Bucket being measured right now.
+    std::optional<AheadResult> m_aheadResult;           ///< The last look-ahead, until collected.
     bool m_parallaxStop = false;
     /// Bumped whenever the measurements become invalid (prefs change, quiet),
     /// so a job that was already running for the old settings has its result
@@ -1653,13 +1707,20 @@ private:
     /// FramePath of the last renderFrameToHost(), atomic for lastFramePath().
     std::atomic<int> m_lastFramePath{0};
 
-    // ---- Async 1-frame decode prefetch (sequential video renders) ----------
-    // Overlaps frame N+1 D3D11VA/software decode with frame N GPU stitch and
-    // readback.  The worker never takes m_mutex and never replaces m_reader;
-    // readPair(), ensureReader(), and releaseHeavy() wait for or stop it first.
+    // ---- Async decode-ahead (sequential video renders) ---------------------
+    // Overlaps the decode of the next frames with frame N's GPU stitch and
+    // readback: one frame ahead, or kLookaheadFrames when the next bucket is
+    // measured ahead too.  The worker never takes m_mutex and never replaces
+    // m_reader, and it owns m_reader while it runs: readPair() either takes a
+    // frame it decoded or stops it (takePrefetchedPairLocked) before reading.
+    /// Frames decoded ahead of the one being rendered.  Enough for a bucket's
+    /// measurement to finish before its first frame is due; each is one 8K
+    /// pair of host memory (~90 MB).
+    static constexpr std::uint32_t kLookaheadFrames = 6;
     void decodePrefetchLoop();
-    void startDecodePrefetchLocked(std::uint32_t nextIndex);
-    void waitDecodePrefetchIdle() noexcept;
+    void startDecodePrefetchLocked(std::uint32_t nextIndex, std::uint32_t depth = 1);
+    /// The frame `index` if it is decoded and waiting; never waits.
+    [[nodiscard]] std::optional<video::FramePair> peekPrefetchedPair(std::uint32_t index);
     [[nodiscard]] std::optional<video::FramePair> takePrefetchedPairLocked(std::uint32_t index);
     void stopDecodePrefetch() noexcept;
 
@@ -1667,12 +1728,14 @@ private:
     std::condition_variable m_prefetchCv;
     std::thread m_prefetchThread;
     bool m_prefetchStop = false;
-    bool m_prefetchRequested = false;
-    bool m_prefetchBusy = false;
-    std::uint32_t m_prefetchTarget = kNoHostPair;
-    bool m_prefetchHasResult = false;
-    std::uint32_t m_prefetchResultIndex = kNoHostPair;
-    std::optional<Result<video::FramePair>> m_prefetchResult;
+    bool m_prefetchBusy = false;        ///< A read is running, with no lock held.
+    std::uint64_t m_prefetchEpoch = 0;  ///< Bumped when the run restarts: a read of the old run is dropped.
+    /// The run: frames [front of m_prefetched, m_prefetchNext) are decoded or
+    /// (the last one) being decoded; [m_prefetchNext, m_prefetchEnd) are asked for.
+    std::uint32_t m_prefetchNext = 0;
+    std::uint32_t m_prefetchEnd = 0;
+    std::map<std::uint32_t, video::FramePair> m_prefetched;
+    std::uint32_t m_sequentialEnd = kNoHostPair;  ///< setSequentialEndLocked().  m_mutex.
 
     // ---- [WP-STEADY] per-clip lens alignment and steady seam corrections -----
     // (SteadyStage.h, render/LensAlign.h, render/ClipSteady.h).  Guarded by

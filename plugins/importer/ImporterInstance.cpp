@@ -496,6 +496,7 @@ ImporterInstance::~ImporterInstance() {
 //  Background parallax analysis
 // ---------------------------------------------------------------------------
 void ImporterInstance::parallaxWorkerLoop() noexcept {
+    std::unique_ptr<ThreadPool> aheadPool;  // made for the first look-ahead job
     for (;;) {
         ParallaxJob job;
         {
@@ -515,7 +516,39 @@ void ImporterInstance::parallaxWorkerLoop() noexcept {
         // would make a frame render queue behind a flow solve.  The result is
         // the same as with a pool (solveMeshJob), so a bucket measured here
         // renders exactly as one an Exact request measured.
-        const MeshJobResult result = solveMeshJob(job, nullptr);
+        //
+        // A look-ahead job also cuts its bands, several times the work, and has
+        // to land within one bucket of frames: it gets a pool of its own, half
+        // the machine, for the same reasons.
+        AheadResult aheadResult;
+        if (job.ahead) {
+            bool cut = false;
+            try {
+                if (!aheadPool) {
+                    aheadPool = std::make_unique<ThreadPool>(std::max(2u, std::thread::hardware_concurrency() / 2u));
+                }
+                cut = measureAheadBands(job, aheadResult, *aheadPool);
+            } catch (...) {
+                cut = false;  // out of memory or threads: the frame that needs the bucket measures it
+            }
+            job.ahead.reset();  // the anchor's planes go back now, not after the solve
+            if (!cut) {
+                {
+                    std::lock_guard<std::mutex> lock(m_parallaxMutex);
+                    m_parallaxBusyBucket.reset();
+                }
+                m_parallaxDoneCv.notify_all();
+                continue;
+            }
+        }
+        const MeshJobResult result = solveMeshJob(job, aheadResult.bands ? aheadPool.get() : nullptr);
+        if (aheadResult.bands) {
+            // Before the field, so whoever sees the bucket final finds these too.
+            std::lock_guard<std::mutex> lock(m_parallaxMutex);
+            if (job.generation == m_parallaxGeneration && !m_parallaxStop) {
+                m_aheadResult = std::move(aheadResult);
+            }
+        }
         // Store BEFORE clearing m_parallaxBusyBucket so an Exact frame waiting
         // on m_parallaxDoneCv is guaranteed to see the stored BucketMesh.
         (void)storeMeshResult(job, result, job.sourceFrame, job.sourceFrame, true);
@@ -562,12 +595,14 @@ void ImporterInstance::resetParallaxLocked() noexcept {
     m_photoStandIns.clear();
     m_shadingStandIns.clear();
     m_anchorBands.clear();  // [WP-M] cut through the rig and blend just dropped
+    m_searchedBands = render::LensBands{};
     std::lock_guard<std::mutex> lock(m_parallaxMutex);
     m_meshes.clear();
     m_standInGrids.clear();
     m_parallaxSerial.fetch_add(1, std::memory_order_acq_rel);  // a non-final frame of the old state is stale
     m_blendSeams.clear();  // [WP-SEAM] carved through the corrections just dropped
     m_parallaxPending.reset();
+    m_aheadResult.reset();
     ++m_parallaxGeneration;
     m_flare.reset();  // [WP-FLARE] its own lock; nothing here is held by it
 }
@@ -1215,17 +1250,16 @@ Status ImporterInstance::ensureReader() {
 }
 
 void ImporterInstance::decodePrefetchLoop() {
+    std::unique_lock<std::mutex> lock(m_prefetchMutex);
     for (;;) {
-        std::uint32_t target = kNoHostPair;
-        {
-            std::unique_lock<std::mutex> lock(m_prefetchMutex);
-            m_prefetchCv.wait(lock, [&] { return m_prefetchStop || m_prefetchRequested; });
-            if (m_prefetchStop) {
-                return;
-            }
-            target = m_prefetchTarget;
-            m_prefetchRequested = false;
+        m_prefetchCv.wait(lock, [&] { return m_prefetchStop || m_prefetchNext < m_prefetchEnd; });
+        if (m_prefetchStop) {
+            return;
         }
+        const std::uint32_t target = m_prefetchNext++;
+        const std::uint64_t epoch = m_prefetchEpoch;
+        m_prefetchBusy = true;
+        lock.unlock();
         Result<video::FramePair> decoded = Error{ErrorCode::InvalidArgument, "prefetch reader not open"};
         if (m_reader && m_reader->isOpen()) {
             try {
@@ -1236,12 +1270,17 @@ void ImporterInstance::decodePrefetchLoop() {
                 decoded = Error{ErrorCode::Decoder, "prefetch decode: unknown exception"};
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(m_prefetchMutex);
-            m_prefetchResultIndex = target;
-            m_prefetchResult.emplace(std::move(decoded));
-            m_prefetchHasResult = true;
-            m_prefetchBusy = false;
+        lock.lock();
+        m_prefetchBusy = false;
+        if (epoch == m_prefetchEpoch) {
+            if (decoded.ok()) {
+                m_prefetched.insert_or_assign(target, std::move(decoded).value());
+            } else {
+                // The run ends here: readPair() asks for this frame itself and
+                // reports the failure or falls back to software decoding.
+                m_prefetchNext = target;
+                m_prefetchEnd = target;
+            }
         }
         m_prefetchCv.notify_all();
     }
@@ -1254,61 +1293,78 @@ void ImporterInstance::hintSequentialPrefetchLocked(std::uint32_t nextSample) {
     startDecodePrefetchLocked(nextSample);
 }
 
-void ImporterInstance::startDecodePrefetchLocked(std::uint32_t nextIndex) {
-    if (!m_reader || !m_reader->isOpen() || nextIndex >= m_frameCount) {
+void ImporterInstance::startDecodePrefetchLocked(std::uint32_t nextIndex, std::uint32_t depth) {
+    if (!m_reader || nextIndex >= m_frameCount) {
         return;
     }
+    const std::uint32_t end = nextIndex + std::min(std::max(depth, 1u), m_frameCount - nextIndex);
     {
         std::lock_guard<std::mutex> lock(m_prefetchMutex);
-        if (m_prefetchBusy || m_prefetchRequested) {
-            return;
+        // Frames before the next one are behind the render: drop them.
+        m_prefetched.erase(m_prefetched.begin(), m_prefetched.lower_bound(nextIndex));
+        // Does the run in hand already lead through nextIndex?
+        const bool continues = m_prefetched.count(nextIndex) != 0 || m_prefetchNext == nextIndex ||
+                               (m_prefetchBusy && m_prefetchNext == nextIndex + 1u && m_prefetchEnd >= m_prefetchNext);
+        if (continues) {
+            m_prefetchEnd = std::max({m_prefetchEnd, m_prefetchNext, end});
+        } else {
+            if (m_prefetchBusy) {
+                return;  // an unrelated read is running: this frame is read when it is asked for
+            }
+            ++m_prefetchEpoch;
+            m_prefetched.clear();
+            m_prefetchNext = nextIndex;
+            m_prefetchEnd = end;
         }
-        if (m_prefetchHasResult && m_prefetchResultIndex == nextIndex) {
-            return;
-        }
-        m_prefetchHasResult = false;
-        m_prefetchResult.reset();
         if (!m_prefetchThread.joinable()) {
             m_prefetchStop = false;
             m_prefetchThread = std::thread([this] { decodePrefetchLoop(); });
         }
-        m_prefetchTarget = nextIndex;
-        m_prefetchRequested = true;
-        m_prefetchBusy = true;
     }
-    m_prefetchCv.notify_one();
+    m_prefetchCv.notify_all();
 }
 
-void ImporterInstance::waitDecodePrefetchIdle() noexcept {
-    std::unique_lock<std::mutex> lock(m_prefetchMutex);
-    m_prefetchCv.wait(lock, [&] { return !m_prefetchBusy; });
+std::optional<video::FramePair> ImporterInstance::peekPrefetchedPair(std::uint32_t index) {
+    std::lock_guard<std::mutex> lock(m_prefetchMutex);
+    const auto it = m_prefetched.find(index);
+    return it != m_prefetched.end() ? std::optional<video::FramePair>(it->second) : std::nullopt;
 }
 
 std::optional<video::FramePair> ImporterInstance::takePrefetchedPairLocked(std::uint32_t index) {
     std::unique_lock<std::mutex> lock(m_prefetchMutex);
+    // On its way when the run in hand still has to deliver it; the frames
+    // before it are skipped (a caller that jumped ahead inside the run).
+    const auto coming = [&] {
+        return index < m_prefetchEnd &&
+               (index >= m_prefetchNext || (m_prefetchBusy && index + 1u == m_prefetchNext));
+    };
+    const std::uint64_t epoch = m_prefetchEpoch;
+    if (m_prefetched.count(index) == 0 && coming()) {
+        m_prefetchCv.wait(lock, [&] {
+            return m_prefetchStop || epoch != m_prefetchEpoch || m_prefetched.count(index) != 0 || !coming();
+        });
+    }
+    if (const auto it = m_prefetched.find(index); it != m_prefetched.end()) {
+        std::optional<video::FramePair> out(std::move(it->second));
+        m_prefetched.erase(m_prefetched.begin(), std::next(it));
+        return out;
+    }
+    // Not part of the run: end it and wait for the reader to be free, because
+    // the caller reads next.
+    ++m_prefetchEpoch;
+    m_prefetched.clear();
+    m_prefetchEnd = m_prefetchNext;
     m_prefetchCv.wait(lock, [&] { return !m_prefetchBusy; });
-    if (!m_prefetchHasResult) {
-        return std::nullopt;
-    }
-    const bool hit = (m_prefetchResultIndex == index && m_prefetchResult.has_value() && m_prefetchResult->ok());
-    std::optional<video::FramePair> out;
-    if (hit) {
-        out.emplace(std::move(m_prefetchResult->value()));
-    }
-    m_prefetchHasResult = false;
-    m_prefetchResultIndex = kNoHostPair;
-    m_prefetchResult.reset();
-    return out;
+    return std::nullopt;
 }
 
 void ImporterInstance::stopDecodePrefetch() noexcept {
     {
         std::lock_guard<std::mutex> lock(m_prefetchMutex);
         m_prefetchStop = true;
-        m_prefetchRequested = false;
-        m_prefetchHasResult = false;
-        m_prefetchResultIndex = kNoHostPair;
-        m_prefetchResult.reset();
+        ++m_prefetchEpoch;
+        m_prefetched.clear();
+        m_prefetchEnd = m_prefetchNext;
     }
     m_prefetchCv.notify_all();
     if (m_prefetchThread.joinable()) {
@@ -2429,7 +2485,11 @@ const ImporterInstance::SeamTableEntry* ImporterInstance::anchoredSeamTableLocke
         return &it->second;
     }
     render::SeamSearchParams sp;
-    auto profile = render::searchSeam(m_rig, source, m_blend, sp, pool);
+    m_searchedBands = render::LensBands{};
+    auto profile = render::searchSeam(m_rig, source, m_blend, sp, pool, nullptr,
+                                      m_prefs.parallaxEnabled() ? &m_searchedBands : nullptr);
+    m_searchedBandsBucket = bucket;
+    m_searchedBandsFrame = source.index;
     if (!profile.ok()) {
         // Searched and failed: no table this time (the mesh then has no
         // prior, the 1-D path no correction); the next request tries again.
@@ -2477,22 +2537,19 @@ void ImporterInstance::fillTemporalPrior(ParallaxJob& job) const {
     }
 }
 
-Result<ImporterInstance::ParallaxJob> ImporterInstance::prepareMeshJobLocked(std::uint32_t bucket,
-                                                                            const video::FramePair& source,
-                                                                            const std::vector<float>* table,
-                                                                            bool standIn, ThreadPool& pool) {
-    // The caller holds m_mutex.
-    ParallaxJob job;
-    job.bucket = bucket;
-    job.sourceFrame = source.index;
-    job.standIn = standIn;
-    job.params = meshParamsLocked();
+Status ImporterInstance::cutMeshBands(ParallaxJob& job, const geom::LensRig& rig, const geom::BlendParams& blend,
+                                      const video::FramePair& source, const std::vector<float>* table,
+                                      render::LensBands raw, const std::string& clipName, ThreadPool& pool) {
     const auto tBand = std::chrono::steady_clock::now();
-    // ---- the raw bands: the lines, the primary flow, every photometric judgement ----
-    OSV_TRY_ASSIGN(render::LensBands raw,
-                   render::renderLensBands(m_rig, source, m_blend, job.params.parallax.band, false, nullptr, pool));
+    if (raw.w == 0) {
+        auto rendered = render::renderLensBands(rig, source, blend, job.params.parallax.band, false, nullptr, pool);
+        if (!rendered.ok()) {
+            return rendered.error();
+        }
+        raw = std::move(rendered).value();
+    }
     if (raw.w == 0 || raw.h == 0) {
-        return Error{ErrorCode::Internal, "the mesh's band render produced nothing"};
+        return failStatus(ErrorCode::Internal, "the mesh's band render produced nothing");
     }
     job.bands = std::make_shared<const render::LensBands>(std::move(raw));
     // ---- the seam table lifted into the prior, and the bands through it -------------
@@ -2506,21 +2563,151 @@ Result<ImporterInstance::ParallaxJob> ImporterInstance::prepareMeshJobLocked(std
             job.prior = std::make_shared<const render::ParallaxWarpGrid>(std::move(lift).value());
             const render::WarpGridView view = render::warpGridView(*job.prior);
             auto warped =
-                render::renderLensBands(m_rig, source, m_blend, job.params.parallax.band, false, nullptr, pool, &view);
+                render::renderLensBands(rig, source, blend, job.params.parallax.band, false, nullptr, pool, &view);
             if (warped.ok()) {
                 job.warped = std::move(warped).value();
             } else {
                 PluginLog::debug("frame {} (bucket {}) of '{}': the bands through the seam table failed ({}); the "
                                  "mesh measures the raw bands only",
-                                 source.index, bucket, clipLogName(m_path), warped.error().message);
+                                 source.index, job.bucket, clipName, warped.error().message);
             }
         } else {
             PluginLog::debug("frame {} (bucket {}) of '{}': the seam table could not be lifted into the mesh ({}); "
                              "no prior",
-                             source.index, bucket, clipLogName(m_path), lift.error().message);
+                             source.index, job.bucket, clipName, lift.error().message);
         }
     }
     job.bandMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tBand).count();
+    return okStatus();
+}
+
+bool ImporterInstance::measureAheadBands(ParallaxJob& job, AheadResult& result, ThreadPool& pool) const {
+    // No lock held and nothing read that m_mutex guards (m_path never changes
+    // after construction): every input is the job's own copy.
+    const ParallaxJob::Ahead& in = *job.ahead;
+    const std::string clipName = clipLogName(m_path);
+    result.bucket = job.bucket;
+    result.generation = job.generation;
+    render::LensBands searched;
+    if (in.wantSeam) {
+        auto profile = render::searchSeam(in.rig, in.source, in.blend, render::SeamSearchParams{}, pool, nullptr,
+                                          &searched);
+        if (!profile.ok()) {
+            return false;  // the frame itself searches again and logs why
+        }
+        result.table = SeamTableEntry{std::move(profile.value().shiftDeg), std::move(profile.value().confidence)};
+    }
+    const Status cut =
+        cutMeshBands(job, in.rig, in.blend, in.source, result.table ? &result.table->shiftDeg : nullptr,
+                     render::cropLensBands(searched, job.params.parallax.band), clipName, pool);
+    if (!cut.ok()) {
+        return false;
+    }
+    result.bands = job.bands;
+    return true;
+}
+
+void ImporterInstance::collectAheadLocked(std::uint32_t bucket) {
+    std::optional<AheadResult> done;
+    {
+        std::lock_guard<std::mutex> lock(m_parallaxMutex);
+        if (!m_aheadResult || m_aheadResult->bucket != bucket) {
+            return;
+        }
+        if (m_aheadResult->generation == m_parallaxGeneration) {
+            done = std::move(m_aheadResult);
+        }
+        m_aheadResult.reset();
+    }
+    if (!done) {
+        return;
+    }
+    if (done->table) {
+        m_seamTables.insert_or_assign(bucket, std::move(*done->table));
+        trimAnalysisCache(m_seamTables, kMaxAnalysisCache, bucket);
+    }
+    m_anchorBands[bucket] = std::move(done->bands);
+    trimAnalysisCache(m_anchorBands, kMaxAnchorBands, bucket);
+}
+
+void ImporterInstance::startSequentialLookaheadLocked(std::uint32_t index, std::uint32_t nextSample, bool draft,
+                                                      RenderPurpose purpose, bool onDevice) {
+    // ---- which frames to decode ahead ------------------------------------------------
+    const bool measuresBuckets = !draft && purpose == RenderPurpose::Exact && !onDevice && nextSample > index &&
+                                 m_prefs.parallaxEnabled() &&
+                                 steadyUseLocked(RenderPurpose::Exact) == SteadyUse::PerBucket;
+    const std::uint32_t last = m_frameCount > 0 ? std::min(m_sequentialEnd, m_frameCount - 1u) : 0u;
+    std::uint32_t depth = 1;
+    if (measuresBuckets && nextSample <= last) {
+        depth = std::min(kLookaheadFrames, last - nextSample + 1u);
+    }
+    startDecodePrefetchLocked(nextSample, depth);
+    if (!measuresBuckets) {
+        return;
+    }
+
+    // ---- the next bucket, once its anchor is decoded ----------------------------------
+    const std::uint32_t current = render::parallaxBucket(index);
+    const std::uint32_t next = current + 1u;
+    const std::uint64_t anchor64 = static_cast<std::uint64_t>(next) * render::kParallaxBucketFrames;
+    if (anchor64 > last || m_seamTables.count(next) != 0) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_parallaxMutex);
+        // The next bucket's temporal prior is this one's field.
+        const auto cur = m_meshes.find(current);
+        if (cur == m_meshes.end() || !cur->second.measured) {
+            return;
+        }
+        if (const auto it = m_meshes.find(next); it != m_meshes.end() && it->second.measured) {
+            return;
+        }
+        if (m_parallaxBusyBucket || m_parallaxPending) {
+            return;  // one at a time; asked again on the next frame
+        }
+    }
+    std::optional<video::FramePair> anchor = peekPrefetchedPair(static_cast<std::uint32_t>(anchor64));
+    if (!anchor || anchor->onDevice() || !anchor->valid()) {
+        return;
+    }
+    ParallaxJob job;
+    job.bucket = next;
+    job.sourceFrame = anchor->index;
+    job.params = meshParamsLocked();
+    fillTemporalPrior(job);
+    if (!job.finalizes) {
+        return;
+    }
+    job.clipField = preferredClipFieldLocked();
+    auto ahead = std::make_shared<ParallaxJob::Ahead>();
+    ahead->source = std::move(*anchor);
+    ahead->rig = m_rig;
+    ahead->blend = m_blend;
+    ahead->wantSeam = m_prefs.seamSearch != 0;
+    job.ahead = std::move(ahead);
+    queueParallaxJobLocked(std::move(job));
+}
+
+Result<ImporterInstance::ParallaxJob> ImporterInstance::prepareMeshJobLocked(std::uint32_t bucket,
+                                                                            const video::FramePair& source,
+                                                                            const std::vector<float>* table,
+                                                                            bool standIn, ThreadPool& pool) {
+    // The caller holds m_mutex.
+    ParallaxJob job;
+    job.bucket = bucket;
+    job.sourceFrame = source.index;
+    job.standIn = standIn;
+    job.params = meshParamsLocked();
+    // ---- the raw bands: the lines, the primary flow, every photometric judgement ----
+    // The seam search just before this rendered them already, as part of its
+    // wider band; otherwise (its table was cached, or Seam Search is off) here.
+    const render::LensBands searched = std::exchange(m_searchedBands, render::LensBands{});
+    render::LensBands raw;
+    if (!standIn && m_searchedBandsBucket == bucket && m_searchedBandsFrame == source.index) {
+        raw = render::cropLensBands(searched, job.params.parallax.band);
+    }
+    OSV_TRY(cutMeshBands(job, m_rig, m_blend, source, table, std::move(raw), clipLogName(m_path), pool));
     // ---- the temporal prior as it stands --------------------------------------------
     fillTemporalPrior(job);
     // ---- Auto following the scene: the clip field this moment must beat --------------
@@ -2841,6 +3028,7 @@ ImporterInstance::BucketCorrection ImporterInstance::bucketCorrectionLocked(std:
                      (m_parallaxPending && m_parallaxPending->bucket == bucket);
         };
         look();
+        collectAheadLocked(bucket);  // what a look-ahead left for this bucket's other analyses
 
         if (!entry.final && now) {
             // If sequential lookahead (or Interactive playback) already has this
@@ -2856,6 +3044,7 @@ ImporterInstance::BucketCorrection ImporterInstance::bucketCorrectionLocked(std:
                 lock.unlock();
                 look();
             }
+            collectAheadLocked(bucket);
             if (!entry.final) {
                 // ---- Exact: measure now, prior first ----------------------------------------
                 measureMeshNowLocked(bucket, index, pair, wantSeam, pool);
@@ -4872,7 +5061,7 @@ Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const Outpu
     // finished any anchor reads on `m_reader`, and `pair.value()` owns its own
     // decoded plane buffers independently of subsequent reads.
     if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
-        startDecodePrefetchLocked(*prefetchNextSample);
+        startSequentialLookaheadLocked(index, *prefetchNextSample, draft, purpose, pair.value().onDevice());
     }
 
     // Invalidate the float frame cache since this frame bypassed it.
@@ -4989,7 +5178,7 @@ Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const Output
     const StageClock::time_point tRender = StageClock::now();
 
     if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
-        startDecodePrefetchLocked(*prefetchNextSample);
+        startSequentialLookaheadLocked(index, *prefetchNextSample, draft, purpose, pair.value().onDevice());
     }
 
     m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
@@ -5186,7 +5375,7 @@ Result<bool> ImporterInstance::renderFrameToCudaP010(std::uint32_t index, const 
     }
     const StageClock::time_point tRender = StageClock::now();
     if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
-        startDecodePrefetchLocked(*prefetchNextSample);
+        startSequentialLookaheadLocked(index, *prefetchNextSample, draft, purpose, pair.value().onDevice());
     }
     m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
     Status rendered = okStatus();
