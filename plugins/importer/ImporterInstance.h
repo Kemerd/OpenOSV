@@ -1387,7 +1387,8 @@ private:
     /// A sequential Exact host-decoded render, after frame `index`'s job is
     /// built: decode the next frames ahead and, once the next bucket's anchor
     /// is among them, measure that bucket's mesh on the worker while this
-    /// bucket's frames render.  Caller holds m_mutex.
+    /// bucket's frames render.  HIP renders of hardware-decoded frames only;
+    /// any other decodes one frame ahead.  Caller holds m_mutex.
     void startSequentialLookaheadLocked(std::uint32_t index, std::uint32_t nextSample, bool draft,
                                         RenderPurpose purpose, bool onDevice);
 
@@ -1718,6 +1719,11 @@ private:
     /// pair of host memory (~90 MB).
     static constexpr std::uint32_t kLookaheadFrames = 6;
     void decodePrefetchLoop();
+    /// Record whether m_reader decodes on hardware, after a read and on the
+    /// thread that made it: the decoder can drop to software inside a read, so
+    /// nobody else may ask it while the decode-ahead runs.
+    void noteReaderHardware() noexcept;
+    std::atomic<bool> m_readerHardware{false};
     void startDecodePrefetchLocked(std::uint32_t nextIndex, std::uint32_t depth = 1);
     /// The frame `index` if it is decoded and waiting; never waits.
     [[nodiscard]] std::optional<video::FramePair> peekPrefetchedPair(std::uint32_t index);

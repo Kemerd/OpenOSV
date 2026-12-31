@@ -1249,6 +1249,11 @@ Status ImporterInstance::ensureReader() {
     return Error{ErrorCode::Decoder, "no video decoder could be opened"};
 }
 
+void ImporterInstance::noteReaderHardware() noexcept {
+    const video::HevcStreamDecoder* d = m_reader ? m_reader->decoder(0) : nullptr;
+    m_readerHardware.store(d != nullptr && d->activeHw() != video::HwAccel::None, std::memory_order_release);
+}
+
 void ImporterInstance::decodePrefetchLoop() {
     std::unique_lock<std::mutex> lock(m_prefetchMutex);
     for (;;) {
@@ -1264,6 +1269,7 @@ void ImporterInstance::decodePrefetchLoop() {
         if (m_reader && m_reader->isOpen()) {
             try {
                 decoded = m_reader->read(target);
+                noteReaderHardware();
             } catch (const std::exception& e) {
                 decoded = Error{ErrorCode::Decoder, std::string("prefetch decode: ") + e.what()};
             } catch (...) {
@@ -1387,6 +1393,7 @@ Result<video::FramePair> ImporterInstance::readPair(std::uint32_t index) {
         return Error{ErrorCode::InvalidArgument, "readPair without an open reader"};
     }
     auto pair = m_reader->read(index);
+    noteReaderHardware();
     if (pair.ok()) {
         return pair;
     }
@@ -1420,7 +1427,9 @@ Result<video::FramePair> ImporterInstance::readPair(std::uint32_t index) {
     if (!reopened.ok()) {
         return reopened.error();
     }
-    return m_reader->read(index);
+    auto again = m_reader->read(index);
+    noteReaderHardware();
+    return again;
 }
 
 void ImporterInstance::releaseHeavy() noexcept {
@@ -2633,7 +2642,11 @@ void ImporterInstance::collectAheadLocked(std::uint32_t bucket) {
 void ImporterInstance::startSequentialLookaheadLocked(std::uint32_t index, std::uint32_t nextSample, bool draft,
                                                       RenderPurpose purpose, bool onDevice) {
     // ---- which frames to decode ahead ------------------------------------------------
-    const bool measuresBuckets = !draft && purpose == RenderPurpose::Exact && !onDevice && nextSample > index &&
+    // Only where it was measured to pay: hardware decoding into a HIP render.
+    // Software decoding already fills the CPU the measurement would run on, and
+    // CUDA normally decodes on the device, with a look-ahead of its own.
+    const bool pays = m_rendererName == "hip" && m_readerHardware.load(std::memory_order_acquire);
+    const bool measuresBuckets = pays && !draft && purpose == RenderPurpose::Exact && !onDevice && nextSample > index &&
                                  m_prefs.parallaxEnabled() &&
                                  steadyUseLocked(RenderPurpose::Exact) == SteadyUse::PerBucket;
     const std::uint32_t last = m_frameCount > 0 ? std::min(m_sequentialEnd, m_frameCount - 1u) : 0u;
