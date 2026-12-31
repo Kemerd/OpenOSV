@@ -107,6 +107,7 @@ set(_system_patterns
   "^ucrtbase\\.dll$"
   "^nvcuda\\.dll$"       # the CUDA driver; installed with the display driver
   "^cudart64_[0-9]+\\.dll$"
+  "^amdhip64_[0-9]+\\.dll$"  # AMD ROCm / Adrenalin HIP runtime; installed by the driver/ROCm
   "^dxgi\\.dll$"
   "^d3d11\\.dll$"
   "^mfplat\\.dll$"

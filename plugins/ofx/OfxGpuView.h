@@ -76,6 +76,7 @@
 #include "OfxGpuPipeline.h"  // HostTarget, the pipeline under the three hooks
 #include "OfxHost.h"
 #include "OfxHostImage.h"
+#include "OfxKernelAbi.h"
 
 #include "ImporterInstance.h"
 #include "ReframeCpu.h"
@@ -119,6 +120,19 @@ namespace osv::ofx::gpu {
 [[nodiscard]] bool renderSourceEquirectGpu(premiere::ImporterInstance& clip, std::uint32_t index, bool draft,
                                            premiere::RenderPurpose purpose, const HostTarget& target,
                                            std::string& error) noexcept;
+
+/// OpenOSV Source, OpenFX 1.5 zero-copy CUDA output (DaVinci Resolve): stitch
+/// either the direct reframed view (`reframed == true`) or the 360 equirect
+/// (`reframed == false`) on the clip's CUDA renderer and flip-copy straight
+/// into Resolve's CUDA output buffer `dstData` on `hostStream` without ever
+/// leaving VRAM (zero D2H readback, zero Resolve H2D re-upload).
+/// Caller MUST hold clip.lock().
+[[nodiscard]] bool renderSourceToHostCuda(premiere::ImporterInstance& clip, std::uint32_t index, bool reframed,
+                                          const premiere::OutputGeometry& sphere, bool draft,
+                                          premiere::RenderPurpose purpose, const reframe::Settings& settings,
+                                          reframe::SizePx projectSize, double pixelAspect, int frameW, int frameH,
+                                          void* dstData, const OsvOfxTarget& target, void* hostStream,
+                                          std::string& error) noexcept;
 
 /// OpenOSV 360 Reframe on a CPU source image: upload `source`, frame
 /// `setup` (built by reframe::buildParams() from that source, channel order

@@ -883,9 +883,9 @@ OSV_HD void osvSampleYuv(OSV_PRIVATE const OsvPlane* P, float px, float py, OSV_
 /*  Seam shift                                                                */
 /* ------------------------------------------------------------------------- */
 
-/* Longitude column index of a body direction in the polar-axis layout. */
-OSV_HD int osvSeamColumn(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody) {
-    const float lon = atan2f(dBody[0], dBody[2]); /* -pi..pi */
+/* Longitude column index of a body direction from a precomputed polar-axis
+ * longitude `lon` in [-pi, pi]. */
+OSV_HD int osvSeamColumnFromLon(OSV_PRIVATE const OsvRenderParams* p, float lon) {
     float f = (lon + OSV_KERNEL_PI) / OSV_KERNEL_TWO_PI;
     f = osvClampf(f, 0.0f, 0.999999f);
     int c = (int)(f * (float)p->seamColumns);
@@ -896,6 +896,11 @@ OSV_HD int osvSeamColumn(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const
         c = p->seamColumns - 1;
     }
     return c;
+}
+
+/* Longitude column index of a body direction in the polar-axis layout. */
+OSV_HD int osvSeamColumn(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody) {
+    return osvSeamColumnFromLon(p, atan2f(dBody[0], dBody[2]));
 }
 
 /* Where the per-column seam table acts, as the sine of the ray's latitude
@@ -1021,13 +1026,17 @@ OSV_HD float osvWarpSample(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL cons
  *
  * The band sits on the equator, a few degrees either side of it, so this is
  * nowhere near the polar singularity of atan2 wherever it is actually used. */
-OSV_HD void osvPolarDisplace(OSV_PRIVATE const float* d, float dLon, float dLat, OSV_PRIVATE float* out) {
-    const float lon = atan2f(d[0], d[2]) + dLon;
-    const float lat = asinf(osvClampf(d[1], -1.0f, 1.0f)) + dLat;
+OSV_HD void osvPolarDisplaceFrom(float lon0, float lat0, float dLon, float dLat, OSV_PRIVATE float* out) {
+    const float lon = lon0 + dLon;
+    const float lat = lat0 + dLat;
     const float cl = cosf(lat);
     out[0] = cl * sinf(lon);
     out[1] = sinf(lat);
     out[2] = cl * cosf(lon);
+}
+
+OSV_HD void osvPolarDisplace(OSV_PRIVATE const float* d, float dLon, float dLat, OSV_PRIVATE float* out) {
+    osvPolarDisplaceFrom(atan2f(d[0], d[2]), asinf(osvClampf(d[1], -1.0f, 1.0f)), dLon, dLat, out);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1411,10 +1420,11 @@ OSV_HD float osvPhotoDecay(float dist, float range) {
     return osvSmoothstep(1.0f - dist / range);
 }
 
-/* Fill `ph` for the body ray `dBody`.  Everything position dependent is done
- * once per pixel here; the per-lens hooks below only read it. */
-OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* photo,
-                          OSV_PRIVATE const float* dBody, OSV_PRIVATE OsvPhotoPixel* ph) {
+/* Fill `ph` for the body ray `dBody`, reusing or caching its polar-axis
+ * (lon, lat) so the shader computes atan2f/asinf at most once per pixel. */
+OSV_HD void osvPhotoBeginPolar(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* photo,
+                               OSV_PRIVATE const float* dBody, OSV_PRIVATE int* hasPolar, OSV_PRIVATE float* pLon,
+                               OSV_PRIVATE float* pLat, OSV_PRIVATE OsvPhotoPixel* ph) {
     ph->rimActive = 0;
     ph->gainActive = 0;
     ph->rim[0] = 0.0f;
@@ -1434,8 +1444,13 @@ OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const
     }
     const int W = p->photoW;
     const int H = p->photoH;
-    const float lon = atan2f(dBody[0], dBody[2]);
-    const float lat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
+    if (!(*hasPolar)) {
+        *pLon = atan2f(dBody[0], dBody[2]);
+        *pLat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
+        *hasPolar = 1;
+    }
+    const float lon = *pLon;
+    const float lat = *pLat;
 
     /* Longitude -> continuous column.  Column j sits at lon = -pi + j 2pi/W
      * and the ring WRAPS (the warp grid's convention). */
@@ -1503,6 +1518,16 @@ OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const
             ph->gainActive = 1;
         }
     }
+}
+
+/* Fill `ph` for the body ray `dBody`.  Everything position dependent is done
+ * once per pixel here; the per-lens hooks below only read it. */
+OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* photo,
+                          OSV_PRIVATE const float* dBody, OSV_PRIVATE OsvPhotoPixel* ph) {
+    int hasPolar = 0;
+    float lon = 0.0f;
+    float lat = 0.0f;
+    osvPhotoBeginPolar(p, photo, dBody, &hasPolar, &lon, &lat, ph);
 }
 
 /* Rim-limited weight of lens i: the production weight `wProd` (FOV feather
@@ -2003,10 +2028,11 @@ OSV_HD void osvSeamLowShade(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE co
  * is the pixel's photometric state as osvPhotoBegin left it.  The shader calls
  * it once per pixel, and a second time without the warp wherever a warp is in
  * force (see osvShadePixelWSPL). */
-OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody, float seamDelta,
-                               float warpLon, float warpLat, OSV_PRIVATE OsvPhotoPixel* photo, OSV_PRIVATE float* w,
-                               OSV_PRIVATE float* px, OSV_PRIVATE float* py, OSV_PRIVATE int* projected,
-                               OSV_PRIVATE float* thetaL, OSV_PRIVATE float* shadeAmt) {
+OSV_HD void osvProjectLensPairPolar(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody,
+                                    float seamDelta, float warpLon, float warpLat, int hasBodyPolar, float bodyLon,
+                                    float bodyLat, OSV_PRIVATE OsvPhotoPixel* photo, OSV_PRIVATE float* w,
+                                    OSV_PRIVATE float* px, OSV_PRIVATE float* py, OSV_PRIVATE int* projected,
+                                    OSV_PRIVATE float* thetaL, OSV_PRIVATE float* shadeAmt) {
     for (int i = 0; i < 2; ++i) {
         w[i] = 0.0f;
         px[i] = 0.0f;
@@ -2029,24 +2055,14 @@ OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE
             dl[1] = dBody[1];
             dl[2] = dBody[2];
         }
-        /* 2-D parallax warp, applied on top of the 1-D seam shift.
-         *
-         * Master (i == 1) moves by +(dLon, dLat), slave (i == 0) by the
-         * negation, so the two sampling directions separate by the full
-         * measured disparity and the content they fetch meets in the middle.
-         *
-         * The sign really does flip here, unlike the seam shift above.  The
-         * seam shift is expressed relative to EACH lens's own axis, and the
-         * two axes point in opposite directions, so one shared "toward the
-         * axis" angle is already an opposite move on the sphere.  The warp is
-         * expressed in one shared (lon, lat) frame, where opposite moves need
-         * opposite signs.  Mixing the two conventions turns the correction
-         * into a rigid shift of BOTH lenses the same way, which moves the
-         * picture without closing any disparity at all. */
         if (warpLon != 0.0f || warpLat != 0.0f) {
             const float sgn = (i == 1) ? 1.0f : -1.0f;
             float tmp[3];
-            osvPolarDisplace(dl, sgn * warpLon, sgn * warpLat, tmp);
+            if (seamDelta == 0.0f && hasBodyPolar) {
+                osvPolarDisplaceFrom(bodyLon, bodyLat, sgn * warpLon, sgn * warpLat, tmp);
+            } else {
+                osvPolarDisplace(dl, sgn * warpLon, sgn * warpLat, tmp);
+            }
             dl[0] = tmp[0];
             dl[1] = tmp[1];
             dl[2] = tmp[2];
@@ -2061,6 +2077,14 @@ OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE
         }
     }
     osvPhotoPickWeights(photo, w); /* [WP-PHOTO] rim-limited weights unless both vanish */
+}
+
+OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody, float seamDelta,
+                               float warpLon, float warpLat, OSV_PRIVATE OsvPhotoPixel* photo, OSV_PRIVATE float* w,
+                               OSV_PRIVATE float* px, OSV_PRIVATE float* py, OSV_PRIVATE int* projected,
+                               OSV_PRIVATE float* thetaL, OSV_PRIVATE float* shadeAmt) {
+    osvProjectLensPairPolar(p, dBody, seamDelta, warpLon, warpLat, 0, 0.0f, 0.0f, photo, w, px, py, projected, thetaL,
+                            shadeAmt);
 }
 
 /* Compute output pixel (x, y).  `planes` holds the two lens frames, `seam`
@@ -2088,6 +2112,13 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
     float dBody[3];
     osvMat3MulVec(p->Rout, dView, dBody);
 
+    /* Lazily cached polar-axis (lon, lat) of dBody so warp, photo, polar
+     * displacement, carved seam and seam smoothing share ONE atan2f/asinf
+     * pair per pixel instead of computing them up to 6 times. */
+    int hasBodyPolar = 0;
+    float bodyLon = 0.0f;
+    float bodyLat = 0.0f;
+
     /* Optional seam correction.  The table holds the measured disparity in
      * degrees: positive means a near object appears farther from BOTH lens
      * axes than the calibration predicts, so each lens samples half that
@@ -2097,7 +2128,10 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
         /* Only near the seam, where the table was measured (osvSeamShiftTaper). */
         const float taper = osvSeamShiftTaper(dBody[1]);
         if (taper > 0.0f) {
-            seamDelta = -seam[osvSeamColumn(p, dBody)] * (OSV_KERNEL_PI / 180.0f) * 0.5f * taper;
+            bodyLon = atan2f(dBody[0], dBody[2]);
+            bodyLat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
+            hasBodyPolar = 1;
+            seamDelta = -seam[osvSeamColumnFromLon(p, bodyLon)] * (OSV_KERNEL_PI / 180.0f) * 0.5f * taper;
         }
     }
 
@@ -2112,15 +2146,18 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
     const int warpInSpan = (p->warpSinLatLo >= p->warpSinLatHi) ||
                            (dBody[1] >= p->warpSinLatLo && dBody[1] <= p->warpSinLatHi);
     if (p->warpEnabled && warp != 0 && p->warpW > 0 && p->warpH > 0 && warpInSpan) {
-        const float lon = atan2f(dBody[0], dBody[2]);
-        const float lat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
-        warpLon = osvWarpSample(p, warp, lon, lat, 0);
-        warpLat = osvWarpSample(p, warp, lon, lat, 1);
+        if (!hasBodyPolar) {
+            bodyLon = atan2f(dBody[0], dBody[2]);
+            bodyLat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
+            hasBodyPolar = 1;
+        }
+        warpLon = osvWarpSample(p, warp, bodyLon, bodyLat, 0);
+        warpLat = osvWarpSample(p, warp, bodyLon, bodyLat, 1);
     }
 
     /* [WP-PHOTO] per-pixel rim and gain lookup (a no-op when photoEnabled == 0) */
     OsvPhotoPixel photoPx;
-    osvPhotoBegin(p, photo, dBody, &photoPx);
+    osvPhotoBeginPolar(p, photo, dBody, &hasBodyPolar, &bodyLon, &bodyLat, &photoPx);
     /* The photometric state before any lens was projected, for the unwarped
      * pass below. */
     const OsvPhotoPixel photoStart = photoPx;
@@ -2138,7 +2175,8 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
     float thetaL[2] = {0.0f, 0.0f};
     /* [WP-VIGNETTE] each lens's shading correction at its sample (0 = none). */
     float shadeAmt[2] = {0.0f, 0.0f};
-    osvProjectLensPair(p, dBody, seamDelta, warpLon, warpLat, &photoPx, w, px, py, projected, thetaL, shadeAmt);
+    osvProjectLensPairPolar(p, dBody, seamDelta, warpLon, warpLat, hasBodyPolar, bodyLon, bodyLat, &photoPx, w, px, py,
+                            projected, thetaL, shadeAmt);
 
     /* ---- what the parallax warp may not change ----------------------------
      * The warp closes a disparity by moving each lens's sample toward its own
@@ -2237,15 +2275,47 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
      * A copy only - nothing below reads it unless smoothing is on. */
     const float wPre[2] = {w[0], w[1]};
 
-    /* [WP-SEAM] carved seam: re-weights the blend; alpha keeps the coverage
-     * (never less than the unwarped rays give this direction, see above). */
+    /* [WP-SEAM] carved seam + [WP-SEAMTOOLS] low-band wide weights: share the
+     * polar-axis (lon, lat), seam table lookup and visibility computation
+     * across both stages (bit-identical to calling osvBlendSeamApply and
+     * osvSeamSmoothWeights separately). */
     const float coverage = fmaxf(wsum, unwarpedCoverage);
-    wsum = osvBlendSeamApply(p, blendSeam, dBody, thetaL, w, wsum);
-
-    /* [WP-SEAMTOOLS] the low band's own (wide) weights, when this ray is one
-     * the carved seam re-weighted and a low-band table was built. */
     float wLow[2] = {0.0f, 0.0f};
-    const int smooth = (seamLow != 0) ? osvSeamSmoothWeights(p, blendSeam, dBody, thetaL, wPre, wLow) : 0;
+    int smooth = 0;
+    if (p->blendSeamEnabled && blendSeam != 0 && p->blendSeamColumns > 0 && p->blendEnabled && (wPre[0] > 0.0f) &&
+        (wPre[1] > 0.0f)) {
+        if (!hasBodyPolar) {
+            bodyLon = atan2f(dBody[0], dBody[2]);
+            bodyLat = asinf(osvClampf(dBody[1], -1.0f, 1.0f));
+            hasBodyPolar = 1;
+        }
+        float s = 0.0f;
+        float hw = 0.0f;
+        osvBlendSeamLookup(p, blendSeam, bodyLon, &s, &hw);
+        float vis[2];
+        vis[0] = osvSeamVisibility(p, &p->lens[0], thetaL[0], wPre[0]);
+        vis[1] = osvSeamVisibility(p, &p->lens[1], thetaL[1], wPre[1]);
+        float seamW[2];
+        osvSeamMix(vis, osvSeamSide(bodyLat, s, hw), seamW);
+        const float sum = seamW[0] + seamW[1];
+        if (sum > 1e-6f) {
+            w[0] = seamW[0];
+            w[1] = seamW[1];
+            wsum = sum;
+        }
+        if (seamLow != 0 && p->seamSmoothEnabled) {
+            const float hwWide = fmaxf(p->seamSmoothHalfRad, hw);
+            osvSeamMix(vis, osvSeamSide(bodyLat, s, hwWide), wLow);
+            const float lowSum = wLow[0] + wLow[1];
+            if (lowSum > 1e-6f) {
+                wLow[0] = wLow[0] / lowSum;
+                wLow[1] = wLow[1] / lowSum;
+                smooth = 1;
+            } else {
+                wLow[0] = wLow[1] = 0.0f;
+            }
+        }
+    }
 
     /* Fetch, decode and accumulate.  Passthrough blends in code space
      * because the log curve has no device-side inverse; every other transfer
@@ -2434,16 +2504,30 @@ OSV_HD void osvFetchRgba(OSV_PRIVATE const OsvRgbaSource* src, OSV_GLOBAL const 
     float c[4];
     if (src->isHalf) {
         OSV_GLOBAL const osv_u16* texel = (OSV_GLOBAL const osv_u16*)row + (size_t)x * 4u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+        c[0] = osvHalfToFloat((unsigned int)__ldg(&texel[0]));
+        c[1] = osvHalfToFloat((unsigned int)__ldg(&texel[1]));
+        c[2] = osvHalfToFloat((unsigned int)__ldg(&texel[2]));
+        c[3] = osvHalfToFloat((unsigned int)__ldg(&texel[3]));
+#else
         c[0] = osvHalfToFloat((unsigned int)texel[0]);
         c[1] = osvHalfToFloat((unsigned int)texel[1]);
         c[2] = osvHalfToFloat((unsigned int)texel[2]);
         c[3] = osvHalfToFloat((unsigned int)texel[3]);
+#endif
     } else {
         OSV_GLOBAL const float* texel = (OSV_GLOBAL const float*)row + (size_t)x * 4u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+        c[0] = __ldg(&texel[0]);
+        c[1] = __ldg(&texel[1]);
+        c[2] = __ldg(&texel[2]);
+        c[3] = __ldg(&texel[3]);
+#else
         c[0] = texel[0];
         c[1] = texel[1];
         c[2] = texel[2];
         c[3] = texel[3];
+#endif
     }
     if (src->isBgra) {
         rgba[0] = c[2];

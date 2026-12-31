@@ -960,6 +960,7 @@ ClipImage::ClipImage(OfxImageClipHandle clip, OfxTime time) noexcept {
     }
     m_image = image;
     data = getPointer(image, kOfxImagePropData);
+    openclImage = getPointer(image, kOfxImageEffectPropOpenCLImage);
     int b[4] = {0, 0, 0, 0};
     if (getInts(image, kOfxImagePropBounds, b, 4)) {
         bounds = OfxRectI{b[0], b[1], b[2], b[3]};

@@ -490,12 +490,18 @@ public:
     /// applyPrefsLocked() would be published to the direct-path engine as
     /// if the user had changed the clip, and would reset every analysis.
     ///
+    /// Turns the frame's stitch job into another OUTPUT before it is rendered.
+    using JobRetarget = std::function<Status(render::RenderJob&)>;
+
     /// The caller MUST hold lock() for the whole call and for its use of the
-    /// returned reference.
+    /// returned reference.  When `retarget` is non-empty, it rewrites the
+    /// built RenderJob's output fields (e.g. a direct-view virtual camera for
+    /// AMD HIP / OpenCL OpenFX Source) and bypasses the equirect frame cache.
     [[nodiscard]] Result<const render::ImageRGBAf*> renderFrame(std::uint32_t index, const OutputGeometry& geometry,
                                                                 bool draft,
                                                                 RenderPurpose purpose = RenderPurpose::Exact,
-                                                                int outputTransfer = -1);
+                                                                int outputTransfer = -1,
+                                                                const JobRetarget& retarget = {});
 
     /// Render one frame directly into tightly-packed 16-bit little-endian RGB
     /// (`width * height * 6` bytes, matching FfmpegPipeWriter's rgb48le layout)
@@ -601,6 +607,12 @@ public:
     /// MUST hold lock().
     void dropRenderedFrame() noexcept { m_lastFrame.frameIndex = RenderedFrame::kNoFrame; }
 
+    /// Start an asynchronous 1-frame host decode prefetch for `nextSample`
+    /// when a plug-in detects sequential playback or export (e.g. DaVinci
+    /// Resolve Deliver on AMD HIP / OpenCL).  No-op when `nextSample` is out
+    /// of range or the host reader is not open.  Caller MUST hold lock().
+    void hintSequentialPrefetchLocked(std::uint32_t nextSample);
+
     /// @brief The float frame the most recent renderFrameToHost() converted
     /// into the host's buffer, for the importer's delivery check.
     ///
@@ -655,24 +667,6 @@ public:
     /// and wait until that work has READ the frame - no readback, no host
     /// work it could do afterwards.  Its Status is returned as the render's.
     using DeviceFrameConsumer = std::function<Status(const DeviceFrame&)>;
-
-    /// Turns the frame's stitch job into another OUTPUT before it is rendered.
-    ///
-    /// It receives the job exactly as renderFrame() would render the
-    /// equirect - rig, colour, blend, every analysis, the stabilisation in
-    /// Rout, the seam / warp / blend-seam / photo tables - and may rewrite
-    /// `job.params` so the renderer draws something else from the same
-    /// stitch: the OpenFX generator's camera view, traced straight from the
-    /// fisheyes in the kernel's reframe mode, so no sphere is stitched and
-    /// resampled on the way (plugins/ofx/OfxGpuView.cpp).  It must leave a
-    /// block whose tables still match `job` (it may only REPLACE the output
-    /// fields: size, mode, projection, camera, Rout); the DeviceFrame handed
-    /// to the consumer then has the block's outW x outH.
-    ///
-    /// Runs on the host, before any GPU lock is taken.  A failure is
-    /// returned as the render's Error - not counted against NVDEC - and
-    /// nothing is rendered.
-    using JobRetarget = std::function<Status(render::RenderJob&)>;
 
     /// Decode + stitch frame `index` at `geometry` (an equirect: `view` must
     /// be unset) on the shared CUDA renderer and hand the device result to

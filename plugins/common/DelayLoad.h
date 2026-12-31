@@ -83,6 +83,11 @@ void uninstallHook() noexcept;
 /// True while the hook is active.
 [[nodiscard]] bool hookInstalled() noexcept;
 
+/// Mark that DllMain(DLL_PROCESS_DETACH, reserved != nullptr) is tearing down
+/// during ExitProcess so delay-loaded HIP fatbin unregistration skips calling
+/// into an already-detached amdhip64_6.dll.  Safe under the loader lock.
+void noteProcessTerminating() noexcept;
+
 /// Directory of the module containing this code, with a trailing
 /// backslash; empty when it could not be determined.  Computed once.
 [[nodiscard]] std::wstring moduleDirectory() noexcept;

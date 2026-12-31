@@ -89,11 +89,9 @@ struct DeviceRgba {
     int device = -1;              ///< CUDA ordinal; the memory belongs to that device's primary context.
 };
 
-/// Bytes of one pinned staging band.  Large enough that each DMA runs at
-/// full bus speed, small enough that a pool of slots pins little host
-/// memory: kStageBands x kMaxSlotsPerDevice x 8 MiB = 64 MiB per device at
-/// most, and only once that many renders really ran at the same time.
-inline constexpr std::size_t kStageBandBytes = std::size_t{8} << 20;
+/// Bytes of one pinned staging band.  16 MiB halves band-event count at 4K/8K
+/// while keeping peak pinned host memory modest (kStageBands x 4 slots = 128 MiB max).
+inline constexpr std::size_t kStageBandBytes = std::size_t{16} << 20;
 
 /// Pinned bands per slot: copy one while the DMA of the other is in flight.
 inline constexpr int kStageBands = 2;

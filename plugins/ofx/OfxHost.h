@@ -441,10 +441,11 @@ public:
     ClipImage(const ClipImage&) = delete;
     ClipImage& operator=(const ClipImage&) = delete;
 
-    /// True when the host returned an image with a data pointer.
-    [[nodiscard]] bool valid() const noexcept { return m_image && data; }
+    /// True when the host returned an image with a data pointer or OpenCL image.
+    [[nodiscard]] bool valid() const noexcept { return m_image && (data || openclImage); }
 
-    void* data = nullptr;           ///< kOfxImagePropData.
+    void* data = nullptr;           ///< kOfxImagePropData (host ptr, CUDA ptr, or OpenCL cl_mem buffer).
+    void* openclImage = nullptr;    ///< kOfxImageEffectPropOpenCLImage (OpenCL cl_mem image, or null).
     OfxRectI bounds{0, 0, 0, 0};    ///< kOfxImagePropBounds (pixels).
     int rowBytes = 0;               ///< kOfxImagePropRowBytes (may be negative in principle).
     bool rowBytesFromHost = false;  ///< True when the host reported the pitch (not the tightly-packed fallback).

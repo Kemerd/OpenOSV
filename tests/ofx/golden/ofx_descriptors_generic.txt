@@ -1319,7 +1319,7 @@ plugin org.openosv.OSVSource
       OfxParamPropAnimates : int = [0]
       OfxParamPropChoiceOption : string = ["Auto", "CPU", "CUDA", "OpenCL"]
       OfxParamPropDefault : int = [0]
-      OfxParamPropHint : string = ["Where the stitch runs. Auto picks CUDA, then OpenCL, then the CPU."]
+      OfxParamPropHint : string = ["Where the stitch runs. Auto picks CUDA, then AMD HIP, then OpenCL, then the CPU."]
       OfxParamPropParent : string = ["advancedGroup"]
       OfxParamPropScriptName : string = ["renderDevice"]
       OfxParamPropType : string = ["OfxParamTypeChoice"]

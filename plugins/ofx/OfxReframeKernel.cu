@@ -34,9 +34,16 @@
 // The argument block, shared with the launcher so both sides agree on it.
 #include "OfxKernelAbi.h"
 
-extern "C" __global__ void osvOfxReframeKernel(OsvReframeParams params, OsvRgbaSource source,
-                                               const unsigned char* __restrict__ sourceRow0,
-                                               unsigned char* __restrict__ dstData, OsvOfxTarget target) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#define OSV_OFX_GRID_CONST __grid_constant__
+#else
+#define OSV_OFX_GRID_CONST
+#endif
+
+extern "C" __global__ __launch_bounds__(256) void osvOfxReframeKernel(
+    OSV_OFX_GRID_CONST const OsvReframeParams params, OSV_OFX_GRID_CONST const OsvRgbaSource source,
+    const unsigned char* __restrict__ sourceRow0, unsigned char* __restrict__ dstData,
+    OSV_OFX_GRID_CONST const OsvOfxTarget target) {
     // One thread per pixel of the render window; the grid is rounded up to
     // whole blocks, so the tail threads have nothing to do.
     const int wx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -60,10 +67,14 @@ extern "C" __global__ void osvOfxReframeKernel(OsvReframeParams params, OsvRgbaS
     // unsigned multiply would turn it into a wild address.
     const long long rowOffset = (long long)(y - target.boundsY1) * (long long)target.rowBytes;
     float* texel = (float*)(dstData + rowOffset) + (long long)(x - target.boundsX1) * 4;
-    texel[0] = rgba[0];
-    texel[1] = rgba[1];
-    texel[2] = rgba[2];
-    texel[3] = rgba[3];
+    if ((reinterpret_cast<unsigned long long>(texel) & 15ull) == 0ull) {
+        *reinterpret_cast<float4*>(texel) = make_float4(rgba[0], rgba[1], rgba[2], rgba[3]);
+    } else {
+        texel[0] = rgba[0];
+        texel[1] = rgba[1];
+        texel[2] = rgba[2];
+        texel[3] = rgba[3];
+    }
 }
 
 // ===========================================================================
@@ -290,9 +301,10 @@ __device__ __forceinline__ void osvOfxReframeBytePixel(const OsvReframeParams* p
 /// Frame a FLOAT source (the engine's sphere in VRAM, or an uploaded host
 /// float image) and pack the rectangle.  `source` / `sourceRow0` describe it
 /// exactly as for osvOfxReframeKernel.
-extern "C" __global__ void osvOfxViewPackKernel(OsvReframeParams params, OsvRgbaSource source,
-                                                const unsigned char* __restrict__ sourceRow0,
-                                                unsigned char* __restrict__ dst, OsvOfxPack pack) {
+extern "C" __global__ __launch_bounds__(256) void osvOfxViewPackKernel(
+    OSV_OFX_GRID_CONST const OsvReframeParams params, OSV_OFX_GRID_CONST const OsvRgbaSource source,
+    const unsigned char* __restrict__ sourceRow0, unsigned char* __restrict__ dst,
+    OSV_OFX_GRID_CONST const OsvOfxPack pack) {
     OsvOfxSite site;
     if (!osvOfxSite(pack, dst, site)) {
         return;
@@ -309,9 +321,10 @@ extern "C" __global__ void osvOfxViewPackKernel(OsvReframeParams params, OsvRgba
 
 /// The same over an 8-bit source (four codes per texel, `source.pitchBytes`
 /// apart, R,G,B,A or B,G,R,A per source.isBgra).
-extern "C" __global__ void osvOfxViewPackByteKernel(OsvReframeParams params, OsvRgbaSource source,
-                                                    const unsigned char* __restrict__ sourceRow0,
-                                                    unsigned char* __restrict__ dst, OsvOfxPack pack) {
+extern "C" __global__ __launch_bounds__(256) void osvOfxViewPackByteKernel(
+    OSV_OFX_GRID_CONST const OsvReframeParams params, OSV_OFX_GRID_CONST const OsvRgbaSource source,
+    const unsigned char* __restrict__ sourceRow0, unsigned char* __restrict__ dst,
+    OSV_OFX_GRID_CONST const OsvOfxPack pack) {
     OsvOfxSite site;
     if (!osvOfxSite(pack, dst, site)) {
         return;
@@ -328,9 +341,9 @@ extern "C" __global__ void osvOfxViewPackByteKernel(OsvReframeParams params, Osv
 /// Pack a float R,G,B,A device image that IS the camera frame (`imageW` x
 /// `imageH`, top row first, `imagePitch` bytes apart): the sphere the engine
 /// rendered at the frame's size for the 360 equirect output.
-extern "C" __global__ void osvOfxEquirectPackKernel(const unsigned char* __restrict__ image,
-                                                    unsigned long long imagePitch, int imageW, int imageH,
-                                                    unsigned char* __restrict__ dst, OsvOfxPack pack) {
+extern "C" __global__ __launch_bounds__(256) void osvOfxEquirectPackKernel(
+    const unsigned char* __restrict__ image, unsigned long long imagePitch, int imageW, int imageH,
+    unsigned char* __restrict__ dst, OSV_OFX_GRID_CONST const OsvOfxPack pack) {
     OsvOfxSite site;
     if (!osvOfxSite(pack, dst, site)) {
         return;
@@ -341,7 +354,39 @@ extern "C" __global__ void osvOfxEquirectPackKernel(const unsigned char* __restr
         osvOfxStoreClear(site.row, site.wx, pack);
         return;
     }
-    const float* texel =
-        reinterpret_cast<const float*>(image + (unsigned long long)site.camY * imagePitch) + (long long)site.camX * 4;
-    osvOfxStorePixel(site.row, site.wx, texel[0], texel[1], texel[2], texel[3], pack);
+    const float4 v =
+        *reinterpret_cast<const float4*>(image + (unsigned long long)site.camY * imagePitch + (size_t)site.camX * 16u);
+    osvOfxStorePixel(site.row, site.wx, v.x, v.y, v.z, v.w, pack);
+}
+
+/// Zero-copy OpenFX 1.5 CUDA output for OpenOSV Source: flip a top-down float4
+/// RGBA device image (`imageW` x `imageH`, `imagePitch`) directly into the
+/// host's bottom-up float4 RGBA CUDA image (`dstData`, `target`).
+extern "C" __global__ __launch_bounds__(256) void osvOfxFlipCopyKernel(
+    const unsigned char* __restrict__ image, unsigned long long imagePitch, int imageW, int imageH,
+    unsigned char* __restrict__ dstData, OSV_OFX_GRID_CONST const OsvOfxTarget target) {
+    const int wx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int wy = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (wx >= target.windowW || wy >= target.windowH) {
+        return;
+    }
+    const int x = target.windowX1 + wx;
+    const int y = target.windowY1 + wy;
+    const int camX = x - target.frameX1;
+    const int camY = target.frameY2 - 1 - y;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (camX >= 0 && camX < imageW && camY >= 0 && camY < imageH) {
+        v = *reinterpret_cast<const float4*>(image + (unsigned long long)camY * imagePitch + (size_t)camX * 16u);
+    }
+    const long long rowOffset = (long long)(y - target.boundsY1) * (long long)target.rowBytes;
+    float* texel = (float*)(dstData + rowOffset) + (long long)(x - target.boundsX1) * 4;
+    if ((reinterpret_cast<unsigned long long>(texel) & 15ull) == 0ull) {
+        *reinterpret_cast<float4*>(texel) = v;
+    } else {
+        texel[0] = v.x;
+        texel[1] = v.y;
+        texel[2] = v.z;
+        texel[3] = v.w;
+    }
 }

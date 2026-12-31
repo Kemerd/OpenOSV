@@ -30,6 +30,7 @@
 // since everything else in the bundle is compiled hidden.
 #include "OfxCuda.h"
 #include "OfxHost.h"
+#include "OfxOpenCl.h"
 #include "OfxReframe.h"
 #include "OfxSource.h"
 
@@ -94,6 +95,7 @@ OfxStatus moduleUnload() noexcept {
     osv::video::GpuDecoderPool::instance().clear();
     osv::premiere::HostContext::shutdown();
     osv::ofx::cuda::releaseModules();
+    osv::ofx::opencl::releasePrograms();
     osv::ofx::clearSuites();
     return kOfxStatOK;
 }
@@ -260,10 +262,12 @@ OSV_OFX_EXPORT OfxStatus OfxSetHost(const OfxHost* host) {
 #endif
 #include <windows.h>
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID /*reserved*/) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         osv::premiere::delayload::installHook();
         ::DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
+        osv::premiere::delayload::noteProcessTerminating();
     }
     return TRUE;
 }

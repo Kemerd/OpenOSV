@@ -284,6 +284,9 @@ public:
         bool cuda = false;
         void* stream = nullptr;
         bool setCudaProps = false;  ///< Only a CUDA-capable host sets the CUDA inArgs at all.
+        bool opencl = false;
+        void* clQueue = nullptr;
+        bool setOpenclProps = false;  ///< Only an OpenCL-capable host sets the OpenCL inArgs.
         bool interactive = false;
         bool draft = false;
         std::string field = kOfxImageFieldNone;  ///< kOfxImageEffectPropFieldToRender.

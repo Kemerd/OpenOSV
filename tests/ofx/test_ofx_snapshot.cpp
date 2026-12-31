@@ -135,7 +135,8 @@ std::string propertyLine(const std::string& name, const PropertySet::Prop& prop)
 /// they exist; leaving them out here keeps one golden file valid for every
 /// build (macOS CI and CUDA-less Windows builds included).
 bool buildDependent(const std::string& name) {
-    return name == kOfxImageEffectPropCudaRenderSupported || name == kOfxImageEffectPropCudaStreamSupported;
+    return name == kOfxImageEffectPropCudaRenderSupported || name == kOfxImageEffectPropCudaStreamSupported ||
+           name == kOfxImageEffectPropOpenCLRenderSupported || name == kOfxImageEffectPropOpenCLSupported;
 }
 
 /// Every property of `set`, sorted by name (the set is a std::map), one

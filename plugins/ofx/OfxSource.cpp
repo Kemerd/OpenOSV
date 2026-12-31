@@ -36,6 +36,7 @@
 #include "OfxRender.h"
 #include "OfxSourceParams.h"
 
+#include "DirectRender.h"
 #include "HostContext.h"
 #include "ImporterInstance.h"
 #include "PluginLog.h"
@@ -50,6 +51,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
@@ -206,6 +208,9 @@ struct Instance {
     bool proxyChecked = false;
     /// The first playback frame served from the proxy has been logged.
     bool loggedProxy = false;
+    /// Previous rendered engine sample index, to detect sequential playback /
+    /// Deliver export and kick 1-frame async host decode prefetch on AMD HIP / OpenCL.
+    std::int64_t lastEngineSample = -2;
 };
 
 [[nodiscard]] Instance* instanceOf(OfxImageEffectHandle effect) noexcept {
@@ -375,8 +380,16 @@ OfxStatus describe(OfxImageEffectHandle effect) noexcept {
     setInt(props, kOfxImageEffectPropSupportsTiles, 0);
     setInt(props, kOfxImageEffectPropTemporalClipAccess, 0);
     setInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0);
-    // No GPU render declared: the stitch runs on the engine's own GPU
-    // renderer and lands in host memory; the host uploads it.
+#if defined(OSV_OFX_HAVE_CUDA)
+    // OpenFX 1.5 CUDA render on Resolve / Generic hosts: stitch/direct-view
+    // directly into the host's CUDA VRAM buffer on the host's stream (zero
+    // PCIe D2H readback and zero host H2D re-upload).  VEGAS always uses CPU
+    // host images and stays unchanged.
+    if (profile != HostProfile::Vegas) {
+        setString(props, kOfxImageEffectPropCudaRenderSupported, "true");
+        setString(props, kOfxImageEffectPropCudaStreamSupported, "true");
+    }
+#endif
     return kOfxStatOK;
 }
 
@@ -595,6 +608,8 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     double sx = 1.0;
     double sy = 1.0;
     renderScale(inArgs, sx, sy);
+    const bool cudaEnabled = getInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, 0) != 0;
+    void* cudaStream = getPointer(inArgs, kOfxImageEffectPropCudaStream);
 
     // ---- the output image -------------------------------------------------------
     const HostProfile profile = hostProfile();
@@ -644,6 +659,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     std::string problem;
     std::shared_ptr<ImporterInstance> clip = clipFor(*inst, pathText, prefs, problem);
     if (!clip) {
+        if (cudaEnabled) {
+            return kOfxStatGPURenderFailed;
+        }
         clearCpu(*outputView, window, levels);
         if (!pathText.empty()) {
             reportOnce(effect, *inst, problem);
@@ -761,6 +779,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     // samples, each gap holding the previous picture, so its picture stays
     // with its sound.  On a constant-rate clip the two are the same.
     if (index < 0 || index >= static_cast<long long>(clip->ownTimelineFrameCount())) {
+        if (cudaEnabled) {
+            return kOfxStatGPURenderFailed;
+        }
         clearCpu(*outputView, window, levels);  // before or past the clip: nothing to show
         return kOfxStatOK;
     }
@@ -825,10 +846,47 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
         }
     } frameTimer{index, renderMode.quality, renderMode.draft, engine != clip.get()};
 
+    // Detect sequential forward playback / Deliver export so non-NVDEC paths
+    // (AMD HIP / OpenCL / CPU) overlap next-frame decode with rendering.
+    bool sequentialForward = false;
+    {
+        std::lock_guard<std::mutex> lock(inst->mutex);
+        sequentialForward = (inst->lastEngineSample >= 0 &&
+                             static_cast<std::int64_t>(engineIndex) == inst->lastEngineSample + 1);
+        inst->lastEngineSample = static_cast<std::int64_t>(engineIndex);
+    }
+
     // Leave the host's CUDA context current on this thread whatever the
     // engine's own GPU renderer does to it.
     cuda::CurrentContextGuard cudaGuard;
     std::lock_guard<std::mutex> clipLock(engine->lock());
+
+    // ---- OpenFX 1.5 zero-copy CUDA output (NVIDIA DaVinci Resolve) ----------
+    if (cudaEnabled) {
+        const OutputGeometry sphere = engine->geometryForLocked(prefs);
+        const OfxRectI area = intersect(window, output.bounds);
+        OsvOfxTarget cudaTarget{};
+        cudaTarget.boundsX1 = output.bounds.x1;
+        cudaTarget.boundsY1 = output.bounds.y1;
+        cudaTarget.windowX1 = area.x1;
+        cudaTarget.windowY1 = area.y1;
+        cudaTarget.windowW = area.x2 - area.x1;
+        cudaTarget.windowH = area.y2 - area.y1;
+        cudaTarget.frameX1 = frame.x1;
+        cudaTarget.frameY2 = frame.y2;
+        cudaTarget.rowBytes = output.rowBytes;
+        std::string gpuError;
+        if (gpu::renderSourceToHostCuda(*engine, engineIndex, mode != kOutputEquirect, sphere, draft, purpose,
+                                        camera::read(params, time), camera::projectSize(effect), par, frameW, frameH,
+                                        output.data, cudaTarget, cudaStream, gpuError)) {
+            return kOfxStatOK;
+        }
+        if (!gpuError.empty()) {
+            PluginLog::oncef("ofx/source/cuda-direct", PluginLog::Level::Warn,
+                             "ofx source: zero-copy CUDA output failed (host will retry on CPU): {}", gpuError);
+        }
+        return kOfxStatGPURenderFailed;
+    }
 
     if (mode == kOutputEquirect) {
         // ---- the whole sphere, straight at the frame's size -----------------
@@ -856,6 +914,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
                                           (rendered.ok() ? std::string("no image") : rendered.error().message));
             clearCpu(*outputView, window, levels);
             return kOfxStatFailed;
+        }
+        if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+            engine->hintSequentialPrefetchLocked(engineIndex + 1u);
         }
         // The stitch is already at the frame's size: one copy into the
         // host's format and levels.
@@ -896,12 +957,83 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
         }
     }
     // [WP-V-GPU] end
+    // ---- Direct-view path for non-CUDA GPUs (AMD HIP / OpenCL / CPU) --------
+    // Instead of stitching an entire 8K sphere (472 MB float RGBA) and
+    // reframing on the CPU, retarget the stitch job directly to the virtual
+    // camera at timeline resolution (e.g. 2 MP for 1080p, 8.3 MP for 4K) so
+    // HipRenderer / OpenClRenderer shades and reads back ONLY the visible view.
+    const reframe::Settings settings = camera::read(params, time);
+    const reframe::SizePx projSize = camera::projectSize(effect);
+    const bool directWanted = []() noexcept {
+        char value[16] = {};
+#if defined(_WIN32)
+        std::size_t len = 0;
+        if (getenv_s(&len, value, sizeof(value), "OPENOSV_OFX_DIRECT") != 0 || len == 0) {
+            return true;
+        }
+#else
+        const char* env = std::getenv("OPENOSV_OFX_DIRECT");
+        if (!env || !*env) {
+            return true;
+        }
+        std::strncpy(value, env, sizeof(value) - 1);
+#endif
+        const char c = value[0];
+        const char d = value[1];
+        return !(c == '0' || c == 'f' || c == 'F' || c == 'n' || c == 'N' ||
+                 ((c == 'o' || c == 'O') && (d == 'f' || d == 'F')));
+    }();
+    if (directWanted && frameW > 0 && frameH > 0) {
+        bool directRefused = false;
+        std::string refusal;
+        const ImporterInstance::JobRetarget directRetarget = [&](render::RenderJob& stitchJob) -> Status {
+            reframe::StitchState stitch;
+            stitch.equirect = stitchJob.params;
+            stitch.seamTable = stitchJob.seamShiftDeg.empty() ? nullptr : stitchJob.seamShiftDeg.data();
+            stitch.warpGrid = stitchJob.warpGrid.empty() ? nullptr : stitchJob.warpGrid.data();
+            stitch.blendSeam = stitchJob.blendSeam.empty() ? nullptr : stitchJob.blendSeam.data();
+            stitch.photoField = stitchJob.photoField.empty() ? nullptr : stitchJob.photoField.data();
+            static const float kRendererBuildsSeamLow = 0.0f;
+            stitch.seamLow = stitchJob.params.seamSmoothEnabled ? &kRendererBuildsSeamLow : nullptr;
+
+            const reframe::DirectSetup setup =
+                reframe::buildDirectParams(settings, stitch, frameW, frameH, projSize, par);
+            if (!setup.valid) {
+                directRefused = true;
+                refusal = reframe::directRejectName(setup.reject);
+                return failStatus(ErrorCode::InvalidArgument, "direct view refused: " + refusal);
+            }
+            stitchJob.params = setup.params;
+            return okStatus();
+        };
+        auto directRendered = engine->renderFrame(engineIndex, sphere, draft, purpose, -1, directRetarget);
+        if (directRendered.ok() && directRendered.value()) {
+            if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+                engine->hintSequentialPrefetchLocked(engineIndex + 1u);
+            }
+            PluginLog::oncef("ofx/source/direct-noncuda", PluginLog::Level::Info,
+                             "ofx source: rendering reframed view directly from fisheyes on '{}' ({}x{} instead of "
+                             "{}x{} sphere)",
+                             engine->rendererName(), frameW, frameH, sphere.width, sphere.height);
+            if (copyStitchedFrame(*directRendered.value(), *outputView, window, frame, levels, pool.get())) {
+                return kOfxStatOK;
+            }
+        } else if (directRefused) {
+            PluginLog::oncef("ofx/source/direct-noncuda-refused", PluginLog::Level::Warn,
+                             "ofx source: direct view refused frame {} ({}); falling back to sphere + CPU reframe",
+                             index, refusal);
+        }
+    }
+
     auto rendered = engine->renderFrame(engineIndex, sphere, draft, purpose);
     if (!rendered.ok() || !rendered.value()) {
         reportOnce(effect, *inst, "OpenOSV Source could not stitch frame " + std::to_string(index) + ": " +
                                       (rendered.ok() ? std::string("no image") : rendered.error().message));
         clearCpu(*outputView, window, levels);
         return kOfxStatFailed;
+    }
+    if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+        engine->hintSequentialPrefetchLocked(engineIndex + 1u);
     }
     const render::ImageRGBAf& image = *rendered.value();
 
@@ -913,10 +1045,8 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     view.height = static_cast<int>(image.h);
     view.layout = reframe::PixelLayout::Bgra32f;
     view.topDown = true;
-    const reframe::Settings settings = camera::read(params, time);
     // [WP-PAR] Framed for the project's pixel aspect (1.0: square pixels).
-    reframe::KernelSetup setup =
-        reframe::buildParams(settings, view, frameW, frameH, camera::projectSize(effect), par);
+    reframe::KernelSetup setup = reframe::buildParams(settings, view, frameW, frameH, projSize, par);
     if (!setup.valid) {
         PluginLog::oncef("ofx/source/setup", PluginLog::Level::Warn, "ofx source: no camera for a {}x{} frame ({})",
                          frameW, frameH, reframe::setupRejectName(setup.reject));

@@ -1247,6 +1247,13 @@ void ImporterInstance::decodePrefetchLoop() {
     }
 }
 
+void ImporterInstance::hintSequentialPrefetchLocked(std::uint32_t nextSample) {
+    if (!m_parsed || nextSample >= m_frameCount || !m_reader) {
+        return;
+    }
+    startDecodePrefetchLocked(nextSample);
+}
+
 void ImporterInstance::startDecodePrefetchLocked(std::uint32_t nextIndex) {
     if (!m_reader || !m_reader->isOpen() || nextIndex >= m_frameCount) {
         return;
@@ -4607,8 +4614,8 @@ Result<ImporterInstance::DirectFrame> ImporterInstance::directFrame(std::uint32_
 }
 
 Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t index, const OutputGeometry& geometry,
-                                                                bool draft, RenderPurpose purpose,
-                                                                int outputTransfer) {
+                                                                bool draft, RenderPurpose purpose, int outputTransfer,
+                                                                const JobRetarget& retarget) {
     // The caller holds m_mutex (see the header contract); nothing here locks
     // again or the instance would deadlock on itself.
     if (!m_parsed) {
@@ -4652,7 +4659,8 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
     // Cache hit: the host asked for the same frame twice (it does, once per
     // requested pixel format while scrubbing).  An Exact request is never
     // served a frame an Interactive render built with a stand-in analysis.
-    if (m_lastFrame.matches(index, geometry, m_prefs, wantSeam, wantParallax, wantFlare, draft, exactWanted,
+    if (!retarget &&
+        m_lastFrame.matches(index, geometry, m_prefs, wantSeam, wantParallax, wantFlare, draft, exactWanted,
                             transfer)) {
         m_lastRenderExact = m_lastFrame.exact;  // [WP-STEADY]
         return &m_lastFrame.image;
@@ -4708,6 +4716,12 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
     if (!job.ok()) {
         return job.error();
     }
+    if (retarget) {
+        const Status retargeted = retarget(job.value());
+        if (!retargeted.ok()) {
+            return retargeted.error();
+        }
+    }
     const bool frameExact = analyses.exact;
 
     // Render INTO the cached image, reusing its allocation.  At native
@@ -4735,17 +4749,19 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
         return rendered.error();
     }
 
-    m_lastFrame.frameIndex = index;
-    m_lastFrame.geometry = geometry;
-    m_lastFrame.prefs = m_prefs;
-    m_lastFrame.seamApplied = wantSeam;
-    m_lastFrame.parallaxWanted = wantParallax;
-    m_lastFrame.flareWanted = wantFlare;  // [WP-FLARE]
-    m_lastFrame.draft = draft;
-    m_lastFrame.exact = frameExact;
-    m_lastFrame.outputTransfer = transfer;
-    m_lastFrameSteadySerial = m_steadyFrame.serial;  // [WP-STEADY] what the stand-in test compares
-    m_lastFrameParallaxSerial = parallaxSerial;      // [WP-M] likewise for the mesh fields
+    if (!retarget) {
+        m_lastFrame.frameIndex = index;
+        m_lastFrame.geometry = geometry;
+        m_lastFrame.prefs = m_prefs;
+        m_lastFrame.seamApplied = wantSeam;
+        m_lastFrame.parallaxWanted = wantParallax;
+        m_lastFrame.flareWanted = wantFlare;  // [WP-FLARE]
+        m_lastFrame.draft = draft;
+        m_lastFrame.exact = frameExact;
+        m_lastFrame.outputTransfer = transfer;
+        m_lastFrameSteadySerial = m_steadyFrame.serial;  // [WP-STEADY] what the stand-in test compares
+        m_lastFrameParallaxSerial = parallaxSerial;      // [WP-M] likewise for the mesh fields
+    }
     m_lastRenderExact = frameExact;                  // [WP-STEADY]
     return &m_lastFrame.image;
 }
@@ -5738,6 +5754,9 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
     if (!job.planesOnDevice[0] || !job.planesOnDevice[1]) {
         return Error{ErrorCode::Internal, "the stitch job does not reference the device frames"};
     }
+    if (!draft && purpose == RenderPurpose::Exact) {
+        prefetchNextBucketMeshLocked(index, decoder->second.get(), *renderer.pool);
+    }
 
     // ---- stitch in place, stream straight into the PPix -------------------------
     {
@@ -5982,6 +6001,9 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
     auto built = buildEquirectJob(index, pair, geometry, draft, purpose, *renderer.pool, analyses, outputTransfer);
     if (!built.ok()) {
         return onGpu ? countDeviceFrameFailure(built.error()) : Result<bool>(built.error());
+    }
+    if (onGpu && frameDecoder && !draft && purpose == RenderPurpose::Exact) {
+        prefetchNextBucketMeshLocked(index, frameDecoder, *renderer.pool);
     }
     render::RenderJob job = std::move(built).value();
 

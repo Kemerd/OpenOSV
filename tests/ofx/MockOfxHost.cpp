@@ -947,6 +947,10 @@ OfxStatus PluginHarness::render(Effect& effect, const RenderArgs& args) {
         in.setInt(kOfxImageEffectPropCudaEnabled, args.cuda ? 1 : 0);
         in.setPointer(kOfxImageEffectPropCudaStream, args.stream);
     }
+    if (args.setOpenclProps) {
+        in.setInt(kOfxImageEffectPropOpenCLEnabled, args.opencl ? 1 : 0);
+        in.setPointer(kOfxImageEffectPropOpenCLCommandQueue, args.clQueue);
+    }
     PropertySet out;
     return action(kOfxImageEffectActionRender, effect.handle(), &in, &out);
 }

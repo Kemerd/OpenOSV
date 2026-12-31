@@ -476,6 +476,149 @@ bool renderSourceEquirectGpu(ImporterInstance& clip, std::uint32_t index, bool d
     }
 }
 
+bool renderSourceToHostCuda(ImporterInstance& clip, std::uint32_t index, bool reframed,
+                            const premiere::OutputGeometry& sphere, bool draft, premiere::RenderPurpose purpose,
+                            const reframe::Settings& settings, reframe::SizePx projectSize, double pixelAspect,
+                            int frameW, int frameH, void* dstData, const OsvOfxTarget& target, void* hostStream,
+                            std::string& error) noexcept {
+    error.clear();
+    try {
+        std::string why;
+        if (!gpuReady(why)) {
+            return decline(why, error);
+        }
+        if (frameW <= 0 || frameH <= 0 || !dstData) {
+            error = "invalid host CUDA output target";
+            return false;
+        }
+        if (target.windowW <= 0 || target.windowH <= 0) {
+            return true;
+        }
+        cuda::CurrentContextGuard guard;
+
+        if (!reframed) {
+            const premiere::OutputGeometry geometry{frameW, frameH};
+            std::string whyNot;
+            const auto consume = [&](const ImporterInstance::DeviceFrame& frame) -> Status {
+                std::string copyErr;
+                if (!cuda::copyDeviceFrameToHostCuda(frame.data, frame.pitchBytes, static_cast<int>(frame.width),
+                                                     static_cast<int>(frame.height), frame.cuContext, dstData, target,
+                                                     hostStream, copyErr)) {
+                    return failStatus(ErrorCode::Gpu,
+                                      copyErr.empty() ? std::string("CUDA source output copy failed") : copyErr);
+                }
+                return okStatus();
+            };
+            auto served = clip.renderFrameToDevice(index, geometry, draft, purpose, -1, consume, &whyNot);
+            if (!served.ok()) {
+                error = served.error().message;
+                return false;
+            }
+            if (!served.value()) {
+                return decline(whyNot, error);
+            }
+            return true;
+        }
+
+        // ---- Reframed view -> host CUDA image --------------------------------
+        if (!sphere.valid() || sphere.view) {
+            return decline("no equirect sphere geometry for the clip", error);
+        }
+        const reframe::ViewSetup view = reframe::buildView(settings, frameW, frameH, projectSize, pixelAspect);
+        if (!view.valid) {
+            error = std::string("no camera for a ") + std::to_string(frameW) + "x" + std::to_string(frameH) +
+                    " frame (" + reframe::setupRejectName(view.reject) + ")";
+            return false;
+        }
+
+        // Direct view from the fisheyes straight into Resolve's CUDA buffer.
+        if (directViewWanted()) {
+            bool refused = false;
+            std::string refusal;
+            const ImporterInstance::JobRetarget retarget = [&](render::RenderJob& stitchJob) -> Status {
+                reframe::StitchState stitch;
+                stitch.equirect = stitchJob.params;
+                stitch.seamTable = stitchJob.seamShiftDeg.empty() ? nullptr : stitchJob.seamShiftDeg.data();
+                stitch.warpGrid = stitchJob.warpGrid.empty() ? nullptr : stitchJob.warpGrid.data();
+                stitch.blendSeam = stitchJob.blendSeam.empty() ? nullptr : stitchJob.blendSeam.data();
+                stitch.photoField = stitchJob.photoField.empty() ? nullptr : stitchJob.photoField.data();
+                static const float kRendererBuildsSeamLow = 0.0f;
+                stitch.seamLow = stitchJob.params.seamSmoothEnabled ? &kRendererBuildsSeamLow : nullptr;
+
+                const reframe::DirectSetup setup =
+                    reframe::buildDirectParams(settings, stitch, frameW, frameH, projectSize, pixelAspect);
+                if (!setup.valid) {
+                    refused = true;
+                    refusal = reframe::directRejectName(setup.reject);
+                    return failStatus(ErrorCode::InvalidArgument, "the direct view refused the frame: " + refusal);
+                }
+                stitchJob.params = setup.params;
+                return okStatus();
+            };
+            std::string whyNot;
+            const auto consume = [&](const ImporterInstance::DeviceFrame& frame) -> Status {
+                std::string copyErr;
+                if (!cuda::copyDeviceFrameToHostCuda(frame.data, frame.pitchBytes, static_cast<int>(frame.width),
+                                                     static_cast<int>(frame.height), frame.cuContext, dstData, target,
+                                                     hostStream, copyErr)) {
+                    return failStatus(ErrorCode::Gpu,
+                                      copyErr.empty() ? std::string("CUDA direct view copy failed") : copyErr);
+                }
+                return okStatus();
+            };
+            auto served = clip.renderFrameToDevice(index, sphere, draft, purpose, -1, consume, &whyNot, retarget);
+            if (served.ok() && served.value()) {
+                return true;
+            }
+            if (!refused) {
+                if (!served.ok()) {
+                    error = served.error().message;
+                    return false;
+                }
+                return decline(whyNot, error);
+            }
+            PluginLog::oncef("ofx/gpu/direct-cuda-refused", PluginLog::Level::Warn,
+                             "ofx gpu: direct CUDA view refused frame {} of '{}' ({}); reframing from sphere in VRAM",
+                             index, clip.path().filename().string(), refusal);
+        }
+
+        // Fallback: stitch the sphere into VRAM, then run the OpenFX CUDA
+        // reframe kernel directly into Resolve's CUDA output buffer.
+        std::string whyNot;
+        const auto consume = [&](const ImporterInstance::DeviceFrame& frame) -> Status {
+            OsvRgbaSource src{};
+            src.w = static_cast<int>(frame.width);
+            src.h = static_cast<int>(frame.height);
+            src.pitchBytes = static_cast<int>(frame.pitchBytes);
+            src.isHalf = 0;
+            src.isBgra = 0;
+            src.flipY = 0;
+            std::string launchErr;
+            // Synchronize (stream = nullptr) before releasing cudaRendererOutputMutex().
+            if (!cuda::launchReframe(view.params, src, frame.data, dstData, target, nullptr, launchErr)) {
+                return failStatus(ErrorCode::Gpu,
+                                  launchErr.empty() ? std::string("CUDA sphere reframe failed") : launchErr);
+            }
+            return okStatus();
+        };
+        auto served = clip.renderFrameToDevice(index, sphere, draft, purpose, -1, consume, &whyNot);
+        if (!served.ok()) {
+            error = served.error().message;
+            return false;
+        }
+        if (!served.value()) {
+            return decline(whyNot, error);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = std::string("exception in host CUDA source path: ") + e.what();
+        return false;
+    } catch (...) {
+        error = "exception in host CUDA source path";
+        return false;
+    }
+}
+
 bool renderReframeFromHostGpu(const reframe::KernelSetup& setup, const HostImageView& source,
                               const HostTarget& target, std::string& error) noexcept {
     error.clear();

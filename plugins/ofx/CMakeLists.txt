@@ -86,6 +86,8 @@ set(_osv_ofx_sources
   OfxReframe.h
   OfxCuda.cpp
   OfxCuda.h
+  OfxOpenCl.cpp
+  OfxOpenCl.h
   OfxKernelAbi.h
   OfxSource.cpp
   OfxSource.h
@@ -126,6 +128,11 @@ if(WIN32)
     "${_osv_ofx_common}/PluginLog.cpp"
     "${_osv_ofx_common}/DelayLoad.cpp"
     OpenOSV.rc)
+  if(OSV_ENABLE_HIP)
+    # Safe no-op delay-load failure hook for clang++ -x hip's static fatbin
+    # registration when amdhip64_6.dll is absent (NVIDIA-only Windows PCs).
+    list(APPEND _osv_ofx_sources "${CMAKE_SOURCE_DIR}/tools/osvtool/HipDelayLoad.cpp")
+  endif()
 else()
   list(APPEND _osv_ofx_sources
     "${_osv_ofx_common}/PluginLogPosix.cpp"
@@ -206,6 +213,10 @@ if(WIN32 AND OSV_ENABLE_CUDA)
   # filter launches its kernel through it.
   target_link_libraries(OpenOSV PRIVATE CUDA::cuda_driver)
 endif()
+if(OSV_ENABLE_OPENCL)
+  target_link_libraries(OpenOSV PRIVATE OpenCL::OpenCL)
+  target_compile_definitions(OpenOSV PRIVATE OSV_OFX_HAVE_OPENCL=1)
+endif()
 # The importer's 16u / 8u pack kernel, when a Premiere build made it.
 if(TARGET osv_importer_pack)
   target_link_libraries(OpenOSV PRIVATE osv_importer_pack)
@@ -254,6 +265,9 @@ if(WIN32)
   set(_osv_ofx_delayload fmt.dll spdlog.dll)
   if(OSV_ENABLE_CUDA)
     list(APPEND _osv_ofx_delayload nvcuda.dll)
+  endif()
+  if(OSV_ENABLE_HIP)
+    list(APPEND _osv_ofx_delayload amdhip64_6.dll)
   endif()
   if(OSV_ENABLE_OPENCL)
     list(APPEND _osv_ofx_delayload OpenCL.dll)

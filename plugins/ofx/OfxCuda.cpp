@@ -101,6 +101,7 @@ struct ContextModule {
     CUfunction viewFloat = nullptr;  ///< OSV_OFX_VIEW_KERNEL_NAME.
     CUfunction viewByte = nullptr;   ///< OSV_OFX_VIEW_BYTE_KERNEL_NAME.
     CUfunction equirect = nullptr;   ///< OSV_OFX_EQUIRECT_KERNEL_NAME.
+    CUfunction flipCopy = nullptr;   ///< OSV_OFX_FLIP_COPY_KERNEL_NAME.
 };
 
 /// The driver's unique id of a context (cuCtxGetId, CUDA 12.0+), or 0.
@@ -197,6 +198,7 @@ bool moduleFor(CUcontext context, ContextModule& out, std::string& error) {
         {&loaded.viewFloat, OSV_OFX_VIEW_KERNEL_NAME},       // [WP-V-GPU]
         {&loaded.viewByte, OSV_OFX_VIEW_BYTE_KERNEL_NAME},   // [WP-V-GPU]
         {&loaded.equirect, OSV_OFX_EQUIRECT_KERNEL_NAME},    // [WP-V-GPU]
+        {&loaded.flipCopy, OSV_OFX_FLIP_COPY_KERNEL_NAME},   // OpenFX 1.5 CUDA source output
     };
     for (const auto& w : wanted) {
         r = cuModuleGetFunction(w.slot, module, w.name);
@@ -320,6 +322,151 @@ bool launchReframe(const OsvReframeParams& params, const OsvRgbaSource& source, 
     }
 }
 
+bool copyDeviceFrameToHostCuda(const void* srcData, std::size_t srcPitchBytes, int srcW, int srcH, void* srcContext,
+                               void* dstData, const OsvOfxTarget& target, void* hostStream,
+                               std::string& error) noexcept {
+    try {
+        if (!srcData || !dstData || srcW <= 0 || srcH <= 0) {
+            error = "invalid device image for CUDA source output";
+            return false;
+        }
+        if (target.windowW <= 0 || target.windowH <= 0) {
+            return true;
+        }
+        if (!driverPresent()) {
+            error = "nvcuda.dll is not available";
+            return false;
+        }
+        CUcontext current = nullptr;
+        (void)cuCtxGetCurrent(&current);
+        CUcontext dstCtx = nullptr;
+        if (cuPointerGetAttribute(&dstCtx, CU_POINTER_ATTRIBUTE_CONTEXT,
+                                  reinterpret_cast<CUdeviceptr>(dstData)) != CUDA_SUCCESS) {
+            dstCtx = nullptr;
+        }
+        if (!dstCtx) {
+            dstCtx = current;
+        }
+        if (!dstCtx) {
+            error = "no CUDA context owns the host output image";
+            return false;
+        }
+        CUcontext srcCtx = static_cast<CUcontext>(srcContext);
+        if (!srcCtx) {
+            (void)cuPointerGetAttribute(&srcCtx, CU_POINTER_ATTRIBUTE_CONTEXT,
+                                        reinterpret_cast<CUdeviceptr>(srcData));
+        }
+
+        const bool pushDst = (dstCtx != current);
+        if (pushDst) {
+            const CUresult r = cuCtxPushCurrent(dstCtx);
+            if (r != CUDA_SUCCESS) {
+                error = cudaMessage("cuCtxPushCurrent(host)", r);
+                return false;
+            }
+        }
+        struct PopGuard {
+            bool active;
+            ~PopGuard() {
+                if (active) {
+                    CUcontext popped = nullptr;
+                    (void)cuCtxPopCurrent(&popped);
+                }
+            }
+        } popDst{pushDst};
+
+        ContextModule mod;
+        if (!moduleFor(dstCtx, mod, error) || !mod.flipCopy) {
+            if (error.empty()) {
+                error = "flipCopy kernel unavailable in host CUDA context";
+            }
+            return false;
+        }
+
+        CUstream cuStream = static_cast<CUstream>(hostStream);
+        const void* flipSrc = srcData;
+        unsigned long long flipPitch = static_cast<unsigned long long>(srcPitchBytes);
+        CUdeviceptr tempBuf = 0;
+
+        // If Resolve's CUDA context differs from the renderer's primary
+        // context, stage the top-down frame across contexts purely in VRAM
+        // (zero PCIe traffic) before launching flipCopy on Resolve's stream.
+        if (srcCtx && srcCtx != dstCtx) {
+            const std::size_t tightPitch = static_cast<std::size_t>(srcW) * 16u;
+            const std::size_t totalBytes = tightPitch * static_cast<std::size_t>(srcH);
+            CUresult r = cuMemAlloc(&tempBuf, totalBytes);
+            if (r != CUDA_SUCCESS || !tempBuf) {
+                error = cudaMessage("cuMemAlloc(cross-ctx)", r);
+                return false;
+            }
+            if (srcPitchBytes == tightPitch) {
+                r = cuMemcpyPeerAsync(tempBuf, dstCtx, reinterpret_cast<CUdeviceptr>(srcData), srcCtx, totalBytes,
+                                      cuStream);
+            } else {
+                r = CUDA_SUCCESS;
+                for (int row = 0; row < srcH && r == CUDA_SUCCESS; ++row) {
+                    r = cuMemcpyPeerAsync(
+                        tempBuf + static_cast<CUdeviceptr>(row) * tightPitch, dstCtx,
+                        reinterpret_cast<CUdeviceptr>(srcData) + static_cast<CUdeviceptr>(row) * srcPitchBytes, srcCtx,
+                        tightPitch, cuStream);
+                }
+            }
+            if (r != CUDA_SUCCESS) {
+                (void)cuMemFree(tempBuf);
+                error = cudaMessage("cuMemcpyPeerAsync", r);
+                return false;
+            }
+            flipSrc = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(tempBuf));
+            flipPitch = static_cast<unsigned long long>(tightPitch);
+        }
+
+        const unsigned gridX = static_cast<unsigned>((target.windowW + OSV_OFX_BLOCK_X - 1) / OSV_OFX_BLOCK_X);
+        const unsigned gridY = static_cast<unsigned>((target.windowH + OSV_OFX_BLOCK_Y - 1) / OSV_OFX_BLOCK_Y);
+
+        int w = srcW;
+        int h = srcH;
+        void* dst = dstData;
+        OsvOfxTarget t = target;
+        void* args[] = {&flipSrc, &flipPitch, &w, &h, &dst, &t};
+
+        CUresult r = cuLaunchKernel(mod.flipCopy, gridX, gridY, 1u, OSV_OFX_BLOCK_X, OSV_OFX_BLOCK_Y, 1u, 0u, cuStream,
+                                    args, nullptr);
+        if (r != CUDA_SUCCESS) {
+            if (tempBuf) {
+                (void)cuStreamSynchronize(cuStream);
+                (void)cuMemFree(tempBuf);
+            }
+            error = cudaMessage("cuLaunchKernel(flipCopy)", r);
+            return false;
+        }
+
+        // Wait until the fast VRAM flip/copy finishes reading srcData so the
+        // caller can safely release cudaRendererOutputMutex() (and free tempBuf).
+        CUevent done = nullptr;
+        r = cuEventCreate(&done, CU_EVENT_DISABLE_TIMING);
+        if (r == CUDA_SUCCESS && done) {
+            r = cuEventRecord(done, cuStream);
+            if (r == CUDA_SUCCESS) {
+                r = cuEventSynchronize(done);
+            }
+            (void)cuEventDestroy(done);
+        } else {
+            r = cuStreamSynchronize(cuStream);
+        }
+        if (tempBuf) {
+            (void)cuMemFree(tempBuf);
+        }
+        if (r != CUDA_SUCCESS) {
+            error = cudaMessage("flipCopy sync", r);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        error = "exception while copying CUDA source frame to host buffer";
+        return false;
+    }
+}
+
 void releaseModules() noexcept {
     // [WP-V-GPU] The own-GPU path's pools first: they unload what they loaded
     // into their own (retained, so certainly alive) primary contexts, which
@@ -410,6 +557,12 @@ bool driverInitialised(std::string* why) noexcept {
 
 bool launchReframe(const OsvReframeParams&, const OsvRgbaSource&, const void*, void*, const OsvOfxTarget&, void*,
                    std::string& error) noexcept {
+    error = "this build of OpenOSV.ofx has no CUDA kernel";
+    return false;
+}
+
+bool copyDeviceFrameToHostCuda(const void*, std::size_t, int, int, void*, void*, const OsvOfxTarget&, void*,
+                               std::string& error) noexcept {
     error = "this build of OpenOSV.ofx has no CUDA kernel";
     return false;
 }

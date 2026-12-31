@@ -466,9 +466,10 @@ private:
                 slot->destroy();
                 return nullptr;
             }
-            // Blocking sync: a render thread waiting for a DMA sleeps instead
-            // of spinning a core the host (and the pool's copies) could use.
-            constexpr unsigned kEventFlags = CU_EVENT_DISABLE_TIMING | CU_EVENT_BLOCKING_SYNC;
+            // Disable timing only (no CU_EVENT_BLOCKING_SYNC): on PCIe 4.0 x16
+            // a staging band lands in ~0.35-0.7 ms, where OS kernel sleep
+            // wakeups can add 0.5-1.0 ms of scheduler latency per band.
+            constexpr unsigned kEventFlags = CU_EVENT_DISABLE_TIMING;
             r = cuEventCreate(&slot->kernelDone, kEventFlags);
             if (r != CUDA_SUCCESS) {
                 slot->kernelDone = nullptr;
