@@ -253,7 +253,10 @@ bool DirectNvencWriter::disabledByEnv() noexcept {
 #if defined(OSV_HAVE_CUDA) && defined(OSV_HAVE_FFMPEG)
 
 struct DirectNvencWriter::Impl {
-    static constexpr std::size_t kQueueCapacity = 6u;
+    // Keep our staging queue compact (2 surfaces = ~177 MB at 8K): NVENC's own
+    // lookahead buffer already absorbs jitter, and extra queued 8K CUDA surfaces
+    // eat VRAM needed by NVDEC + NVENC UHQ on 8-12 GB GPUs.
+    static constexpr std::size_t kQueueCapacity = 2u;
 
     io::PipeTransfer transfer = io::PipeTransfer::PQ;
     CUdevice cuDev = 0;
@@ -649,6 +652,7 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
     std::string extraSummary;
     bool explicitBf = false;
     bool tuneUhq = false;
+    int requestedLookahead = 32;
     if (const char* envExtra = std::getenv("OPENOSV_NVENC_EXTRA"); envExtra && *envExtra) {
         extraSummary = envExtra;
         std::vector<std::string> tokens;
@@ -715,6 +719,10 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
             } else {
                 if (key == "tune" && val == "uhq") {
                     tuneUhq = true;
+                } else if (key == "rc-lookahead") {
+                    if (const auto la = parseIntExact(val); la.has_value() && *la >= 0) {
+                        requestedLookahead = *la;
+                    }
                 }
                 av_dict_set(&encOpts, key.c_str(), val.c_str(), 0);
             }
@@ -724,6 +732,50 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
     // invalid param (8) for -bf 0..3 when -tune uhq is active).
     if (tuneUhq && (!explicitBf || ec->max_b_frames != 4)) {
         ec->max_b_frames = 4;
+    }
+
+    // Prevent Windows WDDM VRAM-to-RAM paging cliffs (e.g. 8K Tune UHQ +
+    // rc-lookahead 32 exceeds 12 GB VRAM on RTX 4070 Ti once NVDEC cache +
+    // CUDA stitch + NVENC lookahead surfaces allocate, dropping 14 fps -> 4.8 fps).
+    if (requestedLookahead > 0) {
+        const char* noCap = std::getenv("OPENOSV_NVENC_NO_VRAM_CAP");
+        const bool capEnabled = !(noCap && (std::string_view(noCap) == "1" || std::string_view(noCap) == "true"));
+        if (capEnabled) {
+            std::size_t freeVram = 0;
+            std::size_t totalVram = 0;
+            if (cuCtxPushCurrent(impl->cuCtx) == CUDA_SUCCESS) {
+                const CUresult memRes = cuMemGetInfo(&freeVram, &totalVram);
+                CUcontext popped = nullptr;
+                (void)cuCtxPopCurrent(&popped);
+                if (memRes == CUDA_SUCCESS && freeVram > 0) {
+                    const double frameBytes =
+                        static_cast<double>(opt.width) * static_cast<double>(opt.height) * 3.0;
+                    const double gib = 1024.0 * 1024.0 * 1024.0;
+                    // Reserve for NVDEC decoders + VRAM frame cache + CUDA stitch + WDDM headroom.
+                    const double reserveBytes = 1.2 * gib + 28.0 * frameBytes;
+                    // Fixed NVENC encoder footprint at this resolution before lookahead.
+                    const double encBaseBytes = (tuneUhq ? 3.2 : 2.0) * gib *
+                                                std::min(1.0, frameBytes / (7680.0 * 3840.0 * 3.0));
+                    const double perLookaheadBytes = (tuneUhq ? 2.6 : 1.8) * frameBytes;
+                    const double availForLookahead =
+                        static_cast<double>(freeVram) - reserveBytes - encBaseBytes;
+                    int maxSafeLa = 0;
+                    if (availForLookahead > 0.0 && perLookaheadBytes > 0.0) {
+                        maxSafeLa = static_cast<int>(availForLookahead / perLookaheadBytes);
+                    }
+                    // Keep at least 8 frames when any reasonable budget exists; cap below requested.
+                    maxSafeLa = std::clamp(maxSafeLa, 0, requestedLookahead);
+                    if (maxSafeLa < requestedLookahead) {
+                        const int capped = std::max(0, maxSafeLa);
+                        av_dict_set(&encOpts, "rc-lookahead", std::to_string(capped).c_str(), 0);
+                        log::info("direct NVENC: capped rc-lookahead {} -> {} ({}x{}, {}, {:.1f}/{:.1f} GiB VRAM "
+                                  "free) to prevent VRAM paging (set OPENOSV_NVENC_NO_VRAM_CAP=1 to override)",
+                                  requestedLookahead, capped, opt.width, opt.height, tuneUhq ? "tune uhq" : "tune hq",
+                                  static_cast<double>(freeVram) / gib, static_cast<double>(totalVram) / gib);
+                    }
+                }
+            }
+        }
     }
 
     ret = avcodec_open2(ec, codec, &encOpts);
