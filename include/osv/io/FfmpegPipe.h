@@ -29,8 +29,7 @@ struct FfmpegPipeOptions {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     double fps = 59.94;
-    std::string codec = "hevc_nvenc";      ///< First choice encoder.
-    std::string fallbackCodec = "libx265"; ///< Used when the first one fails to start.
+    std::string codec = "hevc_nvenc";      ///< The encoder.  Never replaced by another: the pipe fails instead.
     std::string encoderGpu;                ///< Optional encoder GPU/adapter index ("0", "1", ...; empty/"auto" = automatic discrete GPU).
     std::string inputPixFmt = "rgb48le";   ///< Raw stdin pixel format ("rgb48le" or "p010le").
     std::string pixFmt = "yuv420p10le";
@@ -80,7 +79,7 @@ struct FfmpegPipeOptions {
 /// without shell expansion.
 ///
 /// @param options  The pipe's options (size, rate, codec knobs, audio).
-/// @param codec    The encoder to name after -c:v (options.codec or its fallback).
+/// @param codec    The encoder to name after -c:v (normally options.codec).
 /// @param out      The output file, passed through as the last argument.
 /// @return         Every argument in order, each one unquoted.
 [[nodiscard]] std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& options, const std::string& codec,
@@ -97,7 +96,9 @@ public:
     FfmpegPipeWriter& operator=(const FfmpegPipeWriter&) = delete;
 
     /// Start ffmpeg for `out`.  Fails with Io when the executable cannot be
-    /// started or exits immediately (the fallback codec is tried first).
+    /// started or exits immediately.  ffmpeg opens its encoder only once it has
+    /// frames, so an encoder this computer lacks usually shows up as a failed
+    /// writeFrame*() or close() within the first few frames instead.
     static Result<FfmpegPipeWriter> open(const FfmpegPipeOptions& options, const std::filesystem::path& out);
 
     /// Convert one frame to rgb48le and push it down the pipe.

@@ -34,6 +34,7 @@ All notable changes to OpenOSV are documented here. The format follows
 ### Fixed
 
 * **`--device cuda` and `--device hip` stop with an error** when they can't run, instead of rendering on another GPU.
+* **A render never changes encoder or encoder GPU by itself.** An encoder the PC doesn't have, or an `--encoder-gpu` / `OPENOSV_AMF_ADAPTER` that doesn't exist or is another make of GPU, stops the render with an error that names it.
 * Audio in directly encoded 50 and 60 fps clips no longer stops after a fraction of a second.
 * Tune UHQ always gets the 4 B-frames NVENC demands, and a lookahead of 1, which it refuses, is never sent.
 * 10-bit AMF encoding, and AMF on laptops where the integrated GPU is adapter 0.

@@ -317,7 +317,7 @@ void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
 
 /// Parse an adapter/GPU index string (e.g. "0", "1", or "" / "auto").
 /// Returns nullopt if empty, "auto", or invalid; when non-empty and invalid,
-/// `*invalid` is set to true so open() can log a warning once.
+/// `*invalid` is set to true so open() can refuse it.
 [[nodiscard]] std::optional<int> parseAmfAdapter(const std::string& raw, bool* invalid = nullptr) {
     if (invalid) {
         *invalid = false;
@@ -352,70 +352,115 @@ void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
 }
 
 #if defined(_WIN32)
-/// Enumerate Windows DXGI hardware adapters (via dynamically loaded dxgi.dll)
-/// and return the index of the AMD (vendor 0x1002) adapter with the largest
-/// DedicatedVideoMemory when multiple adapters exist so hybrid laptops
-/// (e.g. iGPU adapter 0 + discrete RX 6700S adapter 1) automatically encode
-/// on the discrete Radeon GPU instead of the iGPU.
+/// One graphics adapter as DXGI numbers it - the numbering ffmpeg's d3d11va
+/// device, and so --encoder-gpu for AMF and QSV, uses.
+struct DxgiAdapter {
+    int index = 0;
+    unsigned vendor = 0;
+    SIZE_T vram = 0;
+    bool software = false;
+    std::string name;
+};
+constexpr unsigned kVendorAmd = 0x1002u;
+constexpr unsigned kVendorIntel = 0x8086u;
+
+/// Every DXGI adapter (via dynamically loaded dxgi.dll); empty when DXGI
+/// cannot be asked.
+[[nodiscard]] std::vector<DxgiAdapter> listDxgiAdapters() {
+    std::vector<DxgiAdapter> out;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+    if (!dxgi) {
+        return out;
+    }
+    auto createFactory = reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (!createFactory || FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        ::FreeLibrary(dxgi);
+        return out;
+    }
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            out.push_back({static_cast<int>(i), desc.VendorId, desc.DedicatedVideoMemory,
+                           (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, narrow(desc.Description)});
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    ::FreeLibrary(dxgi);
+    return out;
+}
+
+/// The index of the AMD adapter with the largest DedicatedVideoMemory when
+/// multiple adapters exist so hybrid laptops (e.g. iGPU adapter 0 + discrete
+/// RX 6700S adapter 1) automatically encode on the discrete Radeon GPU
+/// instead of the iGPU.
 struct AmfAutoAdapter {
     int index = -1;
     std::string name;
 };
 
 [[nodiscard]] std::optional<AmfAutoAdapter> detectBestAmdAdapter() {
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
-    if (!dxgi) {
-        return std::nullopt;
-    }
-    auto createFactory = reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
-    if (!createFactory) {
-        ::FreeLibrary(dxgi);
-        return std::nullopt;
-    }
-    IDXGIFactory1* factory = nullptr;
-    if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
-        ::FreeLibrary(dxgi);
-        return std::nullopt;
-    }
-    int bestIndex = -1;
-    SIZE_T bestVram = 0;
-    std::string bestName;
     int hwAdapterCount = 0;
-    for (UINT i = 0;; ++i) {
-        IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        if (!adapter) {
+    const std::vector<DxgiAdapter> adapters = listDxgiAdapters();
+    const DxgiAdapter* best = nullptr;
+    for (const DxgiAdapter& a : adapters) {
+        if (a.software) {
             continue;
         }
-        DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-            ++hwAdapterCount;
-            if (desc.VendorId == 0x1002u) {
-                if (bestIndex < 0 || desc.DedicatedVideoMemory > bestVram) {
-                    bestIndex = static_cast<int>(i);
-                    bestVram = desc.DedicatedVideoMemory;
-                    bestName = narrow(desc.Description);
-                }
-            }
+        ++hwAdapterCount;
+        if (a.vendor == kVendorAmd && (best == nullptr || a.vram > best->vram)) {
+            best = &a;
         }
-        adapter->Release();
     }
-    factory->Release();
-    ::FreeLibrary(dxgi);
     // Only inject -init_hw_device automatically when the best AMD adapter is
     // not already adapter 0 (single-GPU AMD machines already use adapter 0).
-    if (bestIndex > 0 && hwAdapterCount > 1) {
-        return AmfAutoAdapter{bestIndex, std::move(bestName)};
+    if (best != nullptr && best->index > 0 && hwAdapterCount > 1) {
+        return AmfAutoAdapter{best->index, best->name};
     }
     return std::nullopt;
+}
+
+/// Why `codec` (AMF or QSV) cannot run on adapter `index`, or empty when it
+/// can.  ffmpeg does not complain about an adapter that does not exist: it
+/// quietly encodes on the default one, so this has to be asked first.
+[[nodiscard]] std::string adapterProblem(const std::string& codec, int index) {
+    const std::vector<DxgiAdapter> adapters = listDxgiAdapters();
+    if (adapters.empty()) {
+        return {};  // DXGI gave no answer: nothing to judge by
+    }
+    const bool amf = codec.find("amf") != std::string::npos;
+    const DxgiAdapter* chosen = nullptr;
+    std::string known;
+    for (const DxgiAdapter& a : adapters) {
+        if (a.software) {
+            continue;
+        }
+        known += (known.empty() ? "" : ", ") + std::to_string(a.index) + " = " + a.name;
+        if (a.index == index) {
+            chosen = &a;
+        }
+    }
+    const std::string list = known.empty() ? std::string(" (this computer has none)") : " (GPUs here: " + known + ")";
+    if (chosen == nullptr) {
+        return "there is no GPU " + std::to_string(index) + " on this computer" + list;
+    }
+    if (chosen->vendor != (amf ? kVendorAmd : kVendorIntel)) {
+        return "GPU " + std::to_string(index) + " (" + chosen->name + ") cannot run " + codec + ", which needs an " +
+               (amf ? "AMD" : "Intel") + " GPU" + list;
+    }
+    return {};
 }
 #endif
 
 std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const std::string& codec,
-                                             const std::filesystem::path& out, bool allowAmfAdapter) {
+                                             const std::filesystem::path& out) {
     const bool isNvenc = codec.find("nvenc") != std::string::npos;
     const bool isAmf = codec.find("amf") != std::string::npos;
     const bool isQsv = codec.find("qsv") != std::string::npos;
@@ -429,7 +474,7 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     // Optional Windows DXGI / D3D11 adapter selector for AMF / QSV on hybrid laptops:
     // explicit --encoder-gpu wins, then OPENOSV_AMF_ADAPTER, then automatic selection
     // of the highest-VRAM AMD adapter when it is not adapter 0 (e.g. iGPU=0, RX 6700S=1).
-    if ((isAmf || isQsv) && allowAmfAdapter) {
+    if (isAmf || isQsv) {
         std::optional<int> adapter = parseAmfAdapter(o.encoderGpu);
         if (isAmf && !adapter.has_value()) {
             adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER"));
@@ -456,7 +501,6 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         }
     }
 #else
-    (void)allowAmfAdapter;
     (void)isQsv;
 #endif
     // Input 0: raw frames on stdin.
@@ -716,7 +760,7 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
 /// Build the ffmpeg argument vector for the given codec (see the header).
 std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::string& codec,
                                          const std::filesystem::path& out) {
-    return buildFfmpegArgsImpl(o, codec, out, true);
+    return buildFfmpegArgsImpl(o, codec, out);
 }
 
 struct FfmpegPipeWriter::Impl {
@@ -733,6 +777,15 @@ struct FfmpegPipeWriter::Impl {
     pid_t process = -1;   ///< The ffmpeg child, -1 when there is none.
     int stdinWrite = -1;  ///< Our end of its stdin pipe, -1 when closed.
 #endif
+
+    std::string codec;  ///< The encoder asked for, for the messages.
+
+    /// The end of a message about an ffmpeg that quit.  ffmpeg has printed the
+    /// real reason itself; this names the encoder and the usual way out.
+    [[nodiscard]] std::string encoderHint() const {
+        return " (encoder " + codec + "). If this computer cannot use that encoder, choose another one; "
+               "OpenOSV does not switch encoders by itself";
+    }
 
     /// True while the pipe into the child is open.
     [[nodiscard]] bool pipeOpen() const noexcept {
@@ -836,7 +889,7 @@ struct FfmpegPipeWriter::Impl {
             CloseHandle(process);
             process = nullptr;
             if (error) {
-                *error = "ffmpeg exited early with code " + std::to_string(code);
+                *error = "ffmpeg exited early with code " + std::to_string(code) + encoderHint();
             }
             return false;
         }
@@ -910,7 +963,7 @@ struct FfmpegPipeWriter::Impl {
             stdinWrite = -1;
             process = -1;
             if (error) {
-                *error = "ffmpeg exited early with code " + std::to_string(exitCodeOf(status));
+                *error = "ffmpeg exited early with code " + std::to_string(exitCodeOf(status)) + encoderHint();
             }
             return false;
         }
@@ -1014,7 +1067,7 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     }
     // An audio start that is not a time (NaN, infinite, negative) must not
     // reach the command line: buildFfmpegArgs copies from the start instead,
-    // and this is the one place that says so (it builds twice on a fallback).
+    // and this is the one place that says so.
     if (!options.audioSource.empty() && audioSeekMicroseconds(options.audioStartSeconds) < 0) {
         log::warn("ffmpeg: audio start {} s is not a usable time; copying the audio from the start of the file",
                   options.audioStartSeconds);
@@ -1023,15 +1076,16 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     FfmpegPipeWriter w;
     w.m_impl->width = options.width;
     w.m_impl->height = options.height;
+    w.m_impl->codec = options.codec;
     std::string error;
-    bool amfAdapterApplied = false;
     {
         bool invalidEncoderGpu = false;
         const auto parsedCliGpu = parseAmfAdapter(options.encoderGpu, &invalidEncoderGpu);
         if (invalidEncoderGpu) {
-            log::warn("ffmpeg: ignoring invalid --encoder-gpu='{}' (expected non-negative GPU/adapter index like 0 or 1)",
-                      log::safe(options.encoderGpu));
-        } else if (parsedCliGpu.has_value()) {
+            return Error{ErrorCode::InvalidArgument, "encoder GPU '" + options.encoderGpu +
+                                                         "' is not a GPU number (use 0, 1, ... or auto)"};
+        }
+        if (parsedCliGpu.has_value()) {
             if (options.codec.find("nvenc") != std::string::npos) {
                 log::info("ffmpeg: using explicit NVIDIA NVENC GPU {}", *parsedCliGpu);
             }
@@ -1041,46 +1095,36 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     if (options.codec.find("amf") != std::string::npos || options.codec.find("qsv") != std::string::npos) {
         const auto parsedCli = parseAmfAdapter(options.encoderGpu);
         if (parsedCli.has_value()) {
-            amfAdapterApplied = true;
+            if (const std::string why = adapterProblem(options.codec, *parsedCli); !why.empty()) {
+                return Error{ErrorCode::InvalidArgument, "encoder GPU: " + why};
+            }
             log::info("ffmpeg: using explicit {} DXGI adapter {}", options.codec, *parsedCli);
         } else if (options.codec.find("amf") != std::string::npos) {
             const std::string rawAdapter = readEnvUtf8("OPENOSV_AMF_ADAPTER");
             bool invalidAdapter = false;
             const auto parsedAdapter = parseAmfAdapter(rawAdapter, &invalidAdapter);
             if (invalidAdapter) {
-                log::warn("ffmpeg: ignoring invalid OPENOSV_AMF_ADAPTER='{}' (expected non-negative adapter index like 0 or 1)",
-                          log::safe(rawAdapter));
-            } else if (parsedAdapter.has_value()) {
-                amfAdapterApplied = true;
+                return Error{ErrorCode::InvalidArgument,
+                             "OPENOSV_AMF_ADAPTER '" + rawAdapter + "' is not a GPU number (use 0, 1, ... or auto)"};
+            }
+            if (parsedAdapter.has_value()) {
+                if (const std::string why = adapterProblem(options.codec, *parsedAdapter); !why.empty()) {
+                    return Error{ErrorCode::InvalidArgument, "OPENOSV_AMF_ADAPTER: " + why};
+                }
                 log::info("ffmpeg: using OPENOSV_AMF_ADAPTER={}", *parsedAdapter);
             } else if (const auto best = detectBestAmdAdapter(); best.has_value()) {
-                amfAdapterApplied = true;
                 log::info("ffmpeg: auto-selecting discrete AMD AMF adapter {} ({})", best->index, best->name);
             }
         }
     }
 #endif
-    const auto args = buildFfmpegArgsImpl(options, options.codec, out, true);
+    // One attempt, with the encoder and GPU that were asked for.  Never another
+    // one: a render that quietly moved to a slower encoder or the wrong GPU
+    // could run for hours before anybody noticed, so it stops and says why.
+    const auto args = buildFfmpegArgsImpl(options, options.codec, out);
     if (w.m_impl->start(exe, args, 1500, &error)) {
         log::info("ffmpeg: {}", w.m_impl->commandLine);
         return w;
-    }
-    if (amfAdapterApplied) {
-        log::warn("ffmpeg with {} and OPENOSV_AMF_ADAPTER failed ({}), retrying with default AMF adapter",
-                  options.codec, error);
-        const auto defaultAmfArgs = buildFfmpegArgsImpl(options, options.codec, out, false);
-        if (w.m_impl->start(exe, defaultAmfArgs, 1500, &error)) {
-            log::info("ffmpeg: {}", w.m_impl->commandLine);
-            return w;
-        }
-    }
-    log::warn("ffmpeg with {} failed ({}), retrying with {}", options.codec, error, options.fallbackCodec);
-    if (!options.fallbackCodec.empty() && options.fallbackCodec != options.codec) {
-        const auto fallback = buildFfmpegArgsImpl(options, options.fallbackCodec, out, false);
-        if (w.m_impl->start(exe, fallback, 1500, &error)) {
-            log::info("ffmpeg: {}", w.m_impl->commandLine);
-            return w;
-        }
     }
     return Error{ErrorCode::Io, "cannot start ffmpeg (" + pathToUtf8(exe) + "): " + error};
 }
@@ -1133,7 +1177,7 @@ Status FfmpegPipeWriter::writeFrame(const render::ImageRGBAf& image) {
 #endif
         }
         if (!impl.writeAll(impl.rowBuffer.data(), rowBytes * rows)) {
-            return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
+            return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
         }
     }
     ++impl.frames;
@@ -1150,7 +1194,7 @@ Status FfmpegPipeWriter::writeFrameRgb48(const std::uint8_t* data, std::size_t b
         return failStatus(ErrorCode::InvalidArgument, "writeFrameRgb48: buffer size mismatch");
     }
     if (!impl.writeAll(data, bytes)) {
-        return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
+        return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
     }
     ++impl.frames;
     return okStatus();
@@ -1169,7 +1213,7 @@ Status FfmpegPipeWriter::writeFrameP010(const std::uint8_t* data, std::size_t by
         return failStatus(ErrorCode::InvalidArgument, "writeFrameP010: buffer size mismatch");
     }
     if (!impl.writeAll(data, bytes)) {
-        return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
+        return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
     }
     ++impl.frames;
     return okStatus();
@@ -1193,7 +1237,7 @@ Status FfmpegPipeWriter::close() {
         CloseHandle(impl.process);
         impl.process = nullptr;
         if (code != 0) {
-            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code));
+            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code) + impl.encoderHint());
         }
     }
 #else
@@ -1212,7 +1256,7 @@ Status FfmpegPipeWriter::close() {
         impl.process = -1;
         const int code = r < 0 ? 0 : exitCodeOf(status);
         if (code != 0) {
-            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code));
+            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code) + impl.encoderHint());
         }
     }
 #endif

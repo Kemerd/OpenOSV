@@ -21,7 +21,8 @@ an integrated one.
 | `--device cuda:<gpu>`, `hip:<gpu>`, `opencl:<gpu>` | Both of the above in one option |
 | `--cl-device <index or name>` | The OpenCL device; wins over `--gpu` |
 | `--hw auto \| cuda \| d3d11va \| none` | The video decoder: NVDEC, Windows' own (AMD, Intel) or the CPU. Left out, a GPU decoder is used when there is one |
-| `--encoder-gpu <index>` | Which GPU encodes: the DXGI adapter for AMF and Quick Sync, the NVENC GPU for NVENC. Left out, the discrete GPU |
+| `--encoder-gpu <index>` | Which GPU encodes: the DXGI adapter for AMF and Quick Sync, the NVENC GPU for NVENC. Left out, the discrete GPU. A GPU that isn't there, or can't run the encoder, is an error |
+| `--codec <encoder>` | The encoder: `hevc_nvenc` (default), `hevc_amf`, `hevc_qsv`, `libx265`. If this PC can't use it the render stops; it never switches to another one |
 
 ```powershell
 # NVIDIA
