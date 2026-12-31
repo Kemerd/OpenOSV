@@ -15,12 +15,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace osv::render {
 
@@ -187,20 +191,102 @@ void freeHipPinnedBuffer(std::uint8_t* ptr) noexcept {
     }
 }
 
+bool hipProfileEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("OSV_HIP_PROFILE");
+        return v && (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
+    }();
+    return enabled;
+}
+
 std::size_t alignUp64(std::size_t v) noexcept { return (v + 63u) & ~static_cast<std::size_t>(63u); }
 
-void copyRowsCompact(std::uint8_t* dst, const osv_u16* src, std::size_t srcStrideElems, std::size_t rowBytes,
-                     std::size_t rows) noexcept {
+void copyRowsCompactRange(std::uint8_t* dst, const osv_u16* src, std::size_t srcStrideElems, std::size_t rowBytes,
+                          std::size_t rowBegin, std::size_t rowEnd) noexcept {
+    if (rowEnd <= rowBegin) {
+        return;
+    }
     const std::size_t srcStrideBytes = srcStrideElems * sizeof(osv_u16);
-    const auto* srcBytes = reinterpret_cast<const std::uint8_t*>(src);
+    const auto* srcBytes = reinterpret_cast<const std::uint8_t*>(src) + rowBegin * srcStrideBytes;
+    std::uint8_t* dstBytes = dst + rowBegin * rowBytes;
+    const std::size_t rows = rowEnd - rowBegin;
     if (srcStrideBytes == rowBytes) {
-        std::memcpy(dst, srcBytes, rowBytes * rows);
+        std::memcpy(dstBytes, srcBytes, rowBytes * rows);
         return;
     }
     for (std::size_t r = 0; r < rows; ++r) {
-        std::memcpy(dst + r * rowBytes, srcBytes + r * srcStrideBytes, rowBytes);
+        std::memcpy(dstBytes + r * rowBytes, srcBytes + r * srcStrideBytes, rowBytes);
     }
 }
+
+/// Lightweight 1-helper-thread runner used to split ~44 MB per-lens staging
+/// copies across 2 threads so Lens 1 staging overlaps Lens 0 PCIe H2D DMA.
+class CopyHelper {
+public:
+    ~CopyHelper() { stop(); }
+
+    void runHalf(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_thread.joinable()) {
+                m_stop = false;
+                m_thread = std::thread([this] { loop(); });
+            }
+            m_task = std::move(task);
+            m_busy = true;
+        }
+        m_cv.notify_one();
+    }
+
+    void wait() noexcept {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_cv.wait(lock, [&] { return !m_busy; });
+    }
+
+    void stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+        }
+        m_cv.notify_all();
+        if (m_thread.joinable()) {
+            try {
+                m_thread.join();
+            } catch (...) {
+            }
+        }
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [&] { return m_stop || m_busy; });
+                if (m_stop && !m_busy) {
+                    return;
+                }
+                task = std::move(m_task);
+            }
+            if (task) {
+                task();
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_busy = false;
+            }
+            m_cv.notify_all();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::thread m_thread;
+    std::function<void()> m_task;
+    bool m_busy = false;
+    bool m_stop = false;
+};
 
 std::size_t planeUploadBytes(const OsvPlane& host) noexcept {
     const std::size_t lumaRow = static_cast<std::size_t>(host.w) * sizeof(osv_u16);
@@ -219,20 +305,19 @@ std::size_t planeUploadBytes(const OsvPlane& host) noexcept {
 struct HipRenderer::Impl {
     int device = 0;
     hipStream_t stream = nullptr;
-    DeviceBuffer y[2];
-    DeviceBuffer u[2];
-    DeviceBuffer v[2];
-    DeviceBuffer seam;
-    DeviceBuffer warp;
-    DeviceBuffer blendSeam;
-    DeviceBuffer photo;
+    FlatDeviceBuffer inputBlob;
     DeviceBuffer seamLow;
     DeviceBuffer seamLowScratch;
     DeviceBuffer out;
     FlatDeviceBuffer outRgb48;
-    FlatDeviceBuffer frameArgs;
     PinnedBuffer uploadStaging;
     PinnedBuffer staging;
+    CopyHelper copyHelper;
+    hipEvent_t evStart = nullptr;
+    hipEvent_t evAfterUpload = nullptr;
+    hipEvent_t evAfterKernel = nullptr;
+    hipEvent_t evAfterReadback = nullptr;
+    double lastCpuStageMs = 0.0;
     std::mutex mutex;
 
     struct PreparedInputs {
@@ -246,89 +331,99 @@ struct HipRenderer::Impl {
     };
 
     ~Impl() {
+        copyHelper.stop();
         if (stream) {
             (void)hipStreamSynchronize(stream);
             (void)hipStreamDestroy(stream);
         }
-        for (int i = 0; i < 2; ++i) {
-            y[i].release();
-            u[i].release();
-            v[i].release();
-        }
-        seam.release();
-        warp.release();
-        blendSeam.release();
-        photo.release();
+        if (evStart) (void)hipEventDestroy(evStart);
+        if (evAfterUpload) (void)hipEventDestroy(evAfterUpload);
+        if (evAfterKernel) (void)hipEventDestroy(evAfterKernel);
+        if (evAfterReadback) (void)hipEventDestroy(evAfterReadback);
+        inputBlob.release();
         seamLow.release();
         seamLowScratch.release();
         out.release();
         outRgb48.release();
-        frameArgs.release();
         uploadStaging.release();
         staging.release();
     }
 
-    Status uploadPlane(int lens, const OsvPlane& host, std::uint8_t* pinnedBase, std::size_t& pinnedOffset,
-                       OsvPlane& dev) {
+    // Stage one lens's Y + chroma planes into a single contiguous slice of
+    // `uploadStaging` using 2 CPU threads, then fire ONE flat hipMemcpyAsync
+    // into the matching offset of `inputBlob`.  Eliminates pitched 2D blit
+    // overhead and overlaps Lens 1 staging with Lens 0 PCIe DMA.
+    Status uploadPlaneFlat(const OsvPlane& host, std::uint8_t* pinnedBase, std::uint8_t* devBase,
+                           std::size_t& offset, OsvPlane& dev) {
+        const std::size_t startOff = offset;
         const std::size_t lumaRowBytes = static_cast<std::size_t>(host.w) * sizeof(osv_u16);
         const std::size_t lumaRows = static_cast<std::size_t>(host.h);
-        OSV_TRY(y[lens].ensure(lumaRowBytes, lumaRows));
-        std::uint8_t* pinnedY = pinnedBase + pinnedOffset;
-        pinnedOffset += alignUp64(lumaRowBytes * lumaRows);
-        copyRowsCompact(pinnedY, host.y, static_cast<std::size_t>(host.strideY), lumaRowBytes, lumaRows);
-        hipError_t err = hipMemcpy2DAsync(y[lens].ptr, y[lens].pitch, pinnedY, lumaRowBytes, lumaRowBytes, lumaRows,
-                                          hipMemcpyHostToDevice, stream);
-        if (err != hipSuccess) {
-            return failStatus(ErrorCode::Gpu, hipErrMessage("upload luma", err));
-        }
+        const std::size_t lumaOff = offset;
+        offset += alignUp64(lumaRowBytes * lumaRows);
+
         dev = host;
-        dev.y = static_cast<const osv_u16*>(y[lens].ptr);
-        dev.strideY = static_cast<int>(y[lens].pitch / sizeof(osv_u16));
+        dev.y = reinterpret_cast<const osv_u16*>(devBase + lumaOff);
+        dev.strideY = host.w;
 
         if (host.chromaInterleaved) {
             const std::size_t chromaRowBytes = static_cast<std::size_t>(host.cw) * 2u * sizeof(osv_u16);
             const std::size_t chromaRows = static_cast<std::size_t>(host.ch);
-            OSV_TRY(u[lens].ensure(chromaRowBytes, chromaRows));
-            std::uint8_t* pinnedUV = pinnedBase + pinnedOffset;
-            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
-            copyRowsCompact(pinnedUV, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
-            err = hipMemcpy2DAsync(u[lens].ptr, u[lens].pitch, pinnedUV, chromaRowBytes, chromaRowBytes, chromaRows,
-                                   hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload chroma", err));
-            }
-            dev.u = static_cast<const osv_u16*>(u[lens].ptr);
+            const std::size_t uvOff = offset;
+            offset += alignUp64(chromaRowBytes * chromaRows);
+
+            dev.u = reinterpret_cast<const osv_u16*>(devBase + uvOff);
             dev.v = dev.u + 1;
-            dev.strideC = static_cast<int>(u[lens].pitch / sizeof(osv_u16));
+            dev.strideC = host.cw * 2;
+
+            const std::size_t lumaMid = lumaRows / 2u;
+            const std::size_t chromaMid = chromaRows / 2u;
+            copyHelper.runHalf([&] {
+                copyRowsCompactRange(pinnedBase + lumaOff, host.y, static_cast<std::size_t>(host.strideY),
+                                     lumaRowBytes, lumaMid, lumaRows);
+                copyRowsCompactRange(pinnedBase + uvOff, host.u, static_cast<std::size_t>(host.strideC),
+                                     chromaRowBytes, chromaMid, chromaRows);
+            });
+            copyRowsCompactRange(pinnedBase + lumaOff, host.y, static_cast<std::size_t>(host.strideY), lumaRowBytes,
+                                 0u, lumaMid);
+            copyRowsCompactRange(pinnedBase + uvOff, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes,
+                                 0u, chromaMid);
+            copyHelper.wait();
         } else {
             const std::size_t chromaRowBytes = static_cast<std::size_t>(host.cw) * sizeof(osv_u16);
             const std::size_t chromaRows = static_cast<std::size_t>(host.ch);
-            const std::size_t sharedWidth = std::max({chromaRowBytes, u[lens].widthBytes, v[lens].widthBytes});
-            const std::size_t sharedRows = std::max({chromaRows, u[lens].height, v[lens].height});
-            OSV_TRY(u[lens].ensure(sharedWidth, sharedRows));
-            OSV_TRY(v[lens].ensure(sharedWidth, sharedRows));
-            std::uint8_t* pinnedU = pinnedBase + pinnedOffset;
-            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
-            copyRowsCompact(pinnedU, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
-            err = hipMemcpy2DAsync(u[lens].ptr, u[lens].pitch, pinnedU, chromaRowBytes, chromaRowBytes, chromaRows,
-                                   hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload Cb", err));
-            }
-            std::uint8_t* pinnedV = pinnedBase + pinnedOffset;
-            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
-            copyRowsCompact(pinnedV, host.v, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
-            err = hipMemcpy2DAsync(v[lens].ptr, v[lens].pitch, pinnedV, chromaRowBytes, chromaRowBytes, chromaRows,
-                                   hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload Cr", err));
-            }
-            dev.u = static_cast<const osv_u16*>(u[lens].ptr);
-            dev.v = static_cast<const osv_u16*>(v[lens].ptr);
-            dev.strideC = static_cast<int>(u[lens].pitch / sizeof(osv_u16));
-            if (u[lens].pitch != v[lens].pitch) {
-                return failStatus(ErrorCode::Internal, "chroma pitches differ");
-            }
+            const std::size_t uOff = offset;
+            offset += alignUp64(chromaRowBytes * chromaRows);
+            const std::size_t vOff = offset;
+            offset += alignUp64(chromaRowBytes * chromaRows);
+
+            dev.u = reinterpret_cast<const osv_u16*>(devBase + uOff);
+            dev.v = reinterpret_cast<const osv_u16*>(devBase + vOff);
+            dev.strideC = host.cw;
+
+            const std::size_t lumaMid = lumaRows / 2u;
+            const std::size_t chromaMid = chromaRows / 2u;
+            copyHelper.runHalf([&] {
+                copyRowsCompactRange(pinnedBase + lumaOff, host.y, static_cast<std::size_t>(host.strideY),
+                                     lumaRowBytes, lumaMid, lumaRows);
+                copyRowsCompactRange(pinnedBase + uOff, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes,
+                                     chromaMid, chromaRows);
+                copyRowsCompactRange(pinnedBase + vOff, host.v, static_cast<std::size_t>(host.strideC), chromaRowBytes,
+                                     chromaMid, chromaRows);
+            });
+            copyRowsCompactRange(pinnedBase + lumaOff, host.y, static_cast<std::size_t>(host.strideY), lumaRowBytes,
+                                 0u, lumaMid);
+            copyRowsCompactRange(pinnedBase + uOff, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes, 0u,
+                                 chromaMid);
+            copyRowsCompactRange(pinnedBase + vOff, host.v, static_cast<std::size_t>(host.strideC), chromaRowBytes, 0u,
+                                 chromaMid);
+            copyHelper.wait();
+        }
+
+        const std::size_t lensBytes = offset - startOff;
+        const hipError_t err =
+            hipMemcpyAsync(devBase + startOff, pinnedBase + startOff, lensBytes, hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage("upload lens planes", err));
         }
         return okStatus();
     }
@@ -361,17 +456,42 @@ struct HipRenderer::Impl {
             return failStatus(ErrorCode::Gpu, hipErrMessage("hipSetDevice", err));
         }
 
-        std::size_t totalUploadBytes = alignUp64(sizeof(OsvHipFrameArgs));
+        const bool profile = hipProfileEnabled();
+        if (profile && !evStart) {
+            (void)hipEventCreate(&evStart);
+            (void)hipEventCreate(&evAfterUpload);
+            (void)hipEventCreate(&evAfterKernel);
+            (void)hipEventCreate(&evAfterReadback);
+        }
+        const auto tCpu0 = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (profile && evStart) {
+            (void)hipEventRecord(evStart, stream);
+        }
+
+        const std::size_t seamBytes =
+            (job.params.seamShiftEnabled && !job.seamShiftDeg.empty()) ? job.seamShiftDeg.size() * sizeof(float) : 0u;
+        const std::size_t warpBytes =
+            (job.params.warpEnabled && !job.warpGrid.empty()) ? job.warpGrid.size() * sizeof(float) : 0u;
+        const std::size_t blendSeamBytes =
+            (job.params.blendSeamEnabled && !job.blendSeam.empty()) ? job.blendSeam.size() * sizeof(float) : 0u;
+        const std::size_t photoBytes =
+            (job.params.photoEnabled && !job.photoField.empty()) ? job.photoField.size() * sizeof(float) : 0u;
+
+        std::size_t totalUploadBytes = alignUp64(sizeof(OsvHipFrameArgs)) + alignUp64(seamBytes) +
+                                       alignUp64(warpBytes) + alignUp64(blendSeamBytes) + alignUp64(photoBytes);
         for (int i = 0; i < 2; ++i) {
             if (!job.planesOnDevice[static_cast<std::size_t>(i)]) {
                 totalUploadBytes += planeUploadBytes(job.planes[static_cast<std::size_t>(i)]);
             }
         }
         std::uint8_t* pinnedBase = nullptr;
-        std::size_t pinnedOffset = 0;
+        std::uint8_t* devBase = nullptr;
+        std::size_t offset = 0;
         if (totalUploadBytes > 0) {
             OSV_TRY(uploadStaging.ensure(totalUploadBytes));
+            OSV_TRY(inputBlob.ensure(totalUploadBytes));
             pinnedBase = static_cast<std::uint8_t*>(uploadStaging.ptr);
+            devBase = static_cast<std::uint8_t*>(inputBlob.ptr);
         }
 
         OsvPlane devPlanes[2];
@@ -384,63 +504,52 @@ struct HipRenderer::Impl {
                                   "HipRenderer: lens frame " + std::to_string(i) + " lives on device " +
                                       std::to_string(ref.deviceIndex) + ", not HIP device " + std::to_string(device));
             } else {
-                OSV_TRY(uploadPlane(i, job.planes[static_cast<std::size_t>(i)], pinnedBase, pinnedOffset, devPlanes[i]));
+                OSV_TRY(uploadPlaneFlat(job.planes[static_cast<std::size_t>(i)], pinnedBase, devBase, offset,
+                                        devPlanes[i]));
             }
         }
 
-        if (job.params.seamShiftEnabled && !job.seamShiftDeg.empty()) {
-            const std::size_t bytes = job.seamShiftDeg.size() * sizeof(float);
-            OSV_TRY(seam.ensure(bytes, 1));
-            err = hipMemcpyAsync(seam.ptr, job.seamShiftDeg.data(), bytes, hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload seam table", err));
-            }
-            prep.seamPtr = static_cast<const float*>(seam.ptr);
+        // Pack all per-frame analysis tables + OsvHipFrameArgs into the tail
+        // of pinned uploadStaging and upload them in ONE flat hipMemcpyAsync.
+        const std::size_t tailStart = offset;
+        if (seamBytes > 0) {
+            std::memcpy(pinnedBase + offset, job.seamShiftDeg.data(), seamBytes);
+            prep.seamPtr = reinterpret_cast<const float*>(devBase + offset);
+            offset += alignUp64(seamBytes);
         }
 
-        if (job.params.warpEnabled && !job.warpGrid.empty()) {
-            const std::size_t bytes = job.warpGrid.size() * sizeof(float);
-            OSV_TRY(warp.ensure(bytes, 1));
-            err = hipMemcpyAsync(warp.ptr, job.warpGrid.data(), bytes, hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload warp grid", err));
-            }
-            prep.warpPtr = static_cast<const float*>(warp.ptr);
+        if (warpBytes > 0) {
+            std::memcpy(pinnedBase + offset, job.warpGrid.data(), warpBytes);
+            prep.warpPtr = reinterpret_cast<const float*>(devBase + offset);
+            offset += alignUp64(warpBytes);
         }
 
-        if (job.params.blendSeamEnabled && !job.blendSeam.empty()) {
-            const std::size_t bytes = job.blendSeam.size() * sizeof(float);
-            OSV_TRY(blendSeam.ensure(bytes, 1));
-            err = hipMemcpyAsync(blendSeam.ptr, job.blendSeam.data(), bytes, hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload blend seam", err));
-            }
-            prep.blendSeamPtr = static_cast<const float*>(blendSeam.ptr);
+        if (blendSeamBytes > 0) {
+            std::memcpy(pinnedBase + offset, job.blendSeam.data(), blendSeamBytes);
+            prep.blendSeamPtr = reinterpret_cast<const float*>(devBase + offset);
+            offset += alignUp64(blendSeamBytes);
         }
 
-        if (job.params.photoEnabled && !job.photoField.empty()) {
-            const std::size_t bytes = job.photoField.size() * sizeof(float);
-            OSV_TRY(photo.ensure(bytes, 1));
-            err = hipMemcpyAsync(photo.ptr, job.photoField.data(), bytes, hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return failStatus(ErrorCode::Gpu, hipErrMessage("upload photo table", err));
-            }
-            prep.photoPtr = static_cast<const float*>(photo.ptr);
+        if (photoBytes > 0) {
+            std::memcpy(pinnedBase + offset, job.photoField.data(), photoBytes);
+            prep.photoPtr = reinterpret_cast<const float*>(devBase + offset);
+            offset += alignUp64(photoBytes);
         }
 
         prep.pair.p[0] = devPlanes[0];
         prep.pair.p[1] = devPlanes[1];
 
-        OSV_TRY(frameArgs.ensure(sizeof(OsvHipFrameArgs)));
-        auto* pinnedArgs = reinterpret_cast<OsvHipFrameArgs*>(pinnedBase + pinnedOffset);
-        pinnedOffset += alignUp64(sizeof(OsvHipFrameArgs));
+        auto* pinnedArgs = reinterpret_cast<OsvHipFrameArgs*>(pinnedBase + offset);
         pinnedArgs->params = job.params;
         pinnedArgs->planes = prep.pair;
-        err = hipMemcpyAsync(frameArgs.ptr, pinnedArgs, sizeof(OsvHipFrameArgs), hipMemcpyHostToDevice, stream);
+        prep.devArgs = reinterpret_cast<const OsvHipFrameArgs*>(devBase + offset);
+        offset += alignUp64(sizeof(OsvHipFrameArgs));
+
+        err = hipMemcpyAsync(devBase + tailStart, pinnedBase + tailStart, offset - tailStart, hipMemcpyHostToDevice,
+                             stream);
         if (err != hipSuccess) {
-            return failStatus(ErrorCode::Gpu, hipErrMessage("upload frame args", err));
+            return failStatus(ErrorCode::Gpu, hipErrMessage("upload frame tables and args", err));
         }
-        prep.devArgs = static_cast<const OsvHipFrameArgs*>(frameArgs.ptr);
 
         if (job.params.seamSmoothEnabled && prep.blendSeamPtr) {
             const std::size_t bytes = seamLowTableFloats(job.params) * sizeof(float);
@@ -455,6 +564,13 @@ struct HipRenderer::Impl {
                 return failStatus(ErrorCode::Gpu, hipErrMessage("seam low band", err));
             }
             prep.seamLowPtr = static_cast<const float*>(seamLow.ptr);
+        }
+        if (profile) {
+            lastCpuStageMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCpu0).count();
+            if (evAfterUpload) {
+                (void)hipEventRecord(evAfterUpload, stream);
+            }
         }
         return okStatus();
     }
@@ -516,6 +632,10 @@ struct HipRenderer::Impl {
     }
 
     Status readbackPacked(std::size_t totalBytes, Rgb48Buffer& outBuf, const char* label) {
+        const bool profile = hipProfileEnabled();
+        if (profile && evAfterKernel) {
+            (void)hipEventRecord(evAfterKernel, stream);
+        }
         if (!outBuf.isPinned() || outBuf.capacity() < totalBytes) {
             void* pinnedPtr = nullptr;
             const hipError_t allocErr = hipHostMalloc(&pinnedPtr, totalBytes, hipHostMallocDefault);
@@ -532,10 +652,21 @@ struct HipRenderer::Impl {
             if (err != hipSuccess) {
                 return failStatus(ErrorCode::Gpu, hipErrMessage((std::string(label) + " readback").c_str(), err));
             }
+            if (profile && evAfterReadback) {
+                (void)hipEventRecord(evAfterReadback, stream);
+            }
             err = hipStreamSynchronize(stream);
             if (err != hipSuccess) {
                 return failStatus(ErrorCode::Gpu,
                                   hipErrMessage((std::string(label) + " kernel execution").c_str(), err));
+            }
+            if (profile && evStart && evAfterUpload && evAfterKernel && evAfterReadback) {
+                float h2dMs = 0.0f, kernMs = 0.0f, d2hMs = 0.0f;
+                (void)hipEventElapsedTime(&h2dMs, evStart, evAfterUpload);
+                (void)hipEventElapsedTime(&kernMs, evAfterUpload, evAfterKernel);
+                (void)hipEventElapsedTime(&d2hMs, evAfterKernel, evAfterReadback);
+                log::info("hip-profile ({}): cpu_stage={:.2f}ms h2d={:.2f}ms kernel={:.2f}ms d2h={:.2f}ms", label,
+                          lastCpuStageMs, h2dMs, kernMs, d2hMs);
             }
             return okStatus();
         }

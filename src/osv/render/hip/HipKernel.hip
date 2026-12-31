@@ -50,10 +50,10 @@ __device__ __forceinline__ std::uint16_t packP010Chroma(float cVal) {
     return static_cast<std::uint16_t>(static_cast<unsigned int>(q) << 6u);
 }
 
-__global__ void osvHipReframeKernel(const OsvHipFrameArgs* __restrict__ args, int outW, int outH,
-                                    const float* __restrict__ seam, const float* __restrict__ warp,
-                                    const float* __restrict__ blendSeam, const float* __restrict__ photo,
-                                    const float* __restrict__ seamLow, float* __restrict__ out, int outPitchFloats) {
+__global__ __launch_bounds__(256) void osvHipReframeKernel(
+    const OsvHipFrameArgs* __restrict__ args, int outW, int outH, const float* __restrict__ seam,
+    const float* __restrict__ warp, const float* __restrict__ blendSeam, const float* __restrict__ photo,
+    const float* __restrict__ seamLow, float* __restrict__ out, int outPitchFloats) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= outW || y >= outH) {
@@ -72,10 +72,10 @@ __global__ void osvHipReframeKernel(const OsvHipFrameArgs* __restrict__ args, in
     }
 }
 
-__global__ void osvHipReframeRgb48Kernel(const OsvHipFrameArgs* __restrict__ args, int outW, int outH,
-                                         const float* __restrict__ seam, const float* __restrict__ warp,
-                                         const float* __restrict__ blendSeam, const float* __restrict__ photo,
-                                         const float* __restrict__ seamLow, std::uint16_t* __restrict__ outRgb48) {
+__global__ __launch_bounds__(256) void osvHipReframeRgb48Kernel(
+    const OsvHipFrameArgs* __restrict__ args, int outW, int outH, const float* __restrict__ seam,
+    const float* __restrict__ warp, const float* __restrict__ blendSeam, const float* __restrict__ photo,
+    const float* __restrict__ seamLow, std::uint16_t* __restrict__ outRgb48) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= outW || y >= outH) {
@@ -95,10 +95,10 @@ __global__ void osvHipReframeRgb48Kernel(const OsvHipFrameArgs* __restrict__ arg
 // second pass or intermediate full-frame RGB buffer in VRAM, halving PCIe DMA
 // and ffmpeg pipe traffic (177 MB -> 88.5 MB/frame at 8K) while eliminating
 // CPU swscale RGB->YUV conversion in ffmpeg.
-__global__ void osvHipReframeP010Kernel(const OsvHipFrameArgs* __restrict__ args, int outW, int outH, int bt2020,
-                                        const float* __restrict__ seam, const float* __restrict__ warp,
-                                        const float* __restrict__ blendSeam, const float* __restrict__ photo,
-                                        const float* __restrict__ seamLow, std::uint16_t* __restrict__ outP010) {
+__global__ __launch_bounds__(256) void osvHipReframeP010Kernel(
+    const OsvHipFrameArgs* __restrict__ args, int outW, int outH, int bt2020, const float* __restrict__ seam,
+    const float* __restrict__ warp, const float* __restrict__ blendSeam, const float* __restrict__ photo,
+    const float* __restrict__ seamLow, std::uint16_t* __restrict__ outP010) {
     const int tx = static_cast<int>(threadIdx.x);
     const int ty = static_cast<int>(threadIdx.y);
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -142,9 +142,9 @@ __global__ void osvHipReframeP010Kernel(const OsvHipFrameArgs* __restrict__ args
     }
 }
 
-__global__ void osvHipReframeEquirectKernel(const OsvReframeParams params, const OsvRgbaSource src,
-                                            const void* __restrict__ pixels, float* __restrict__ out,
-                                            int outPitchFloats) {
+__global__ __launch_bounds__(256) void osvHipReframeEquirectKernel(
+    const OsvReframeParams params, const OsvRgbaSource src, const void* __restrict__ pixels, float* __restrict__ out,
+    int outPitchFloats) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= params.outW || y >= params.outH) {
@@ -163,8 +163,8 @@ __global__ void osvHipReframeEquirectKernel(const OsvReframeParams params, const
     }
 }
 
-__global__ void osvHipSeamLowDecimateKernel(const OsvRenderParams params, const OsvHipPlanePair planes,
-                                            float* __restrict__ dst) {
+__global__ __launch_bounds__(256) void osvHipSeamLowDecimateKernel(
+    const OsvRenderParams params, const OsvHipPlanePair planes, float* __restrict__ dst) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     const int lens = static_cast<int>(blockIdx.z);
@@ -178,8 +178,8 @@ __global__ void osvHipSeamLowDecimateKernel(const OsvRenderParams params, const 
     osvSeamLowDecimatePixel(&params, &planes.p[lens], lens, x, y, texel);
 }
 
-__global__ void osvHipSeamLowBlurKernel(const OsvRenderParams params, const float* __restrict__ src,
-                                        float* __restrict__ dst, int horizontal) {
+__global__ __launch_bounds__(256) void osvHipSeamLowBlurKernel(
+    const OsvRenderParams params, const float* __restrict__ src, float* __restrict__ dst, int horizontal) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     const int lens = static_cast<int>(blockIdx.z);

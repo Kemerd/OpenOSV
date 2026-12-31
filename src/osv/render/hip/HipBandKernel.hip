@@ -19,9 +19,9 @@ constexpr unsigned kBandBlockY = 4;
 // forces AMDGPU LLVM to copy the whole struct into private scratch memory per
 // thread (3,332 B/lane, 91 VGPRs on gfx1032), whereas reading through a global
 // pointer keeps it in constant/L1 cache with ~20 B scratch.
-__global__ void osvHipBandRgbaKernel(const OsvHipFrameArgs* __restrict__ args, int outW,
-                                     const float* __restrict__ seam, const float* __restrict__ warp, int row0, int rows,
-                                     float* __restrict__ out) {
+__global__ __launch_bounds__(256) void osvHipBandRgbaKernel(
+    const OsvHipFrameArgs* __restrict__ args, int outW, const float* __restrict__ seam, const float* __restrict__ warp,
+    int row0, int rows, float* __restrict__ out) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= outW || r >= rows) {
@@ -36,9 +36,9 @@ __global__ void osvHipBandRgbaKernel(const OsvHipFrameArgs* __restrict__ args, i
     dst[3] = rgba[3];
 }
 
-__global__ void osvHipBandLumaAlphaKernel(const OsvHipFrameArgs* __restrict__ args, int outW,
-                                          const float* __restrict__ seam, const float* __restrict__ warp, int row0,
-                                          int rows, float* __restrict__ luma, float* __restrict__ alpha) {
+__global__ __launch_bounds__(256) void osvHipBandLumaAlphaKernel(
+    const OsvHipFrameArgs* __restrict__ args, int outW, const float* __restrict__ seam, const float* __restrict__ warp,
+    int row0, int rows, float* __restrict__ luma, float* __restrict__ alpha) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= outW || r >= rows) {
