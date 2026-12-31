@@ -355,6 +355,7 @@ struct DirectNvencWriter::Impl {
 
     AVPacket* encPkt = nullptr;
     AVPacket* audioPkt = nullptr;
+    bool hasPendingAudio = false;
     bool headerWritten = false;
     bool closed = false;
     std::int64_t nextFramePts = 0;
@@ -402,20 +403,24 @@ struct DirectNvencWriter::Impl {
         }
     }
 
-    void pumpAudioUpTo(double videoLimitSec) {
+    void pumpAudioUpTo(double videoLimitSec, bool finalFlush = false) {
         if (!audioFmtCtx || !audioOutStream || audioInIndex < 0 || audioEof) {
             return;
         }
         const AVStream* inSt = audioFmtCtx->streams[audioInIndex];
         while (!audioEof) {
-            const int ret = av_read_frame(audioFmtCtx, audioPkt);
-            if (ret < 0) {
-                audioEof = true;
-                return;
-            }
-            if (audioPkt->stream_index != audioInIndex) {
-                av_packet_unref(audioPkt);
-                continue;
+            if (!hasPendingAudio) {
+                const int ret = av_read_frame(audioFmtCtx, audioPkt);
+                if (ret < 0) {
+                    audioEof = true;
+                    return;
+                }
+                if (audioPkt->stream_index != audioInIndex) {
+                    av_packet_unref(audioPkt);
+                    continue;
+                }
+            } else {
+                hasPendingAudio = false;
             }
             const std::int64_t rawTs = (audioPkt->pts != AV_NOPTS_VALUE) ? audioPkt->pts : audioPkt->dts;
             if (rawTs == AV_NOPTS_VALUE) {
@@ -432,9 +437,14 @@ struct DirectNvencWriter::Impl {
             const std::int64_t relPts = std::max<std::int64_t>(0, rawTs - audioOffsetPts);
             const double pktSec = static_cast<double>(relPts) * av_q2d(inSt->time_base);
             if (pktSec > videoLimitSec) {
-                // Keep audio clamped to the rendered video duration (-shortest).
-                av_packet_unref(audioPkt);
-                audioEof = true;
+                if (finalFlush) {
+                    // End of video: clamp audio to the rendered video duration (-shortest).
+                    av_packet_unref(audioPkt);
+                    audioEof = true;
+                } else {
+                    // Keep this packet stashed until more video frames arrive.
+                    hasPendingAudio = true;
+                }
                 return;
             }
             audioPkt->pts = relPts;
@@ -462,9 +472,6 @@ struct DirectNvencWriter::Impl {
                 recordFailure("direct NVENC mux audio packet failed: " + avErrStr(wret));
                 audioEof = true;
                 return;
-            }
-            if (pktSec + 0.05 >= videoLimitSec) {
-                break;
             }
         }
     }
@@ -538,7 +545,7 @@ struct DirectNvencWriter::Impl {
             }
             if (finalStatus.ok() && nextFramePts > 0) {
                 const double totalVideoSec = static_cast<double>(nextFramePts) * av_q2d(encCtx->time_base);
-                pumpAudioUpTo(totalVideoSec);
+                pumpAudioUpTo(totalVideoSec, /*finalFlush=*/true);
                 if (failed.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(errMutex);
                     finalStatus = failStatus(ErrorCode::Io, errorMsg);
@@ -553,6 +560,10 @@ struct DirectNvencWriter::Impl {
         }
 
         if (audioPkt) {
+            if (hasPendingAudio) {
+                av_packet_unref(audioPkt);
+                hasPendingAudio = false;
+            }
             av_packet_free(&audioPkt);
         }
         if (encPkt) {
@@ -867,6 +878,12 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
                 }
             }
             if (impl->audioInIndex >= 0) {
+                // Skip demuxing multi-GB 8K video / djmd / dbgi tracks when reading audio.
+                for (unsigned i = 0; i < impl->audioFmtCtx->nb_streams; ++i) {
+                    if (static_cast<int>(i) != impl->audioInIndex) {
+                        impl->audioFmtCtx->streams[i]->discard = AVDISCARD_ALL;
+                    }
+                }
                 AVStream* inSt = impl->audioFmtCtx->streams[impl->audioInIndex];
                 impl->audioOutStream = avformat_new_stream(impl->fmtCtx, nullptr);
                 if (impl->audioOutStream &&
