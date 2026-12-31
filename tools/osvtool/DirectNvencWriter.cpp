@@ -647,6 +647,8 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
     av_dict_set(&encOpts, "aq-strength", "8", 0);
 
     std::string extraSummary;
+    bool explicitBf = false;
+    bool tuneUhq = false;
     if (const char* envExtra = std::getenv("OPENOSV_NVENC_EXTRA"); envExtra && *envExtra) {
         extraSummary = envExtra;
         std::vector<std::string> tokens;
@@ -669,6 +671,7 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
             } else if (key == "bf") {
                 if (const auto bf = parseIntExact(val); bf.has_value() && *bf >= 0) {
                     ec->max_b_frames = *bf;
+                    explicitBf = true;
                 } else {
                     freeOpts();
                     return Error{ErrorCode::Unsupported, "direct NVENC invalid -bf '" + val + "'"};
@@ -710,9 +713,17 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
                     return Error{ErrorCode::Unsupported, "direct NVENC unsupported -pix_fmt '" + val + "'"};
                 }
             } else {
+                if (key == "tune" && val == "uhq") {
+                    tuneUhq = true;
+                }
                 av_dict_set(&encOpts, key.c_str(), val.c_str(), 0);
             }
         }
+    }
+    // NVIDIA NVENC HEVC UHQ requires 4 B-frames (InitializeEncoder fails with
+    // invalid param (8) for -bf 0..3 when -tune uhq is active).
+    if (tuneUhq && (!explicitBf || ec->max_b_frames != 4)) {
+        ec->max_b_frames = 4;
     }
 
     ret = avcodec_open2(ec, codec, &encOpts);

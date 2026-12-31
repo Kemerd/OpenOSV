@@ -531,10 +531,22 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         a.push_back("1");
         a.push_back("-aq-strength");
         a.push_back("8");
+        // NVIDIA NVENC HEVC UHQ requires 4 B-frames (rejects -bf 0..3 with
+        // invalid param (8)).
+        bool nvencUhq = false;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_NVENC_EXTRA"); !envExtra.empty()) {
+            std::vector<std::string> envTokens;
+            appendSplitArgs(envExtra, envTokens);
+            for (std::size_t i = 0; i + 1 < envTokens.size(); ++i) {
+                if (envTokens[i] == "-tune" && envTokens[i + 1] == "uhq") {
+                    nvencUhq = true;
+                }
+            }
+        }
         a.push_back("-g");
         a.push_back("100");
         a.push_back("-bf");
-        a.push_back("2");
+        a.push_back(nvencUhq ? "4" : "2");
         if (const auto gpuIdx = parseAmfAdapter(o.encoderGpu); gpuIdx.has_value()) {
             a.push_back("-gpu");
             a.push_back(std::to_string(*gpuIdx));

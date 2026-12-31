@@ -2196,6 +2196,9 @@ void App::drawEncodingCard(float) {
                         const bool selected = s.nvencTune == c.token;
                         if (ImGui::Selectable(c.label, selected)) {
                             s.nvencTune = c.token;
+                            if (s.nvencTune == "uhq") {
+                                s.nvencBFrames = "4";
+                            }
                         }
                         if (selected) {
                             ImGui::SetItemDefaultFocus();
@@ -2204,6 +2207,9 @@ void App::drawEncodingCard(float) {
                     ImGui::EndCombo();
                 }
                 ImGui::EndDisabled();
+            }
+            if (s.nvencTune == "uhq" && s.nvencBFrames != "4") {
+                s.nvencBFrames = "4";
             }
             comboRow("Rate control", "##nvencRc", kNvencRcs, s.nvencRc, on,
                      "Controls how NVENC targets visual quality across scenes.\n\n"
@@ -2265,12 +2271,13 @@ void App::drawEncodingCard(float) {
                     "- Fast handheld action / sports: Off (avoids starving moving subjects).");
             }
             if (allowBf) {
-                comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, on,
+                const bool bfEditable = on && s.nvencTune != "uhq";
+                comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, bfEditable,
                          "Consecutive bidirectional frames (-bf) that significantly reduce file size at equal quality.\n\n"
                          "Recommendations:\n"
                          "- YouTube / VR / general exports: 2 (default).\n"
-                         "- Maximum compression (RTX 40/50 + UHQ): 3-4.\n"
-                         "- Ultra-snappy NLE timeline scrubbing: 0.");
+                         "- Tune UHQ (RTX 40/50): locked to 4 (required by NVIDIA NVENC UHQ hardware).\n"
+                         "- Ultra-snappy NLE timeline scrubbing: 0 (with Tune HQ).");
                 comboRow("B-ref mode", "##nvencBRef", kNvencBRefModes, s.nvencBRefMode, on,
                          "Allows B-frames to be used as references for other frames, improving compression efficiency.\n\n"
                          "Recommendations:\n"

@@ -456,8 +456,10 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (ec.probedNvenc && !ec.nvencBFrames) {
             appendFlag(extra, "-bf", "0");
         } else {
-            if (settings.nvencBFrames != "2") {
-                appendFlag(extra, "-bf", settings.nvencBFrames);
+            // NVIDIA NVENC HEVC UHQ requires 4 B-frames (driver rejects 0..3).
+            const std::string effectiveBf = (tune == "uhq") ? std::string("4") : settings.nvencBFrames;
+            if (effectiveBf != "2") {
+                appendFlag(extra, "-bf", effectiveBf);
             }
             if (!settings.nvencBRefMode.empty()) {
                 appendFlag(extra, "-b_ref_mode", settings.nvencBRefMode);
