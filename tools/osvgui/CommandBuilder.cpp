@@ -531,6 +531,127 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (!extra.empty()) {
             env.emplace_back("OPENOSV_AMF_EXTRA", std::move(extra));
         }
+    } else if (codec.find("qsv") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
+        std::string extra;
+        // Built-in FfmpegPipe.cpp QSV defaults: -preset slow -profile:v main10 -global_quality <crf>
+        if (settings.qsvPreset != "slow") {
+            appendFlag(extra, "-preset", settings.qsvPreset);
+        }
+        if (settings.qsvRc == "cqp") {
+            appendFlag(extra, "-q", std::to_string(std::clamp(settings.crf, 0, 51)));
+        } else if (settings.qsvRc == "vbr") {
+            if (settings.qsvBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.qsvBitrateMbps) + "M");
+            } else {
+                appendFlag(extra, "-b:v", "150M");
+            }
+            if (settings.qsvMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.qsvMaxrateMbps) + "M");
+            }
+            if (settings.qsvBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.qsvBufsizeMbps) + "M");
+            }
+        }
+        if (!settings.qsvExtbrc.empty()) {
+            appendFlag(extra, "-extbrc", settings.qsvExtbrc == "true" ? "1" : "0");
+            if (settings.qsvExtbrc == "true" && settings.qsvLookahead > 0 &&
+                (!ec.probedQsv || ec.qsvExtbrcLookahead)) {
+                appendFlag(extra, "-look_ahead_depth", std::to_string(settings.qsvLookahead));
+            }
+        }
+        if (!settings.qsvMbbrc.empty()) {
+            appendFlag(extra, "-mbbrc", settings.qsvMbbrc == "true" ? "1" : "0");
+        }
+        if (!settings.qsvRdo.empty()) {
+            appendFlag(extra, "-rdo", settings.qsvRdo == "true" ? "1" : "0");
+        }
+        if (!settings.qsvLowPower.empty() &&
+            !(ec.probedQsv && !ec.qsvLowPower && settings.qsvLowPower == "true")) {
+            appendFlag(extra, "-low_power", settings.qsvLowPower == "true" ? "1" : "0");
+        }
+        if (settings.qsvGop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.qsvGop));
+        }
+        if (!settings.qsvBFrames.empty() && (!ec.probedQsv || ec.qsvBFrames || settings.qsvBFrames == "0")) {
+            appendFlag(extra, "-bf", settings.qsvBFrames);
+        }
+        if (settings.qsvAsyncDepth > 0) {
+            appendFlag(extra, "-async_depth", std::to_string(settings.qsvAsyncDepth));
+        }
+        if (!settings.qsvExtra.empty()) {
+            appendFlag(extra, settings.qsvExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_QSV_EXTRA", std::move(extra));
+        }
+    } else if (codec == "libx265") {
+        std::string extra;
+        // Built-in FfmpegPipe.cpp libx265 defaults: -crf <crf> -preset medium -x265-params profile=main10[:HDR]
+        if (settings.x265Preset != "medium") {
+            appendFlag(extra, "-preset", settings.x265Preset);
+        }
+        if (!settings.x265Tune.empty()) {
+            appendFlag(extra, "-tune", settings.x265Tune);
+        }
+        if (settings.x265Rc == "cqp") {
+            appendFlag(extra, "-qp", std::to_string(std::clamp(settings.crf, 0, 51)));
+        } else if (settings.x265Rc == "vbr") {
+            if (settings.x265BitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.x265BitrateMbps) + "M");
+            } else {
+                appendFlag(extra, "-b:v", "150M");
+            }
+        }
+        if (settings.x265Rc != "cqp") {
+            if (settings.x265MaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.x265MaxrateMbps) + "M");
+            }
+            if (settings.x265BufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.x265BufsizeMbps) + "M");
+            }
+        }
+        if (settings.x265Gop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.x265Gop));
+        }
+        if (!settings.x265BFrames.empty()) {
+            appendFlag(extra, "-bf", settings.x265BFrames);
+        }
+        std::string x265Params;
+        const auto appendX265Param = [&](std::string_view kv) {
+            if (kv.empty()) {
+                return;
+            }
+            if (!x265Params.empty()) {
+                x265Params.push_back(':');
+            }
+            x265Params.append(kv);
+        };
+        if (!settings.x265AqMode.empty()) {
+            appendX265Param("aq-mode=" + settings.x265AqMode);
+        }
+        if (std::fabs(settings.x265AqStrength - 1.0) > 0.005) {
+            appendX265Param("aq-strength=" + formatNumber(settings.x265AqStrength));
+        }
+        if (!settings.x265Sao.empty()) {
+            appendX265Param(settings.x265Sao == "true" ? "sao=1" : "sao=0");
+        }
+        if (!settings.x265StrongIntra.empty()) {
+            appendX265Param(settings.x265StrongIntra == "true" ? "strong-intra-smoothing=1"
+                                                               : "strong-intra-smoothing=0");
+        }
+        if (!settings.x265Params.empty()) {
+            appendX265Param(settings.x265Params);
+        }
+        if (!x265Params.empty()) {
+            appendFlag(extra, "-x265-params", x265Params);
+        }
+        if (!settings.x265Extra.empty()) {
+            appendFlag(extra, settings.x265Extra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_X265_EXTRA", std::move(extra));
+        }
     }
     return env;
 }
@@ -737,6 +858,12 @@ std::vector<std::string> testEncodeArgs(const std::string& codec, int crf) {
         a.push_back(quality);
         a.emplace_back("-qp_p");
         a.push_back(quality);
+    } else if (codec.find("qsv") != std::string::npos) {
+        // Intel QSV uses -global_quality (ICQ) rather than -crf.
+        for (const char* v : {"-preset", "slow", "-profile:v", "main10", "-global_quality"}) {
+            a.emplace_back(v);
+        }
+        a.push_back(std::to_string(std::clamp(crf, 1, 51)));
     } else if (codec == "libx265") {
         a.emplace_back("-crf");
         a.push_back(quality);

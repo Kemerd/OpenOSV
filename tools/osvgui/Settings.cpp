@@ -237,6 +237,20 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kTriState, s.amfHighMotionBoost, "");
         keepChoice(kTriState, s.amfPreencode, "");
         keepChoice(kAmfBFrames, s.amfBFrames, "");
+        keepChoice(kQsvPresets, s.qsvPreset, "slow");
+        keepChoice(kQsvRcs, s.qsvRc, "icq");
+        keepChoice(kTriState, s.qsvExtbrc, "");
+        keepChoice(kTriState, s.qsvMbbrc, "");
+        keepChoice(kTriState, s.qsvRdo, "");
+        keepChoice(kTriState, s.qsvLowPower, "");
+        keepChoice(kQsvBFrames, s.qsvBFrames, "");
+        keepChoice(kX265Presets, s.x265Preset, "medium");
+        keepChoice(kX265Tunes, s.x265Tune, "");
+        keepChoice(kX265Rcs, s.x265Rc, "crf");
+        keepChoice(kX265AqModes, s.x265AqMode, "");
+        keepChoice(kTriState, s.x265Sao, "");
+        keepChoice(kTriState, s.x265StrongIntra, "");
+        keepChoice(kX265BFrames, s.x265BFrames, "");
         keepChoice(kThemes, s.theme, "dark");
 
         // ---- numbers in the ranges osvtool and the sliders accept ----------------
@@ -255,6 +269,17 @@ void sanitise(GuiSettings& s) noexcept {
         s.amfMaxrateMbps = std::clamp(s.amfMaxrateMbps, 0, 500);
         s.amfBufsizeMbps = std::clamp(s.amfBufsizeMbps, 0, 500);
         s.amfGop = std::clamp(s.amfGop, 0, 300);
+        s.qsvBitrateMbps = std::clamp(s.qsvBitrateMbps, 0, 500);
+        s.qsvMaxrateMbps = std::clamp(s.qsvMaxrateMbps, 0, 500);
+        s.qsvBufsizeMbps = std::clamp(s.qsvBufsizeMbps, 0, 500);
+        s.qsvLookahead = std::clamp(s.qsvLookahead, 0, 100);
+        s.qsvGop = std::clamp(s.qsvGop, 0, 300);
+        s.qsvAsyncDepth = std::clamp(s.qsvAsyncDepth, 0, 16);
+        s.x265BitrateMbps = std::clamp(s.x265BitrateMbps, 0, 500);
+        s.x265MaxrateMbps = std::clamp(s.x265MaxrateMbps, 0, 500);
+        s.x265BufsizeMbps = std::clamp(s.x265BufsizeMbps, 0, 500);
+        s.x265AqStrength = clampFinite(s.x265AqStrength, 0.0, 3.0, 1.0);
+        s.x265Gop = std::clamp(s.x265Gop, 0, 300);
 
         // ---- text ---------------------------------------------------------------------
         cleanText(s.outputFolder);
@@ -264,6 +289,9 @@ void sanitise(GuiSettings& s) noexcept {
         cleanText(s.extraArgs);
         cleanText(s.nvencExtra);
         cleanText(s.amfExtra);
+        cleanText(s.qsvExtra);
+        cleanText(s.x265Params);
+        cleanText(s.x265Extra);
         cleanText(s.lastCommandLine, 64 * 1024);
         cleanText(s.encoderCache.ffmpegPath);
         cleanText(s.encoderCache.codec, 64);
@@ -350,6 +378,34 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["amfGop"] = s.amfGop;
         encoding["amfBFrames"] = s.amfBFrames;
         encoding["amfExtra"] = s.amfExtra;
+        encoding["qsvPreset"] = s.qsvPreset;
+        encoding["qsvRc"] = s.qsvRc;
+        encoding["qsvBitrateMbps"] = s.qsvBitrateMbps;
+        encoding["qsvMaxrateMbps"] = s.qsvMaxrateMbps;
+        encoding["qsvBufsizeMbps"] = s.qsvBufsizeMbps;
+        encoding["qsvExtbrc"] = s.qsvExtbrc;
+        encoding["qsvLookahead"] = s.qsvLookahead;
+        encoding["qsvMbbrc"] = s.qsvMbbrc;
+        encoding["qsvRdo"] = s.qsvRdo;
+        encoding["qsvLowPower"] = s.qsvLowPower;
+        encoding["qsvGop"] = s.qsvGop;
+        encoding["qsvBFrames"] = s.qsvBFrames;
+        encoding["qsvAsyncDepth"] = s.qsvAsyncDepth;
+        encoding["qsvExtra"] = s.qsvExtra;
+        encoding["x265Preset"] = s.x265Preset;
+        encoding["x265Tune"] = s.x265Tune;
+        encoding["x265Rc"] = s.x265Rc;
+        encoding["x265BitrateMbps"] = s.x265BitrateMbps;
+        encoding["x265MaxrateMbps"] = s.x265MaxrateMbps;
+        encoding["x265BufsizeMbps"] = s.x265BufsizeMbps;
+        encoding["x265AqMode"] = s.x265AqMode;
+        encoding["x265AqStrength"] = s.x265AqStrength;
+        encoding["x265Sao"] = s.x265Sao;
+        encoding["x265StrongIntra"] = s.x265StrongIntra;
+        encoding["x265Gop"] = s.x265Gop;
+        encoding["x265BFrames"] = s.x265BFrames;
+        encoding["x265Params"] = s.x265Params;
+        encoding["x265Extra"] = s.x265Extra;
 
         Json& destination = root["destination"];
         destination["folder"] = s.outputFolder;
@@ -467,6 +523,34 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readInt(*e, "amfGop", out.amfGop);
             readString(*e, "amfBFrames", out.amfBFrames);
             readString(*e, "amfExtra", out.amfExtra);
+            readString(*e, "qsvPreset", out.qsvPreset);
+            readString(*e, "qsvRc", out.qsvRc);
+            readInt(*e, "qsvBitrateMbps", out.qsvBitrateMbps);
+            readInt(*e, "qsvMaxrateMbps", out.qsvMaxrateMbps);
+            readInt(*e, "qsvBufsizeMbps", out.qsvBufsizeMbps);
+            readString(*e, "qsvExtbrc", out.qsvExtbrc);
+            readInt(*e, "qsvLookahead", out.qsvLookahead);
+            readString(*e, "qsvMbbrc", out.qsvMbbrc);
+            readString(*e, "qsvRdo", out.qsvRdo);
+            readString(*e, "qsvLowPower", out.qsvLowPower);
+            readInt(*e, "qsvGop", out.qsvGop);
+            readString(*e, "qsvBFrames", out.qsvBFrames);
+            readInt(*e, "qsvAsyncDepth", out.qsvAsyncDepth);
+            readString(*e, "qsvExtra", out.qsvExtra);
+            readString(*e, "x265Preset", out.x265Preset);
+            readString(*e, "x265Tune", out.x265Tune);
+            readString(*e, "x265Rc", out.x265Rc);
+            readInt(*e, "x265BitrateMbps", out.x265BitrateMbps);
+            readInt(*e, "x265MaxrateMbps", out.x265MaxrateMbps);
+            readInt(*e, "x265BufsizeMbps", out.x265BufsizeMbps);
+            readString(*e, "x265AqMode", out.x265AqMode);
+            readDouble(*e, "x265AqStrength", out.x265AqStrength);
+            readString(*e, "x265Sao", out.x265Sao);
+            readString(*e, "x265StrongIntra", out.x265StrongIntra);
+            readInt(*e, "x265Gop", out.x265Gop);
+            readString(*e, "x265BFrames", out.x265BFrames);
+            readString(*e, "x265Params", out.x265Params);
+            readString(*e, "x265Extra", out.x265Extra);
         }
         if (const Json* d = section(root, "destination")) {
             readString(*d, "folder", out.outputFolder);

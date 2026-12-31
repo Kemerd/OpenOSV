@@ -63,6 +63,11 @@ struct EncoderCaps {
     bool nvencTuneUhq = true;     ///< -tune uhq accepted (Ada / Blackwell, RTX 40/50)
     bool nvencBFrames = true;     ///< -bf 2 + -b_ref_mode middle accepted (Turing+, RTX 20+)
     bool nvencTemporalAq = true;  ///< -temporal-aq 1 accepted on HEVC
+
+    bool probedQsv = false;
+    bool qsvLowPower = true;         ///< -low_power 1 accepted on 10-bit hevc_qsv
+    bool qsvExtbrcLookahead = true;  ///< -extbrc 1 -look_ahead_depth 20 accepted on 10-bit hevc_qsv
+    bool qsvBFrames = true;          ///< -bf 2 accepted on 10-bit hevc_qsv
 };
 
 /// What the osvtool (and ffmpeg) at hand can do - found by probing them
@@ -161,7 +166,8 @@ enum class ShellStyle {
 
 /// Environment variable overrides (KEY, VALUE) applied to the child osvtool
 /// process for codec-specific FFmpeg tuning (OPENOSV_NVENC_EXTRA,
-/// OPENOSV_AMF_EXTRA, OPENOSV_AMF_ADAPTER).
+/// OPENOSV_AMF_EXTRA, OPENOSV_QSV_EXTRA, OPENOSV_X265_EXTRA,
+/// OPENOSV_AMF_ADAPTER).
 using EnvOverrides = std::vector<std::pair<std::string, std::string>>;
 
 /// The environment overrides active for `settings` and `caps` (empty when

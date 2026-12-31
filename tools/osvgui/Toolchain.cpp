@@ -235,6 +235,61 @@ void probeNvencCapabilities(const fs::path& ffmpeg, const GuiSettings& settings,
                       ", Temporal AQ=" + (ec.nvencTemporalAq ? "yes" : "no"));
 }
 
+/// Probe 10-bit hevc_qsv feature support on the active Intel GPU / DXGI adapter.
+void probeQsvCapabilities(const fs::path& ffmpeg, const GuiSettings& settings, ToolchainReport& r) {
+    EncoderCaps& ec = r.caps.encoder;
+    std::vector<std::string> hwPrefix;
+    int activeAdapter = -1;
+#if defined(_WIN32)
+    if (!settings.encoderGpu.empty()) {
+        activeAdapter = std::atoi(settings.encoderGpu.c_str());
+    } else {
+        for (const DxgiAdapterInfo& a : r.caps.dxgiAdapters) {
+            if (a.vendorId == 0x8086u) {
+                activeAdapter = a.index;
+                break;
+            }
+        }
+    }
+    if (activeAdapter >= 0) {
+        hwPrefix = {"-init_hw_device", "d3d11va=dx11:" + std::to_string(activeAdapter),
+                    "-init_hw_device", "qsv=qsv@dx11",
+                    "-filter_hw_device", "qsv"};
+    }
+#else
+    (void)settings;
+#endif
+    const auto runBoolProbe = [&](const std::vector<std::string>& encArgs) -> bool {
+        std::vector<std::string> a = {"-hide_banner", "-loglevel", "error", "-nostdin"};
+        a.insert(a.end(), hwPrefix.begin(), hwPrefix.end());
+        for (const char* t : {"-f", "lavfi", "-i", "color=c=black:s=320x240:r=30", "-frames:v", "5",
+                              "-c:v", "hevc_qsv", "-pix_fmt", "yuv420p10le", "-profile:v", "main10",
+                              "-global_quality", "18"}) {
+            a.emplace_back(t);
+        }
+        a.insert(a.end(), encArgs.begin(), encArgs.end());
+        a.emplace_back("-f");
+        a.emplace_back("null");
+        a.emplace_back("-");
+        const CaptureResult res = runCapture(ffmpeg, a, kCapProbeTimeoutMs);
+        return res.started && !res.timedOut && res.exitCode == 0;
+    };
+
+    if (!runBoolProbe({"-preset", "slow"})) {
+        return;
+    }
+    ec.probedQsv = true;
+    ec.qsvLowPower = runBoolProbe({"-preset", "slow", "-low_power", "1"});
+    ec.qsvExtbrcLookahead = runBoolProbe({"-preset", "slow", "-extbrc", "1", "-look_ahead_depth", "20"});
+    ec.qsvBFrames = runBoolProbe({"-preset", "slow", "-bf", "2"});
+
+    std::string adapterTag = activeAdapter >= 0 ? (" (adapter " + std::to_string(activeAdapter) + ")") : std::string();
+    r.notes.push_back(std::string("QSV 10-bit capabilities") + adapterTag +
+                      ": Low-power=" + (ec.qsvLowPower ? "yes" : "no") +
+                      ", ExtBRC lookahead=" + (ec.qsvExtbrcLookahead ? "yes" : "no") +
+                      ", B-frames=" + (ec.qsvBFrames ? "yes" : "no"));
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -479,6 +534,9 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
         }
         if ((activeCodec == "hevc_nvenc" || r.caps.autoCodec == "hevc_nvenc") && hasEncoder("hevc_nvenc")) {
             probeNvencCapabilities(r.ffmpeg, settings, r);
+        }
+        if ((activeCodec == "hevc_qsv" || r.caps.autoCodec == "hevc_qsv") && hasEncoder("hevc_qsv")) {
+            probeQsvCapabilities(r.ffmpeg, settings, r);
         }
     } catch (const std::exception& e) {
         r.notes.push_back(std::string("Probe failed: ") + e.what());

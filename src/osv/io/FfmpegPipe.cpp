@@ -559,18 +559,61 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
             a.push_back("-qp_p");
             a.push_back(qp);
         }
+    } else if (isQsv) {
+        // Intel QSV HEVC uses -global_quality (ICQ) rather than -crf.
+        // If OPENOSV_QSV_EXTRA specifies its own rate control (-q, -b:v, or
+        // -global_quality) or -preset, let it own those without conflicts.
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_QSV_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const auto hasToken = [&](std::string_view flag) {
+            return std::find(envTokens.begin(), envTokens.end(), flag) != envTokens.end();
+        };
+        if (!hasToken("-preset")) {
+            a.push_back("-preset");
+            a.push_back("slow");
+        }
+        if (!hasToken("-profile:v") && !hasToken("-profile")) {
+            a.push_back("-profile:v");
+            a.push_back("main10");
+        }
+        if (!hasToken("-global_quality") && !hasToken("-q") && !hasToken("-q:v") && !hasToken("-b:v")) {
+            a.push_back("-global_quality");
+            a.push_back(std::to_string(std::clamp(o.crf, 1, 51)));
+        }
     } else if (codec == "libx265") {
-        a.push_back("-crf");
-        a.push_back(std::to_string(o.crf));
-        a.push_back("-preset");
-        a.push_back("medium");
-        a.push_back("-x265-params");
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_X265_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const auto hasToken = [&](std::string_view flag) {
+            return std::find(envTokens.begin(), envTokens.end(), flag) != envTokens.end();
+        };
+        if (!hasToken("-crf") && !hasToken("-qp") && !hasToken("-b:v")) {
+            a.push_back("-crf");
+            a.push_back(std::to_string(o.crf));
+        }
+        if (!hasToken("-preset")) {
+            a.push_back("-preset");
+            a.push_back("medium");
+        }
         std::string params = "profile=main10";
         if (o.transfer == PipeTransfer::HLG) {
             params += ":colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc";
         } else if (o.transfer == PipeTransfer::PQ) {
             params += ":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc";
         }
+        // Merge any user -x265-params from OPENOSV_X265_EXTRA so profile=main10
+        // and BT.2020/HLG/PQ VUI signalling are always preserved.
+        for (std::size_t i = 0; i + 1 < envTokens.size(); ++i) {
+            if (envTokens[i] == "-x265-params" && !envTokens[i + 1].empty()) {
+                params.push_back(':');
+                params.append(envTokens[i + 1]);
+                ++i;
+            }
+        }
+        a.push_back("-x265-params");
         a.push_back(params);
     } else {
         a.push_back("-crf");
@@ -624,6 +667,25 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
         // parsed cleanly into argv tokens with no shell/cmd.exe expansion.
         if (const std::string envExtra = readEnvUtf8("OPENOSV_AMF_EXTRA"); !envExtra.empty()) {
             appendSplitArgs(envExtra, a);
+        }
+    } else if (isQsv) {
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_QSV_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+    } else if (codec == "libx265") {
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_X265_EXTRA"); !envExtra.empty()) {
+            std::vector<std::string> envTokens;
+            appendSplitArgs(envExtra, envTokens);
+            // -x265-params pairs were already merged into the HDR -x265-params above.
+            for (std::size_t i = 0; i < envTokens.size(); ++i) {
+                if (envTokens[i] == "-x265-params") {
+                    if (i + 1 < envTokens.size()) {
+                        ++i;
+                    }
+                    continue;
+                }
+                a.push_back(envTokens[i]);
+            }
         }
     }
     // Encode the output path as UTF-8 so non-ASCII filenames survive `widen()`.

@@ -241,6 +241,86 @@ inline constexpr Choice kNvencBFrames[] = {
     {"4", "4"},
 };
 
+/// Intel QSV presets (`-preset`).
+inline constexpr Choice kQsvPresets[] = {
+    {"veryslow", "Very Slow  (Best)"},
+    {"slower", "Slower"},
+    {"slow", "Slow  (Default)"},
+    {"medium", "Medium"},
+    {"fast", "Fast"},
+    {"faster", "Faster"},
+    {"veryfast", "Very Fast  (Fastest)"},
+};
+
+/// Intel QSV rate control modes.
+inline constexpr Choice kQsvRcs[] = {
+    {"icq", "ICQ  (Global Quality)"},
+    {"cqp", "CQP  (Constant QP)"},
+    {"vbr", "VBR  (Target Bitrate)"},
+};
+
+/// Intel QSV B-frame count (`-bf`, "" = encoder default).
+inline constexpr Choice kQsvBFrames[] = {
+    {"", "Auto"},
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2"},
+    {"3", "3"},
+    {"4", "4"},
+};
+
+/// Software x265 speed/quality presets (`-preset`).
+inline constexpr Choice kX265Presets[] = {
+    {"ultrafast", "Ultrafast"},
+    {"superfast", "Superfast"},
+    {"veryfast", "Very Fast"},
+    {"faster", "Faster"},
+    {"fast", "Fast"},
+    {"medium", "Medium  (Default)"},
+    {"slow", "Slow"},
+    {"slower", "Slower"},
+    {"veryslow", "Very Slow"},
+    {"placebo", "Placebo"},
+};
+
+/// Software x265 tuning (`-tune`).
+inline constexpr Choice kX265Tunes[] = {
+    {"", "Default (None)"},
+    {"grain", "Grain"},
+    {"animation", "Animation"},
+    {"psnr", "PSNR"},
+    {"ssim", "SSIM"},
+    {"fastdecode", "Fast Decode"},
+    {"zerolatency", "Zero Latency"},
+};
+
+/// Software x265 rate control modes.
+inline constexpr Choice kX265Rcs[] = {
+    {"crf", "CRF  (Constant Quality)"},
+    {"cqp", "CQP  (Constant QP)"},
+    {"vbr", "VBR  (Target Bitrate)"},
+};
+
+/// Software x265 adaptive quantization mode (`aq-mode`).
+inline constexpr Choice kX265AqModes[] = {
+    {"", "Auto (Default)"},
+    {"0", "0  (Off)"},
+    {"1", "1  (Variance)"},
+    {"2", "2  (Auto-variance)"},
+    {"3", "3  (Dark-scene bias)"},
+    {"4", "4  (Auto-variance + edge)"},
+};
+
+/// Software x265 B-frame count (`-bf`).
+inline constexpr Choice kX265BFrames[] = {
+    {"", "Auto (4)"},
+    {"0", "0  (Off)"},
+    {"2", "2"},
+    {"4", "4"},
+    {"6", "6"},
+    {"8", "8"},
+};
+
 /// Colour themes of the window itself.
 inline constexpr Choice kThemes[] = {{"dark", "Dark"}, {"light", "Light"}};
 
@@ -337,6 +417,38 @@ struct GuiSettings {
     int amfGop = 0;                           ///< -g (0 = auto, 1..300)
     std::string amfBFrames;                   ///< kAmfBFrames (-bf)
     std::string amfExtra;                     ///< Extra OPENOSV_AMF_EXTRA flags appended last.
+
+    // ---- Intel QSV structured tuning (defaults match FfmpegPipe.cpp built-ins) ------------
+    std::string qsvPreset = "slow";           ///< kQsvPresets (-preset)
+    std::string qsvRc = "icq";                ///< kQsvRcs (icq/cqp/vbr)
+    int qsvBitrateMbps = 0;                   ///< -b:v <N>M (0 = auto, 1..500; VBR)
+    int qsvMaxrateMbps = 0;                   ///< -maxrate <N>M (0 = auto, 1..500; VBR)
+    int qsvBufsizeMbps = 0;                   ///< -bufsize <N>M (0 = auto, 1..500; VBR)
+    std::string qsvExtbrc;                    ///< kTriState (-extbrc 1|0)
+    int qsvLookahead = 0;                     ///< -look_ahead_depth (0 = off, 1..100; requires extbrc=1)
+    std::string qsvMbbrc;                     ///< kTriState (-mbbrc 1|0)
+    std::string qsvRdo;                       ///< kTriState (-rdo 1|0)
+    std::string qsvLowPower;                  ///< kTriState (-low_power 1|0)
+    int qsvGop = 0;                           ///< -g (0 = auto, 1..300)
+    std::string qsvBFrames;                   ///< kQsvBFrames (-bf)
+    int qsvAsyncDepth = 0;                    ///< -async_depth (0 = auto/4, 1..16)
+    std::string qsvExtra;                     ///< Extra OPENOSV_QSV_EXTRA flags appended last.
+
+    // ---- Software x265 structured tuning (defaults match FfmpegPipe.cpp built-ins) --------
+    std::string x265Preset = "medium";        ///< kX265Presets (-preset)
+    std::string x265Tune;                     ///< kX265Tunes (-tune)
+    std::string x265Rc = "crf";               ///< kX265Rcs (crf/cqp/vbr)
+    int x265BitrateMbps = 0;                  ///< -b:v <N>M (0 = auto, 1..500; VBR)
+    int x265MaxrateMbps = 0;                  ///< -maxrate <N>M (0 = auto, 1..500; VBV cap)
+    int x265BufsizeMbps = 0;                  ///< -bufsize <N>M (0 = auto, 1..500; VBV cap)
+    std::string x265AqMode;                   ///< kX265AqModes (aq-mode)
+    double x265AqStrength = 1.0;              ///< aq-strength (0.0..3.0; 1.0 = default)
+    std::string x265Sao;                      ///< kTriState (sao=1|0)
+    std::string x265StrongIntra;              ///< kTriState (strong-intra-smoothing=1|0)
+    int x265Gop = 0;                          ///< -g (0 = auto, 1..300)
+    std::string x265BFrames;                  ///< kX265BFrames (-bf)
+    std::string x265Params;                   ///< Extra colon-separated -x265-params merged with HDR VUI.
+    std::string x265Extra;                    ///< Extra OPENOSV_X265_EXTRA flags appended last.
 
     // ---- destination ------------------------------------------------------------------------
     std::string outputFolder;  ///< UTF-8; empty = next to each clip.

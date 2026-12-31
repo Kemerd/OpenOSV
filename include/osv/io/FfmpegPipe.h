@@ -66,8 +66,9 @@ struct FfmpegPipeOptions {
 /// `options.audioSource` is set, is that file, seeked to
 /// `options.audioStartSeconds` and its first audio stream copied.
 /// Optional codec-specific environment overrides (`OPENOSV_NVENC_EXTRA`,
-/// `OPENOSV_AMF_EXTRA`, and Windows `OPENOSV_AMF_ADAPTER`) are parsed into
-/// verbatim argv tokens without shell expansion.
+/// `OPENOSV_AMF_EXTRA`, `OPENOSV_QSV_EXTRA`, `OPENOSV_X265_EXTRA`, and
+/// Windows `OPENOSV_AMF_ADAPTER`) are parsed into verbatim argv tokens
+/// without shell expansion.
 ///
 /// @param options  The pipe's options (size, rate, codec knobs, audio).
 /// @param codec    The encoder to name after -c:v (options.codec or its fallback).

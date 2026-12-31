@@ -410,7 +410,7 @@ bool toggleSwitch(const char* id, bool* value, bool enabled) {
     return changed;
 }
 
-bool toggleRow(const char* label, bool* value, bool enabled) {
+bool toggleRow(const char* label, bool* value, bool enabled, const char* tip) {
     if (!label || !value) {
         return false;
     }
@@ -425,6 +425,10 @@ bool toggleRow(const char* label, bool* value, bool enabled) {
     ImGui::BeginDisabled(!enabled);
     const bool clicked = ImGui::InvisibleButton(label, ImVec2(std::max(avail, switchW), h));
     ImGui::EndDisabled();
+    const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+    if (tip && *tip) {
+        tooltip(tip);
+    }
     bool changed = false;
     if (clicked && enabled) {
         *value = !*value;
@@ -437,8 +441,13 @@ bool toggleRow(const char* label, bool* value, bool enabled) {
     const ImVec2 textSize = ImGui::CalcTextSize(label, end);
     const std::string shown = ellipsize(std::string_view(label, static_cast<std::size_t>(end - label)),
                                         std::max(0.0f, avail - switchW - px(12.0f)), false);
-    dl->AddText(ImVec2(pos.x, std::round(pos.y + (h - textSize.y) * 0.5f)), style::u32(enabled ? p.text : p.text3),
-                shown.c_str());
+    const ImVec2 textPos(pos.x, std::round(pos.y + (h - textSize.y) * 0.5f));
+    dl->AddText(textPos, style::u32(enabled ? p.text : p.text3), shown.c_str());
+    if (tip && *tip && hovered) {
+        const ImVec2 shownSz = ImGui::CalcTextSize(shown.c_str());
+        const float uy = textPos.y + shownSz.y + px(1.0f);
+        dl->AddLine(ImVec2(textPos.x, uy), ImVec2(textPos.x + shownSz.x, uy), style::u32(p.text3, 0.65f), 1.0f);
+    }
     drawSwitch(dl, ImVec2(pos.x + std::max(avail, switchW) - switchW, pos.y + (h - switchH) * 0.5f), switchW, switchH,
                t, enabled);
     return changed;
@@ -530,7 +539,8 @@ bool slider(const char* id, float* value, float min, float max, float resetTo, f
     return changed;
 }
 
-bool segmented(const char* id, const char* const* labels, int count, int* index, float width, bool enabled) {
+bool segmented(const char* id, const char* const* labels, int count, int* index, float width, bool enabled,
+               const char* tip) {
     if (!id || !labels || !index || count <= 0 || width <= 0.0f) {
         return false;
     }
@@ -566,6 +576,9 @@ bool segmented(const char* id, const char* const* labels, int count, int* index,
             changed = true;
         }
         const bool hovered = ImGui::IsItemHovered();
+        if (tip && *tip) {
+            tooltip(tip);
+        }
         ImGui::EndDisabled();
         ImGui::PopID();
 
@@ -584,7 +597,8 @@ bool segmented(const char* id, const char* const* labels, int count, int* index,
     return changed;
 }
 
-bool segmentedChoice(const char* id, std::span<const Choice> choices, std::string& token, float width, bool enabled) {
+bool segmentedChoice(const char* id, std::span<const Choice> choices, std::string& token, float width, bool enabled,
+                     const char* tip) {
     if (choices.empty()) {
         return false;
     }
@@ -594,7 +608,7 @@ bool segmentedChoice(const char* id, std::span<const Choice> choices, std::strin
         labels.push_back(c.label);
     }
     int index = std::max(0, choiceIndex(choices, token));
-    if (segmented(id, labels.data(), static_cast<int>(labels.size()), &index, width, enabled)) {
+    if (segmented(id, labels.data(), static_cast<int>(labels.size()), &index, width, enabled, tip)) {
         token = choices[static_cast<std::size_t>(index)].token;
         return true;
     }
@@ -760,14 +774,29 @@ void endCard() {
     ImGui::PopStyleColor(2);
 }
 
-float rowLabel(const char* label, bool enabled) {
+float rowLabel(const char* label, bool enabled, const char* tip) {
     const style::Palette& p = pal();
     const float avail = ImGui::GetContentRegionAvail().x;
+    const auto attachTip = [&](const char* shownText) {
+        if (!tip || !*tip) {
+            return;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const ImVec2 rMin = ImGui::GetItemRectMin();
+            const ImVec2 rMax = ImGui::GetItemRectMax();
+            const float textW = std::min(rMax.x - rMin.x, ImGui::CalcTextSize(shownText).x);
+            const float uy = rMax.y + px(1.0f);
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(rMin.x, uy), ImVec2(rMin.x + textW, uy),
+                                                style::u32(p.text3, 0.65f), 1.0f);
+        }
+        tooltip(tip);
+    };
     // Narrow card: the label sits above its control.
     if (avail < px(300.0f)) {
         ImGui::PushStyleColor(ImGuiCol_Text, enabled ? p.text2 : p.text3);
         ImGui::TextUnformatted(label);
         ImGui::PopStyleColor();
+        attachTip(label);
         return avail;
     }
     const float labelW = std::clamp(avail * 0.40f, px(110.0f), px(180.0f));
@@ -777,6 +806,7 @@ float rowLabel(const char* label, bool enabled) {
     const std::string shown = ellipsize(label, labelW - px(8.0f), false);
     ImGui::TextUnformatted(shown.c_str());
     ImGui::PopStyleColor();
+    attachTip(shown.c_str());
     ImGui::SameLine(startX + labelW);
     return avail - labelW;
 }
@@ -858,8 +888,12 @@ std::string ellipsize(std::string_view text, float maxWidth, bool middle) {
 }
 
 void tooltip(const char* text) {
-    if (text && *text && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", text);
+    if (text && *text && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(px(340.0f));
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
     }
 }
 
