@@ -31,6 +31,7 @@
 // in step.  `osvtool extract --frame` addresses the recorded samples.
 
 #include "Commands.h"
+#include "DirectNvencWriter.h"
 #include "Pipeline.h"
 
 // The plug-ins' clip engine and its (SDK-free) layer, compiled into osvtool
@@ -97,6 +98,9 @@
 namespace osvtool {
 
 using namespace osv;
+using osv::tool::DirectNvencOptions;
+using osv::tool::DirectNvencSurface;
+using osv::tool::DirectNvencWriter;
 
 namespace {
 
@@ -631,7 +635,8 @@ public:
     /// Starts the writer thread.  kExitOk, or the exit code after the
     /// message was printed.
     int open(const RenderOptions& o, int w, int h, double fps, color::OutputTransfer transfer, float pqPeakNits,
-             bool multi, double audioStartSeconds, bool preferP010 = false) {
+             bool multi, double audioStartSeconds, bool preferP010 = false, int directCudaDevice = -1,
+             int fpsNum = 0, int fpsDen = 0) {
         m_out = o.out;
         m_multi = multi;
         m_p010Pipe = false;
@@ -655,38 +660,71 @@ public:
                 std::fprintf(stderr, "error: video output needs --color pq|hlg|709\n");
                 return kExitUsage;
             }
-            io::FfmpegPipeOptions fo;
-            fo.ffmpegExe = pathFromUtf8(o.ffmpeg);
-            fo.width = static_cast<std::uint32_t>(w);
-            fo.height = static_cast<std::uint32_t>(h);
-            fo.fps = fps;
-            fo.codec = o.codec;
-            fo.encoderGpu = o.encoderGpu;
-            fo.crf = o.crf;
-            if (preferP010 && (w & 1) == 0 && (h & 1) == 0 && !p010DisabledByEnv()) {
-                fo.inputPixFmt = "p010le";
-                m_p010Pipe = true;
-            }
-            fo.transfer = transfer == color::OutputTransfer::HLG      ? io::PipeTransfer::HLG
-                          : transfer == color::OutputTransfer::Rec709 ? io::PipeTransfer::Rec709
-                                                                      : io::PipeTransfer::PQ;
-            if (!o.noAudio) {
-                fo.audioSource = o.pipeline.input;
-                // The sound of the first rendered frame, not of 0:00.  A value
-                // that is not a time is the pipe's to refuse (it logs and
-                // copies from the start); a real one is worth a line here.
-                fo.audioStartSeconds = audioStartSeconds;
-                if (std::isfinite(audioStartSeconds) && audioStartSeconds > 0.0) {
-                    log::info("audio: copied from {:.6f} s of the source, the moment of the first rendered frame",
-                              audioStartSeconds);
+            const io::PipeTransfer pipeTransfer = transfer == color::OutputTransfer::HLG      ? io::PipeTransfer::HLG
+                                                  : transfer == color::OutputTransfer::Rec709 ? io::PipeTransfer::Rec709
+                                                                                              : io::PipeTransfer::PQ;
+            // Try zero-copy CUDA VRAM -> in-process hevc_nvenc when rendering
+            // on CUDA with hevc_nvenc, even dimensions, and p010le enabled.
+            if (directCudaDevice >= 0 && o.codec == "hevc_nvenc" && preferP010 && (w & 1) == 0 && (h & 1) == 0 &&
+                !p010DisabledByEnv() && !DirectNvencWriter::disabledByEnv()) {
+                DirectNvencOptions dno;
+                dno.width = static_cast<std::uint32_t>(w);
+                dno.height = static_cast<std::uint32_t>(h);
+                dno.fps = fps;
+                dno.fpsNum = fpsNum;
+                dno.fpsDen = fpsDen;
+                dno.cudaDevice = directCudaDevice;
+                dno.encoderGpu = o.encoderGpu;
+                dno.crf = o.crf;
+                dno.transfer = pipeTransfer;
+                if (!o.noAudio) {
+                    dno.audioSource = o.pipeline.input;
+                    dno.audioStartSeconds = audioStartSeconds;
+                }
+                auto dn = DirectNvencWriter::open(dno, outPath);
+                if (dn.ok()) {
+                    m_directNvenc.emplace(std::move(dn).value());
+                    m_p010Pipe = true;
+                    if (!o.noAudio && std::isfinite(audioStartSeconds) && audioStartSeconds > 0.0) {
+                        log::info("audio: copied from {:.6f} s of the source, the moment of the first rendered frame",
+                                  audioStartSeconds);
+                    }
+                } else {
+                    log::info("direct NVENC unavailable ({}); falling back to FFmpeg pipe", dn.error().message);
                 }
             }
-            auto pw = io::FfmpegPipeWriter::open(fo, outPath);
-            if (!pw.ok()) {
-                std::fprintf(stderr, "error: %s\n", log::safe(pw.error().toString()).c_str());
-                return kExitRuntime;
+            if (!m_directNvenc) {
+                io::FfmpegPipeOptions fo;
+                fo.ffmpegExe = pathFromUtf8(o.ffmpeg);
+                fo.width = static_cast<std::uint32_t>(w);
+                fo.height = static_cast<std::uint32_t>(h);
+                fo.fps = fps;
+                fo.codec = o.codec;
+                fo.encoderGpu = o.encoderGpu;
+                fo.crf = o.crf;
+                if (preferP010 && (w & 1) == 0 && (h & 1) == 0 && !p010DisabledByEnv()) {
+                    fo.inputPixFmt = "p010le";
+                    m_p010Pipe = true;
+                }
+                fo.transfer = pipeTransfer;
+                if (!o.noAudio) {
+                    fo.audioSource = o.pipeline.input;
+                    // The sound of the first rendered frame, not of 0:00.  A value
+                    // that is not a time is the pipe's to refuse (it logs and
+                    // copies from the start); a real one is worth a line here.
+                    fo.audioStartSeconds = audioStartSeconds;
+                    if (std::isfinite(audioStartSeconds) && audioStartSeconds > 0.0) {
+                        log::info("audio: copied from {:.6f} s of the source, the moment of the first rendered frame",
+                                  audioStartSeconds);
+                    }
+                }
+                auto pw = io::FfmpegPipeWriter::open(fo, outPath);
+                if (!pw.ok()) {
+                    std::fprintf(stderr, "error: %s\n", log::safe(pw.error().toString()).c_str());
+                    return kExitRuntime;
+                }
+                m_pipe.emplace(std::move(pw).value());
             }
-            m_pipe.emplace(std::move(pw).value());
         }
         // 360 metadata: only a standard equirect is a 360 video a player can
         // map as it is.  The polar layout puts the lens axes at the poles
@@ -719,17 +757,46 @@ public:
                 m_tag.includeAlpha = true;
             }
         }
-        // Give rgb48le video pipes a 4-frame buffer (still < half the RAM of 3 float RGBA frames).
-        m_queue.setCapacity(toVideo ? 4u : 3u);
-        m_writer = std::thread([this] { writerLoop(); });
+        // Give p010le video pipes an 8-frame buffer (one full stitch bucket,
+        // ~708 MB at 8K — still < half the RAM of 4 rgb48le or 3 float frames)
+        // so the encoder never starves across bucket boundaries.
+        // Direct NVENC manages its own async CUDA surface queue and worker.
+        if (!m_directNvenc) {
+            m_queue.setCapacity(m_p010Pipe ? 8u : (toVideo ? 4u : 3u));
+            m_writer = std::thread([this] { writerLoop(); });
+        }
         return kExitOk;
     }
 
-    /// True when writing to an ffmpeg video pipe (rather than image stills).
-    [[nodiscard]] bool isVideo() const noexcept { return m_pipe.has_value(); }
+    /// True when writing to a video encoder (pipe or direct NVENC).
+    [[nodiscard]] bool isVideo() const noexcept { return m_pipe.has_value() || m_directNvenc.has_value(); }
+
+    /// True when writing via zero-copy CUDA VRAM -> in-process hevc_nvenc.
+    [[nodiscard]] bool isDirectNvenc() const noexcept { return m_directNvenc.has_value(); }
 
     /// True when the video pipe was opened expecting GPU-packed 10-bit p010le frames.
-    [[nodiscard]] bool isP010() const noexcept { return m_pipe.has_value() && m_p010Pipe; }
+    [[nodiscard]] bool isP010() const noexcept { return (m_pipe.has_value() || m_directNvenc.has_value()) && m_p010Pipe; }
+
+    [[nodiscard]] Result<DirectNvencSurface> acquireDirectNvencSurface() {
+        if (!m_directNvenc) {
+            return Error{ErrorCode::InvalidArgument, "direct NVENC sink not active"};
+        }
+        return m_directNvenc->acquireSurface();
+    }
+
+    [[nodiscard]] Result<DirectNvencSurface> cloneDirectNvencSurface(const DirectNvencSurface& src) {
+        if (!m_directNvenc) {
+            return Error{ErrorCode::InvalidArgument, "direct NVENC sink not active"};
+        }
+        return m_directNvenc->cloneSurfaceRef(src);
+    }
+
+    [[nodiscard]] Status submitDirectNvencSurface(DirectNvencSurface surf) {
+        if (!m_directNvenc) {
+            return failStatus(ErrorCode::InvalidArgument, "direct NVENC sink not active");
+        }
+        return m_directNvenc->submitSurface(std::move(surf));
+    }
 
     /// Take a recycled float RGBA image buffer (zero allocation after warm-up).
     [[nodiscard]] render::ImageRGBAf acquireImage() {
@@ -770,7 +837,7 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(m_poolMutex);
-        if (m_freeRgb48.size() < 5u) {
+        if (m_freeRgb48.size() < (m_p010Pipe ? 9u : 5u)) {
             m_freeRgb48.push_back(std::move(buf));
         }
     }
@@ -803,7 +870,9 @@ public:
     }
 
     /// True once the writer has failed; the render loop stops feeding it.
-    [[nodiscard]] bool failed() const noexcept { return m_failed.load(); }
+    [[nodiscard]] bool failed() const noexcept {
+        return m_failed.load() || (m_directNvenc && m_directNvenc->failed());
+    }
 
     /// Drain the queue, stop the writer and close the pipe, then tag a
     /// finished equirect video as 360 video.  Returns `exitCode`, or
@@ -814,7 +883,15 @@ public:
             std::fprintf(stderr, "error: writer: %s\n", log::safe(m_error).c_str());
             exitCode = kExitRuntime;
         }
-        const bool hadPipe = m_pipe.has_value();
+        const bool hadVideo = m_pipe.has_value() || m_directNvenc.has_value();
+        if (m_directNvenc) {
+            Status st = m_directNvenc->close();
+            if (!st.ok()) {
+                std::fprintf(stderr, "error: %s\n", log::safe(st.error().toString()).c_str());
+                exitCode = kExitRuntime;
+            }
+            m_directNvenc.reset();
+        }
         if (m_pipe) {
             Status st = m_pipe->close();
             if (!st.ok()) {
@@ -826,7 +903,7 @@ public:
         // ---- 360 metadata, once ffmpeg has written the whole file ------------
         // Only a render that succeeded is tagged.  The rewrite goes through a
         // temporary file, so a failure leaves the finished video untouched.
-        if (hadPipe && m_spherical && exitCode == kExitOk) {
+        if (hadVideo && m_spherical && exitCode == kExitOk) {
             const Result<io::SphericalInjectReport> tagged = io::injectSphericalMetadata(pathFromUtf8(m_out));
             if (!tagged.ok()) {
                 std::fprintf(stderr,
@@ -893,6 +970,7 @@ private:
     io::ImageTag m_tag;
     io::ImageFormat m_imageFormat = io::ImageFormat::Png16;
     std::optional<io::FfmpegPipeWriter> m_pipe;
+    std::optional<DirectNvencWriter> m_directNvenc;
     FrameQueue m_queue{3};
     std::mutex m_poolMutex;
     std::vector<render::ImageRGBAf> m_freeImages;
@@ -2132,12 +2210,20 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     const double audioStart =
         audioStartSecondsFor(first, clip->rateNumerator(), clip->rateDenominator(), clip->fps());
     bool preferP010 = false;
+    int directCudaDevice = -1;
     {
         std::lock_guard<std::mutex> lock(clip->lock());
         preferP010 = clip->rendererSupportsP010();
     }
+#if defined(OSV_HAVE_CUDA)
+    if (preferP010 && clip->rendererName() == "cuda") {
+        directCudaDevice = render::CudaRenderer::preferredDeviceIndex();
+    }
+#endif
     if (const int sinkOpened = sink.open(o, geometry.width, geometry.height, clip->fps(), transfer,
-                                         color::hdrPeakNitsOf(frameColor), multi, audioStart, preferP010);
+                                         color::hdrPeakNitsOf(frameColor), multi, audioStart, preferP010,
+                                         directCudaDevice, static_cast<int>(clip->rateNumerator()),
+                                         static_cast<int>(clip->rateDenominator()));
         sinkOpened != kExitOk) {
         return sinkOpened;
     }
@@ -2215,11 +2301,33 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                   parkedFinal ? "final" : "NOT final", pass1Final, last - first + 1);
     }
 
-    // Fast video path: render directly to GPU-packed 10-bit p010le (halving
-    // DMA/pipe traffic and bypassing ffmpeg CPU swscale) or rgb48le when the
-    // active renderer supports it (e.g. AMD HIP).
+    // Fast video path: zero-copy CUDA VRAM -> in-process hevc_nvenc when
+    // active, else GPU-packed 10-bit p010le or rgb48le through the FFmpeg pipe.
+    const bool useDirectNvenc = sink.isDirectNvenc();
     const bool useP010Path = sink.isP010();
-    bool usePackedPath = sink.isVideo();
+    bool usePackedPath = sink.isVideo() && !useDirectNvenc;
+    const auto renderOneDirectCuda = [&](std::uint32_t f, pr::RenderPurpose purpose, const DirectNvencSurface& surf,
+                                         bool& final, bool& supported,
+                                         std::optional<std::uint32_t> prefetchNextSample) -> bool {
+        const std::uint32_t sample = clip->ownSourceFrameFor(f);
+        std::lock_guard<std::mutex> lock(clip->lock());
+        pr::ImporterInstance::CudaP010Target target{surf.y, surf.yPitchBytes, surf.uv, surf.uvPitchBytes};
+        auto rendered = clip->renderFrameToCudaP010(sample, geometry, false, purpose, target, -1, prefetchNextSample);
+        if (!rendered.ok()) {
+            if (sample == f) {
+                std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(rendered.error().toString()).c_str());
+            } else {
+                std::fprintf(stderr, "error: frame %u (sample %u): %s\n", f, sample,
+                             log::safe(rendered.error().toString()).c_str());
+            }
+            return false;
+        }
+        supported = rendered.value();
+        if (supported) {
+            final = clip->lastRenderExact();
+        }
+        return true;
+    };
     const auto renderOnePacked = [&](std::uint32_t f, pr::RenderPurpose purpose, render::Rgb48Buffer& outPacked,
                                      bool& final, bool& supported,
                                      std::optional<std::uint32_t> prefetchNextSample) -> bool {
@@ -2260,6 +2368,8 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     double totalPushMs = 0.0;
     std::optional<std::vector<std::uint8_t>> heldRgb48;
     std::uint32_t heldRgb48Sample = 0;
+    DirectNvencSurface heldDirect;
+    std::uint32_t heldDirectSample = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t f = first; f <= last && !sink.failed() && exitCode == kExitOk; ++f) {
         bool final = false;
@@ -2269,11 +2379,82 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         const bool nextHolds = !clip->ownTimeline().identity() && f < last && clip->ownSourceFrameFor(f + 1u) == sample;
 
         const auto tRenderStart = std::chrono::steady_clock::now();
+        bool wroteDirect = false;
         bool wroteRgb48 = false;
+        DirectNvencSurface directSurf;
         render::Rgb48Buffer rgb48;
         render::ImageRGBAf frame;
 
-        if (usePackedPath) {
+        if (useDirectNvenc) {
+            if (heldDirect.valid() && heldDirectSample == sample && !playbackCheck) {
+                auto cloned = sink.cloneDirectNvencSurface(heldDirect);
+                if (!cloned.ok()) {
+                    std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(cloned.error().toString()).c_str());
+                    exitCode = kExitRuntime;
+                    break;
+                }
+                directSurf = std::move(cloned).value();
+                final = true;
+                ++finalAtOnce;
+                wroteDirect = true;
+                if (!nextHolds) {
+                    heldDirect.reset();
+                }
+            } else {
+                heldDirect.reset();
+                auto acquired = sink.acquireDirectNvencSurface();
+                if (!acquired.ok()) {
+                    std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(acquired.error().toString()).c_str());
+                    exitCode = kExitRuntime;
+                    break;
+                }
+                directSurf = std::move(acquired).value();
+                std::optional<std::uint32_t> nextPrefetch;
+                if (f < last && !playbackCheck) {
+                    const std::uint32_t nextSample = clip->ownSourceFrameFor(f + 1u);
+                    if (nextSample != sample) {
+                        nextPrefetch = nextSample;
+                    }
+                }
+                bool supported = false;
+                if (!renderOneDirectCuda(f, framePurpose, directSurf, final, supported, nextPrefetch) || !supported) {
+                    directSurf.reset();
+                    exitCode = kExitRuntime;
+                    break;
+                }
+                wroteDirect = true;
+                if (playbackCheck && !final) {
+                    const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
+                    while (!final && std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        if (!renderOneDirectCuda(f, purpose, directSurf, final, supported, std::nullopt) ||
+                            !supported) {
+                            directSurf.reset();
+                            exitCode = kExitRuntime;
+                            break;
+                        }
+                    }
+                    if (exitCode != kExitOk) {
+                        break;
+                    }
+                    finalAfterWait += final ? 1u : 0u;
+                    neverFinal += final ? 0u : 1u;
+                    if (!final) {
+                        log::warn("playback check: frame {} never became final within {} s", f, kFinalWait.count());
+                    }
+                } else {
+                    finalAtOnce += final ? 1u : 0u;
+                    neverFinal += (!final && (interactivePass || playOnce)) ? 1u : 0u;
+                }
+                if (nextHolds && final && !playbackCheck) {
+                    auto heldClone = sink.cloneDirectNvencSurface(directSurf);
+                    if (heldClone.ok()) {
+                        heldDirect = std::move(heldClone).value();
+                        heldDirectSample = sample;
+                    }
+                }
+            }
+        } else if (usePackedPath) {
             if (heldRgb48 && heldRgb48Sample == sample && !playbackCheck) {
                 rgb48 = sink.acquireRgb48();
                 rgb48.resizeHost(heldRgb48->size());
@@ -2335,7 +2516,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
             }
         }
 
-        if (!wroteRgb48) {
+        if (!wroteDirect && !wroteRgb48) {
             frame = sink.acquireImage();
             if (!renderOne(f, framePurpose, &frame, final)) {
                 sink.recycleImage(std::move(frame));
@@ -2369,7 +2550,14 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         }
 
         const auto tPushStart = std::chrono::steady_clock::now();
-        if (wroteRgb48) {
+        if (wroteDirect) {
+            const Status submitted = sink.submitDirectNvencSurface(std::move(directSurf));
+            if (!submitted.ok()) {
+                std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(submitted.error().toString()).c_str());
+                exitCode = kExitRuntime;
+                break;
+            }
+        } else if (wroteRgb48) {
             if (useP010Path) {
                 sink.pushP010(f, std::move(rgb48));
             } else {
@@ -2390,13 +2578,15 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                          sec > 0 ? done / sec : 0.0, clip->rendererName().c_str());
         }
     }
+    heldDirect.reset();
     if (renderedCount > 1u && exitCode == kExitOk) {
         const double wallSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         log::info("render timing: {} frames in {:.2f} s ({:.2f} fps) | avg render {:.1f} ms, sink-wait {:.1f} ms ({}{})",
                   renderedCount, wallSec, wallSec > 0.0 ? static_cast<double>(renderedCount) / wallSec : 0.0,
                   totalRenderMs / static_cast<double>(renderedCount), totalPushMs / static_cast<double>(renderedCount),
                   clip->rendererName(),
-                  usePackedPath ? (useP010Path ? " p010le GPU path" : " rgb48le GPU path") : "");
+                  useDirectNvenc ? " direct NVENC p010le GPU path"
+                                 : (usePackedPath ? (useP010Path ? " p010le GPU path" : " rgb48le GPU path") : ""));
     }
     if (playbackCheck || interactivePass || playOnce) {
         log::info("{}: {} of {} frames final at once, {} after waiting for the background measurements, {} not "

@@ -75,6 +75,13 @@ public:
     /// This is the entry point the Premiere effect will use.
     Result<void*> renderToDevice(const RenderJob& job, std::size_t* pitchBytes);
 
+    /// Single-pass GPU stitch directly into caller-owned CUDA device p010le
+    /// planes (e.g. an FFmpeg AV_PIX_FMT_CUDA NVENC surface) with zero D2H copy.
+    /// Synchronises the renderer stream before returning so the planes are
+    /// immediately readable on any stream in the same CUDA context.
+    Status renderToDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes, std::uint16_t* dstUV,
+                              std::size_t uvPitchBytes);
+
     /// CUDA device ordinal this renderer runs on.
     [[nodiscard]] int deviceIndex() const noexcept;
 

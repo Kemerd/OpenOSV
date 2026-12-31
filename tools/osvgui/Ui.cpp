@@ -548,6 +548,10 @@ void App::pollToolchain() {
             m_settings.nvencTemporalAq = false;
             appendLog("NVENC: disabled Temporal AQ (unsupported on this GPU for HEVC).", kLogNote);
         }
+        if (!ec.nvencSplitEncode && !m_settings.nvencSplitEncode.empty()) {
+            m_settings.nvencSplitEncode.clear();
+            appendLog("NVENC: reset Split-frame encode to Auto (unsupported by this FFmpeg/driver).", kLogNote);
+        }
     }
     if (ec.probedQsv) {
         if (!ec.qsvLowPower && m_settings.qsvLowPower == "true") {
@@ -2148,12 +2152,14 @@ void App::drawEncodingCard(float) {
             const bool allowUhq = !ec.probedNvenc || ec.nvencTuneUhq;
             const bool allowBf = !ec.probedNvenc || ec.nvencBFrames;
             const bool allowTaq = !ec.probedNvenc || ec.nvencTemporalAq;
+            const bool allowSplit = !ec.probedNvenc || ec.nvencSplitEncode;
 
             if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
                 s.nvencPreset = "p7";
                 s.nvencTune = "hq";
                 s.nvencRc = "vbr";
                 s.nvencMultipass = "fullres";
+                s.nvencSplitEncode.clear();
                 s.nvencLookahead = 32;
                 s.nvencSpatialAq = true;
                 s.nvencAqStrength = 8;
@@ -2210,6 +2216,14 @@ void App::drawEncodingCard(float) {
                      "- Final 8K 360 / archival exports: Full-res (2-pass).\n"
                      "- Balanced speed and quality: Quarter-res (2-pass).\n"
                      "- Fastest draft encodes: Disabled (1-pass).");
+            if (allowSplit) {
+                comboRow("Split-frame encode", "##nvencSplitEncode", kNvencSplitEncodeModes, s.nvencSplitEncode, on,
+                         "Splits each 4K/8K frame horizontally across multiple hardware NVENC engines simultaneously (-split_encode_mode).\n\n"
+                         "Recommendations:\n"
+                         "- Dual/Triple-NVENC GPUs (RTX 4070 Ti / 4080 / 4090 / 5070 Ti / 5080 / 5090): Forced (All NVENCs) — unlocks ~60%+ faster 8K p7 / fullres encodes because Auto leaves extra NVENC engines idle on p7 fullres.\n"
+                         "- Single-NVENC GPUs (RTX 30xx, 4060, 4070, 5070): Auto.\n"
+                         "- Troubleshooting or strict single-tile compatibility: Disabled.");
+            }
             {
                 const float lw = ui::rowLabel(
                     "Lookahead", on,
@@ -2298,6 +2312,7 @@ void App::drawEncodingCard(float) {
                 if (!ec.nvencTuneUhq) addHidden("Tune UHQ");
                 if (!ec.nvencBFrames) addHidden("B-frames");
                 if (!ec.nvencTemporalAq) addHidden("Temporal AQ");
+                if (!ec.nvencSplitEncode) addHidden("Split-frame encode");
                 if (hidden.empty()) {
                     ui::caption("All 10-bit NVENC features supported on this GPU.");
                 } else {

@@ -100,11 +100,13 @@ __global__ void osvReframeRgb48Kernel(const __grid_constant__ OsvRenderParams pa
 
 /// Single-pass stitch + 10-bit 4:2:0 P010LE pack kernel (identical math and
 /// 2 KB shared-memory 2x2 chroma box average as osvHipReframeP010Kernel).
+/// Supports both tightly packed buffers and strided NVENC AV_PIX_FMT_CUDA planes.
 __global__ void osvReframeP010Kernel(const __grid_constant__ OsvRenderParams params,
                                      const __grid_constant__ OsvPlanePair planes, int bt2020,
                                      const float* __restrict__ seam, const float* __restrict__ warp,
                                      const float* __restrict__ blendSeam, const float* __restrict__ photo,
-                                     const float* __restrict__ seamLow, std::uint16_t* __restrict__ outP010) {
+                                     const float* __restrict__ seamLow, std::uint16_t* __restrict__ outY, int yPitchU16,
+                                     std::uint16_t* __restrict__ outUV, int uvPitchU16) {
     const int tx = static_cast<int>(threadIdx.x);
     const int ty = static_cast<int>(threadIdx.y);
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -130,7 +132,7 @@ __global__ void osvReframeP010Kernel(const __grid_constant__ OsvRenderParams par
         const float yVal = kr * r + kg * g + kb * b;
         cb = (b - yVal) * invCbDen;
         cr = (r - yVal) * invCrDen;
-        outP010[static_cast<size_t>(y) * static_cast<size_t>(params.outW) + static_cast<size_t>(x)] = packP010Y(yVal);
+        outY[static_cast<size_t>(y) * static_cast<size_t>(yPitchU16) + static_cast<size_t>(x)] = packP010Y(yVal);
     }
     sCb[ty][tx] = cb;
     sCr[ty][tx] = cr;
@@ -139,12 +141,10 @@ __global__ void osvReframeP010Kernel(const __grid_constant__ OsvRenderParams par
     if (inBounds && ((tx | ty) & 1) == 0) {
         const float cbAvg = 0.25f * (sCb[ty][tx] + sCb[ty][tx + 1] + sCb[ty + 1][tx] + sCb[ty + 1][tx + 1]);
         const float crAvg = 0.25f * (sCr[ty][tx] + sCr[ty][tx + 1] + sCr[ty + 1][tx] + sCr[ty + 1][tx + 1]);
-        std::uint16_t* outUV = outP010 + static_cast<size_t>(params.outW) * static_cast<size_t>(params.outH);
-        const size_t uvPairIdx =
-            static_cast<size_t>(y >> 1) * static_cast<size_t>(params.outW >> 1) + static_cast<size_t>(x >> 1);
+        std::uint16_t* uvRow = outUV + static_cast<size_t>(y >> 1) * static_cast<size_t>(uvPitchU16);
         const std::uint32_t packedUv = static_cast<std::uint32_t>(packP010Chroma(cbAvg)) |
                                        (static_cast<std::uint32_t>(packP010Chroma(crAvg)) << 16u);
-        reinterpret_cast<std::uint32_t*>(outUV)[uvPairIdx] = packedUv;
+        reinterpret_cast<std::uint32_t*>(uvRow)[static_cast<size_t>(x >> 1)] = packedUv;
     }
 }
 
@@ -228,15 +228,17 @@ cudaError_t osvCudaLaunchReframeRgb48(const OsvRenderParams& params, const OsvPl
 
 cudaError_t osvCudaLaunchReframeP010(const OsvRenderParams& params, const OsvPlanePair& planes, int bt2020,
                                      const float* seam, const float* warp, const float* blendSeam, const float* photo,
-                                     const float* seamLow, std::uint16_t* outP010, cudaStream_t stream) {
-    if (!outP010 || params.outW <= 0 || params.outH <= 0 || (params.outW & 1) != 0 || (params.outH & 1) != 0) {
+                                     const float* seamLow, std::uint16_t* outY, int yPitchU16, std::uint16_t* outUV,
+                                     int uvPitchU16, cudaStream_t stream) {
+    if (!outY || !outUV || params.outW <= 0 || params.outH <= 0 || (params.outW & 1) != 0 || (params.outH & 1) != 0 ||
+        yPitchU16 < params.outW || uvPitchU16 < params.outW || (uvPitchU16 & 1) != 0) {
         return cudaErrorInvalidValue;
     }
     const dim3 block(16, 16);
     const dim3 grid((static_cast<unsigned>(params.outW) + block.x - 1) / block.x,
                     (static_cast<unsigned>(params.outH) + block.y - 1) / block.y);
     osvReframeP010Kernel<<<grid, block, 0, stream>>>(params, planes, bt2020, seam, warp, blendSeam, photo, seamLow,
-                                                     outP010);
+                                                     outY, yPitchU16, outUV, uvPitchU16);
     return cudaGetLastError();
 }
 

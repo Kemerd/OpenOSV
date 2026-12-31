@@ -35,10 +35,13 @@ cudaError_t osvCudaLaunchReframeRgb48(const OsvRenderParams& params, const OsvPl
 
 /// Launch the single-pass stitch + 10-bit 4:2:0 P010LE pack kernel on `stream`.
 /// `bt2020 != 0` uses ITU-R BT.2020 NCL coefficients (HDR10/HLG); `bt2020 == 0`
-/// uses ITU-R BT.709 (Rec.709 SDR).  Requires even outW and outH.
+/// uses ITU-R BT.709 (Rec.709 SDR).  Writes Y into `outY` (row stride
+/// `yPitchU16` uint16s) and interleaved UV into `outUV` (row stride
+/// `uvPitchU16` uint16s, must be even).  Requires even outW and outH.
 cudaError_t osvCudaLaunchReframeP010(const OsvRenderParams& params, const OsvPlanePair& planes, int bt2020,
                                      const float* seam, const float* warp, const float* blendSeam, const float* photo,
-                                     const float* seamLow, std::uint16_t* outP010, cudaStream_t stream);
+                                     const float* seamLow, std::uint16_t* outY, int yPitchU16, std::uint16_t* outUV,
+                                     int uvPitchU16, cudaStream_t stream);
 
 /// [WP-SEAMTOOLS] Build the seam smoothing's two-lens low band from DEVICE
 /// planes, asynchronously on `stream`: decimate into `dst`, then the two

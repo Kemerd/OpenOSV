@@ -55,6 +55,7 @@ target_include_directories(osvtool PRIVATE "${_osvtool_importer}")
 target_compile_definitions(osvtool PRIVATE OSV_CLIP_ENGINE_WITHOUT_PREMIERE=1)
 if(TARGET osv_ffmpeg)
   target_link_libraries(osvtool PRIVATE osv_ffmpeg)  # the clip engine decodes its own audio track
+  target_compile_definitions(osvtool PRIVATE OSV_HAVE_FFMPEG=1)
 endif()
 if(WIN32 AND OSV_ENABLE_CUDA)
   # The clip engine drives NVDEC through the CUDA DRIVER API.  nvcuda.dll

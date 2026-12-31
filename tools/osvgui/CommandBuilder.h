@@ -60,9 +60,10 @@ struct EncoderCaps {
     bool amfBFrames = true;      ///< -bf 2 accepted on hevc_amf
 
     bool probedNvenc = false;
-    bool nvencTuneUhq = true;     ///< -tune uhq accepted (Ada / Blackwell, RTX 40/50)
-    bool nvencBFrames = true;     ///< -bf 2 + -b_ref_mode middle accepted (Turing+, RTX 20+)
-    bool nvencTemporalAq = true;  ///< -temporal-aq 1 accepted on HEVC
+    bool nvencTuneUhq = true;      ///< -tune uhq accepted (Ada / Blackwell, RTX 40/50)
+    bool nvencBFrames = true;      ///< -bf 2 + -b_ref_mode middle accepted (Turing+, RTX 20+)
+    bool nvencTemporalAq = true;   ///< -temporal-aq 1 accepted on HEVC
+    bool nvencSplitEncode = true;  ///< -split_encode_mode forced accepted (FFmpeg 7.1+ / NVENC SDK 12+)
 
     bool probedQsv = false;
     bool qsvLowPower = true;         ///< -low_power 1 accepted on 10-bit hevc_qsv

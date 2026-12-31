@@ -516,13 +516,14 @@ void ImporterInstance::parallaxWorkerLoop() noexcept {
         // the same as with a pool (solveMeshJob), so a bucket measured here
         // renders exactly as one an Exact request measured.
         const MeshJobResult result = solveMeshJob(job, nullptr);
+        // Store BEFORE clearing m_parallaxBusyBucket so an Exact frame waiting
+        // on m_parallaxDoneCv is guaranteed to see the stored BucketMesh.
+        (void)storeMeshResult(job, result, job.sourceFrame, job.sourceFrame, true);
         {
             std::lock_guard<std::mutex> lock(m_parallaxMutex);
             m_parallaxBusyBucket.reset();
         }
-        // Stored (or discarded, when the settings changed meanwhile) and
-        // logged by the one function the Exact path stores with too.
-        (void)storeMeshResult(job, result, job.sourceFrame, job.sourceFrame, true);
+        m_parallaxDoneCv.notify_all();
     }
 }
 
@@ -533,6 +534,7 @@ void ImporterInstance::stopParallaxWorker() noexcept {
         m_parallaxPending.reset();
     }
     m_parallaxCv.notify_all();
+    m_parallaxDoneCv.notify_all();
     // Joining is safe with m_mutex held because the worker never takes it.
     // It may wait for one in-flight measurement to finish: the flow solver
     // has no cancellation point, and abandoning the thread instead would
@@ -2834,9 +2836,24 @@ ImporterInstance::BucketCorrection ImporterInstance::bucketCorrectionLocked(std:
         look();
 
         if (!entry.final && now) {
-            // ---- Exact: measure now, prior first ----------------------------------------
-            measureMeshNowLocked(bucket, index, pair, wantSeam, pool);
-            look();
+            // If sequential lookahead (or Interactive playback) already has this
+            // exact bucket solving on m_parallaxWorker, wait for it to land
+            // rather than duplicating the entire flow + mesh solve.
+            if (queued) {
+                std::unique_lock<std::mutex> lock(m_parallaxMutex);
+                m_parallaxDoneCv.wait(lock, [&] {
+                    return m_parallaxStop ||
+                           !((m_parallaxBusyBucket && *m_parallaxBusyBucket == bucket) ||
+                             (m_parallaxPending && m_parallaxPending->bucket == bucket));
+                });
+                lock.unlock();
+                look();
+            }
+            if (!entry.final) {
+                // ---- Exact: measure now, prior first ----------------------------------------
+                measureMeshNowLocked(bucket, index, pair, wantSeam, pool);
+                look();
+            }
         } else if (!entry.final && how == AnchorMeasure::IfFree && !queued) {
             // ---- Interactive, own bucket: from a free anchor, in the background ----------
             // Worth it unless the anchor's own field is in and the prior is
@@ -4740,6 +4757,7 @@ bool ImporterInstance::rendererSupportsP010() {
     if (!lease.ok() || !lease.value().renderer) {
         return false;
     }
+    m_rendererName = lease.value().backend;
     return lease.value().renderer->supportsP010();
 }
 
@@ -4786,7 +4804,8 @@ Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const Outpu
         ensureCudaAnalyses();
         if (m_gpuFrameState != GpuFrameState::Disabled) {
             auto served = renderPackedOnCudaNvdec(index, geometry, draft, purpose, outRgb48, transfer, false,
-                                                  renderer.renderer.get(), *renderer.pool, renderer.backend);
+                                                  renderer.renderer.get(), *renderer.pool, renderer.backend,
+                                                  prefetchNextSample);
             if (served.ok() && served.value()) {
                 m_gpuFrameFailures = 0;
                 return true;
@@ -4906,7 +4925,8 @@ Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const Output
         ensureCudaAnalyses();
         if (m_gpuFrameState != GpuFrameState::Disabled) {
             auto served = renderPackedOnCudaNvdec(index, geometry, draft, purpose, outP010, transfer, true,
-                                                  renderer.renderer.get(), *renderer.pool, renderer.backend);
+                                                  renderer.renderer.get(), *renderer.pool, renderer.backend,
+                                                  prefetchNextSample);
             if (served.ok() && served.value()) {
                 m_gpuFrameFailures = 0;
                 return true;
@@ -4975,10 +4995,216 @@ Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const Output
     return true;
 }
 
+Result<bool> ImporterInstance::renderFrameToCudaP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                     RenderPurpose purpose, const CudaP010Target& target,
+                                                     int outputTransfer,
+                                                     std::optional<std::uint32_t> prefetchNextSample) {
+#if defined(OSV_HAVE_CUDA)
+    if (!m_parsed) {
+        return Error{ErrorCode::InvalidArgument, "renderFrameToCudaP010 before the clip was opened"};
+    }
+    if (!geometry.valid() || !target.y || !target.uv) {
+        return Error{ErrorCode::InvalidArgument, "renderFrameToCudaP010 with invalid geometry or target"};
+    }
+    if ((geometry.width & 1) != 0 || (geometry.height & 1) != 0) {
+        return false;
+    }
+    if (index >= m_frameCount) {
+        return Error{ErrorCode::InvalidArgument, "frame index " + std::to_string(index) + " beyond the clip"};
+    }
+    if (outputTransfer > OSV_TRANSFER_PASSTHROUGH) {
+        return Error{ErrorCode::InvalidArgument,
+                     "renderFrameToCudaP010: unknown output transfer " + std::to_string(outputTransfer)};
+    }
+    if (!m_colorBuilt) {
+        rebuildColor();
+    }
+    const int transfer = (outputTransfer >= 0 && outputTransfer != m_color.transfer) ? outputTransfer : -1;
+    if (!m_stabBuilt) {
+        rebuildStabilization();
+    }
+
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
+    if (!lease.ok()) {
+        return lease.error();
+    }
+    HostContext::RendererLease renderer = std::move(lease).value();
+    if (!renderer.renderer || !renderer.pool || renderer.backend != "cuda") {
+        return false;
+    }
+    auto* cuda = dynamic_cast<render::CudaRenderer*>(renderer.renderer.get());
+    if (!cuda) {
+        return false;
+    }
+    m_rendererName = renderer.backend;
+    ensureCudaAnalyses();
+
+    using StageClock = std::chrono::steady_clock;
+    const auto stageMs = [](StageClock::time_point a, StageClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    // ---- 1. Try zero-copy NVDEC -> CUDA VRAM -> device p010le ----------------
+    const bool allowNvdec = m_gpuFrameState != GpuFrameState::Disabled &&
+                            (!m_hwDecodeOverride.has_value() || *m_hwDecodeOverride == video::HwAccel::Auto ||
+                             *m_hwDecodeOverride == video::HwAccel::Cuda);
+    if (allowNvdec) {
+        if (m_gpuFrameState == GpuFrameState::Untried) {
+            if (importerGpuDecodeDisabledByEnvironment()) {
+                m_gpuFrameState = GpuFrameState::Disabled;
+            } else if (m_hwDecodeFailed) {
+                m_gpuFrameState = GpuFrameState::Disabled;
+            }
+        }
+        if (m_gpuFrameState != GpuFrameState::Disabled) {
+            if (!m_gpuReadback || m_gpuReadback->device() != cuda->deviceIndex()) {
+                auto readback = GpuReadback::acquire(cuda->deviceIndex());
+                if (readback.ok()) {
+                    m_gpuReadback = std::move(readback).value();
+                } else {
+                    m_gpuFrameState = GpuFrameState::Disabled;
+                }
+            }
+        }
+        if (m_gpuFrameState != GpuFrameState::Disabled && m_gpuReadback) {
+            CudaContextScope scope(m_gpuReadback->context());
+            if (scope.ok()) {
+                auto decoder = m_gpuDecoders.find(m_gpuReadback->context());
+                if (decoder == m_gpuDecoders.end() || !decoder->second) {
+                    video::GpuDecoderOptions options;
+                    options.cuContext = nullptr;
+                    options.cudaDevice = cuda->deviceIndex();
+                    const auto t0 = StageClock::now();
+                    bool warm = false;
+                    auto opened = takeOrOpenGpuDecoder(options, m_gpuReadback->context(), warm);
+                    const double ms = stageMs(t0, StageClock::now());
+                    if (!opened.ok() || !opened.value() || opened.value()->cuContext() != m_gpuReadback->context()) {
+                        m_gpuFrameState = GpuFrameState::Disabled;
+                    } else {
+                        const video::GpuDecoderStats stats = opened.value()->stats();
+                        if (!warm) {
+                            PluginLog::info("video: '{}' direct NVENC frames now decode on NVDEC into VRAM and "
+                                            "stitch in place (decoder opened in {:.0f} ms, frame cache {} x {:.1f} MiB)",
+                                            m_path.filename().string(), ms, stats.capacitySlots,
+                                            static_cast<double>(stats.slotBytes) / (1024.0 * 1024.0));
+                        }
+                        m_gpuFrameContext = m_gpuReadback->context();
+                        decoder = m_gpuDecoders.insert_or_assign(m_gpuFrameContext, std::move(opened).value()).first;
+                    }
+                }
+                if (m_gpuFrameState != GpuFrameState::Disabled && decoder != m_gpuDecoders.end() && decoder->second) {
+                    const StageClock::time_point tDecode = StageClock::now();
+                    auto acquired = decoder->second->acquire(index);
+                    if (acquired.ok() && acquired.value().valid() && acquired.value().pair().onDevice() &&
+                        acquired.value().pair().device[0].deviceIndex == cuda->deviceIndex()) {
+                        video::GpuFrameLease frame = std::move(acquired).value();
+                        const StageClock::time_point tJob = StageClock::now();
+
+                        AnalysisOutcome analyses;
+                        const ScopedPointer<video::GpuClipDecoder> analysisDecoder(m_analysisGpuDecoder,
+                                                                                   decoder->second.get());
+                        auto built = buildEquirectJob(index, frame.pair(), geometry, draft, purpose, *renderer.pool,
+                                                      analyses, transfer);
+                        if (!built.ok()) {
+                            frame.release();
+                            return built.error();
+                        }
+                        render::RenderJob job = std::move(built).value();
+                        const StageClock::time_point tRender = StageClock::now();
+                        m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
+                        Status rendered = okStatus();
+                        {
+                            std::lock_guard<std::mutex> outputLock(cudaRendererOutputMutex());
+                            rendered = cuda->renderToDeviceP010(job, target.y, target.yPitchBytes, target.uv,
+                                                                target.uvPitchBytes);
+                        }
+                        job = render::RenderJob{};
+                        frame.release();
+                        if (!rendered.ok()) {
+                            return rendered.error();
+                        }
+                        if (purpose == RenderPurpose::Exact && !draft && prefetchNextSample.has_value() &&
+                            *prefetchNextSample > index) {
+                            prefetchNextBucketMeshLocked(index, decoder->second.get(), *renderer.pool);
+                        }
+                        const StageClock::time_point tEnd = StageClock::now();
+                        m_gpuFrameFailures = 0;
+                        m_gpuFrameState = GpuFrameState::Active;
+                        m_lastFramePath.store(static_cast<int>(FramePath::Gpu), std::memory_order_relaxed);
+                        m_lastRenderExact = analyses.exact;
+                        PluginLog::debug("frame-cost path=cuda-nvdec-direct-p010 frame={} size={}x{} total={:.2f} "
+                                         "decode={:.2f} job={:.2f} render={:.2f}",
+                                         index, geometry.width, geometry.height, stageMs(tDecode, tEnd),
+                                         stageMs(tDecode, tJob), stageMs(tJob, tRender), stageMs(tRender, tEnd));
+                        return true;
+                    }
+                    ++m_gpuFrameFailures;
+                    if (m_gpuFrameFailures >= 3) {
+                        m_gpuFrameState = GpuFrameState::Disabled;
+                        if (m_gpuFrameContext) {
+                            m_gpuDecoders.erase(m_gpuFrameContext);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 2. Fallback: host decode + pinned upload -> device p010le ----------
+    Status readerStatus = ensureReader();
+    if (!readerStatus.ok()) {
+        return readerStatus.error();
+    }
+    const StageClock::time_point tDecode = StageClock::now();
+    auto pair = readPair(index);
+    if (!pair.ok()) {
+        return pair.error();
+    }
+    const StageClock::time_point tJob = StageClock::now();
+    AnalysisOutcome analyses;
+    auto job = buildEquirectJob(index, pair.value(), geometry, draft, purpose, *renderer.pool, analyses, transfer);
+    if (!job.ok()) {
+        return job.error();
+    }
+    const StageClock::time_point tRender = StageClock::now();
+    if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
+        startDecodePrefetchLocked(*prefetchNextSample);
+    }
+    m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
+    Status rendered = okStatus();
+    {
+        std::lock_guard<std::mutex> outputLock(cudaRendererOutputMutex());
+        rendered = cuda->renderToDeviceP010(job.value(), target.y, target.yPitchBytes, target.uv, target.uvPitchBytes);
+    }
+    if (!rendered.ok()) {
+        return rendered.error();
+    }
+    const StageClock::time_point tEnd = StageClock::now();
+    m_lastRenderExact = analyses.exact;
+    PluginLog::debug("frame-cost path=cuda-direct-p010 frame={} size={}x{} total={:.2f} decode={:.2f} job={:.2f} "
+                     "render={:.2f}",
+                     index, geometry.width, geometry.height, stageMs(tDecode, tEnd), stageMs(tDecode, tJob),
+                     stageMs(tJob, tRender), stageMs(tRender, tEnd));
+    return true;
+#else
+    (void)index;
+    (void)geometry;
+    (void)draft;
+    (void)purpose;
+    (void)target;
+    (void)outputTransfer;
+    (void)prefetchNextSample;
+    return false;
+#endif
+}
+
 Result<bool> ImporterInstance::renderPackedOnCudaNvdec(std::uint32_t index, const OutputGeometry& geometry, bool draft,
                                                        RenderPurpose purpose, render::Rgb48Buffer& outBuf,
                                                        int transfer, bool p010, render::IRenderer* renderer,
-                                                       ThreadPool& pool, std::string_view backend) {
+                                                       ThreadPool& pool, std::string_view backend,
+                                                       std::optional<std::uint32_t> prefetchNextSample) {
 #if defined(OSV_HAVE_CUDA)
     const auto disable = [this](const std::string& reason) {
         m_gpuFrameState = GpuFrameState::Disabled;
@@ -5085,6 +5311,9 @@ Result<bool> ImporterInstance::renderPackedOnCudaNvdec(std::uint32_t index, cons
     if (!rendered.ok()) {
         return rendered.error();
     }
+    if (purpose == RenderPurpose::Exact && !draft && prefetchNextSample.has_value() && *prefetchNextSample > index) {
+        prefetchNextBucketMeshLocked(index, decoder->second.get(), pool);
+    }
     const StageClock::time_point tEnd = StageClock::now();
     m_gpuFrameState = GpuFrameState::Active;
     m_lastFramePath.store(static_cast<int>(FramePath::Gpu), std::memory_order_relaxed);
@@ -5105,8 +5334,69 @@ Result<bool> ImporterInstance::renderPackedOnCudaNvdec(std::uint32_t index, cons
     (void)renderer;
     (void)pool;
     (void)backend;
+    (void)prefetchNextSample;
     m_gpuFrameState = GpuFrameState::Disabled;
     return false;
+#endif
+}
+
+void ImporterInstance::prefetchNextBucketMeshLocked(std::uint32_t currentIndex, video::GpuClipDecoder* decoder,
+                                                    ThreadPool& pool) {
+#if defined(OSV_HAVE_CUDA)
+    // Once the current bucket's temporal prior has settled and GpuClipDecoder's
+    // background decode-ahead worker has already placed the next bucket's
+    // anchor in the VRAM cache, prepare its ParallaxJob from cache (zero seek,
+    // zero decode) and dispatch solveMeshJob to m_parallaxWorker.
+    if (!decoder || !m_prefs.parallaxEnabled()) {
+        return;
+    }
+    if (steadyUseLocked(RenderPurpose::Exact) != SteadyUse::PerBucket) {
+        return;
+    }
+    const std::uint32_t currentBucket = render::parallaxBucket(currentIndex);
+    const std::uint32_t nextBucket = currentBucket + 1u;
+    const std::uint64_t nextAnchor64 = static_cast<std::uint64_t>(nextBucket) * render::kParallaxBucketFrames;
+    if (nextAnchor64 >= m_frameCount) {
+        return;
+    }
+    const std::uint32_t nextAnchor = static_cast<std::uint32_t>(nextAnchor64);
+
+    // Ensure the current bucket's temporal prior is settled and the next
+    // bucket is not already solved or in flight.
+    {
+        std::lock_guard<std::mutex> lock(m_parallaxMutex);
+        const auto curIt = m_meshes.find(currentBucket);
+        if (curIt == m_meshes.end() || !curIt->second.measured) {
+            return;
+        }
+        if (const auto nextIt = m_meshes.find(nextBucket); nextIt != m_meshes.end() && nextIt->second.final) {
+            return;
+        }
+        if ((m_parallaxBusyBucket && *m_parallaxBusyBucket == nextBucket) ||
+            (m_parallaxPending && m_parallaxPending->bucket == nextBucket)) {
+            return;
+        }
+    }
+
+    // Non-blocking cache peek: NEVER forces a forward jump / GOP re-seek.
+    std::optional<video::GpuFrameLease> cached = decoder->tryAcquireCached(nextAnchor);
+    if (!cached.has_value() || !cached->valid() || !cached->pair().onDevice()) {
+        return;
+    }
+    video::GpuFrameLease nextFrame = std::move(*cached);
+    const bool wantSeam = m_prefs.seamSearch != 0;
+    const SeamTableEntry* table = wantSeam ? anchoredSeamTableLocked(nextBucket, nextFrame.pair(), pool) : nullptr;
+    auto job = prepareMeshJobLocked(nextBucket, nextFrame.pair(), table != nullptr ? &table->shiftDeg : nullptr,
+                                    /*standIn=*/false, pool);
+    nextFrame.release();
+    if (!job.ok() || !job.value().finalizes) {
+        return;
+    }
+    queueParallaxJobLocked(std::move(job).value());
+#else
+    (void)currentIndex;
+    (void)decoder;
+    (void)pool;
 #endif
 }
 

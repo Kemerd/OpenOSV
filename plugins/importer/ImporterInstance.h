@@ -526,6 +526,24 @@ public:
                                                int outputTransfer = -1,
                                                std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
 
+    /// Caller-owned CUDA device p010le planes (e.g. an FFmpeg AV_PIX_FMT_CUDA
+    /// NVENC surface) for zero-copy VRAM-to-NVENC export.
+    struct CudaP010Target {
+        std::uint16_t* y = nullptr;
+        std::size_t yPitchBytes = 0;
+        std::uint16_t* uv = nullptr;
+        std::size_t uvPitchBytes = 0;
+    };
+
+    /// Zero-copy NVDEC -> CUDA VRAM stitch directly into caller-owned CUDA
+    /// device p010le planes (no D2H readback).  Returns true when rendered on
+    /// CUDA, false if the active renderer is not CUDA or dimensions are odd.
+    /// Caller holds lock().
+    [[nodiscard]] Result<bool> renderFrameToCudaP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                     RenderPurpose purpose, const CudaP010Target& target,
+                                                     int outputTransfer = -1,
+                                                     std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
+
     /// Backend that served the last renderFrame() ("cpu", "cuda", "opencl";
     /// empty before the first frame).
     [[nodiscard]] std::string rendererName() const;
@@ -1371,6 +1389,7 @@ private:
 
     mutable std::mutex m_parallaxMutex;
     std::condition_variable m_parallaxCv;
+    std::condition_variable m_parallaxDoneCv;
     std::thread m_parallaxWorker;  ///< Started lazily; joined by stopParallaxWorker().
     /// The next job.  A single slot, LATEST WINS: while scrubbing only the
     /// frame the user stopped on matters, so a newer request replaces an
@@ -1594,7 +1613,14 @@ private:
     [[nodiscard]] Result<bool> renderPackedOnCudaNvdec(std::uint32_t index, const OutputGeometry& geometry, bool draft,
                                                        RenderPurpose purpose, render::Rgb48Buffer& outBuf,
                                                        int transfer, bool p010, render::IRenderer* renderer,
-                                                       ThreadPool& pool, std::string_view backend);
+                                                       ThreadPool& pool, std::string_view backend,
+                                                       std::optional<std::uint32_t> prefetchNextSample);
+
+    /// Kick off the next bucket's mesh solve asynchronously on m_parallaxWorker
+    /// once the current bucket's temporal prior has settled, hiding ~65-75 ms
+    /// of bucket-boundary latency behind the remaining 7 frames of this bucket.
+    /// Caller holds m_mutex.
+    void prefetchNextBucketMeshLocked(std::uint32_t currentIndex, video::GpuClipDecoder* decoder, ThreadPool& pool);
 
     /// [WP-V-GPU] Count one failure of renderFrameToDevice()'s NVDEC path -
     /// three in a row move the clip to host decoding (renderFrameToHost()'s

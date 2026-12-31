@@ -456,11 +456,42 @@ struct CudaRenderer::Impl {
         OSV_TRY(outPacked.ensure(totalBytes));
 
         const int bt2020 = (job.params.color.transfer == OSV_TRANSFER_REC709) ? 0 : 1;
+        auto* outY = static_cast<std::uint16_t*>(outPacked.ptr);
+        auto* outUV = outY + static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH);
         const cudaError_t err = osvCudaLaunchReframeP010(job.params, prep.pair, bt2020, prep.seamPtr, prep.warpPtr,
-                                                         prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
-                                                         static_cast<std::uint16_t*>(outPacked.ptr), stream);
+                                                         prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr, outY,
+                                                         job.params.outW, outUV, job.params.outW, stream);
         if (err != cudaSuccess) {
             return failStatus(ErrorCode::Gpu, cudaMessage("p010 kernel launch", err));
+        }
+        return okStatus();
+    }
+
+    Status launchDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes, std::uint16_t* dstUV,
+                            std::size_t uvPitchBytes) {
+        if (!dstY || !dstUV) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 output planes must be non-null");
+        }
+        if ((job.params.outW & 1) != 0 || (job.params.outH & 1) != 0) {
+            return failStatus(ErrorCode::InvalidArgument, "p010 output requires even width and height");
+        }
+        if ((yPitchBytes & 1u) != 0u || (uvPitchBytes & 3u) != 0u) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 plane pitch alignment invalid");
+        }
+        const int yPitchU16 = static_cast<int>(yPitchBytes / sizeof(std::uint16_t));
+        const int uvPitchU16 = static_cast<int>(uvPitchBytes / sizeof(std::uint16_t));
+        if (yPitchU16 < job.params.outW || uvPitchU16 < job.params.outW) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 plane pitch smaller than frame width");
+        }
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const int bt2020 = (job.params.color.transfer == OSV_TRANSFER_REC709) ? 0 : 1;
+        const cudaError_t err = osvCudaLaunchReframeP010(job.params, prep.pair, bt2020, prep.seamPtr, prep.warpPtr,
+                                                         prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr, dstY,
+                                                         yPitchU16, dstUV, uvPitchU16, stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage("device p010 kernel launch", err));
         }
         return okStatus();
     }
@@ -761,6 +792,17 @@ Status CudaRenderer::renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) 
     const std::size_t totalBytes =
         static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 3u;
     return m_impl->readbackPacked(totalBytes, outP010, "p010");
+}
+
+Status CudaRenderer::renderToDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes,
+                                        std::uint16_t* dstUV, std::size_t uvPitchBytes) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    OSV_TRY(m_impl->launchDeviceP010(job, dstY, yPitchBytes, dstUV, uvPitchBytes));
+    const cudaError_t err = cudaStreamSynchronize(m_impl->stream);
+    if (err != cudaSuccess) {
+        return failStatus(ErrorCode::Gpu, cudaMessage("device p010 kernel execution", err));
+    }
+    return okStatus();
 }
 
 // -----------------------------------------------------------------------------

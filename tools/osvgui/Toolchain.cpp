@@ -227,12 +227,14 @@ void probeNvencCapabilities(const fs::path& ffmpeg, const GuiSettings& settings,
     ec.nvencTuneUhq = runBoolProbe({"-preset", "p7", "-tune", "uhq"});
     ec.nvencBFrames = runBoolProbe({"-preset", "p5", "-bf", "2", "-b_ref_mode", "middle"});
     ec.nvencTemporalAq = runBoolProbe({"-preset", "p5", "-temporal-aq", "1"});
+    ec.nvencSplitEncode = runBoolProbe({"-preset", "p5", "-split_encode_mode", "forced"});
 
     std::string gpuTag = !gpu.empty() ? (" (GPU " + gpu + ")") : std::string();
     r.notes.push_back(std::string("NVENC 10-bit capabilities") + gpuTag +
                       ": Tune UHQ=" + (ec.nvencTuneUhq ? "yes" : "no") +
                       ", B-frames=" + (ec.nvencBFrames ? "yes" : "no") +
-                      ", Temporal AQ=" + (ec.nvencTemporalAq ? "yes" : "no"));
+                      ", Temporal AQ=" + (ec.nvencTemporalAq ? "yes" : "no") +
+                      ", Split-frame=" + (ec.nvencSplitEncode ? "yes" : "no"));
 }
 
 /// Probe 10-bit hevc_qsv feature support on the active Intel GPU / DXGI adapter.

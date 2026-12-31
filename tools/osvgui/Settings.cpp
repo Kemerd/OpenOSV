@@ -226,6 +226,7 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kNvencTunes, s.nvencTune, "hq");
         keepChoice(kNvencRcs, s.nvencRc, "vbr");
         keepChoice(kNvencMultipasses, s.nvencMultipass, "fullres");
+        keepChoice(kNvencSplitEncodeModes, s.nvencSplitEncode, "");
         keepChoice(kNvencBFrames, s.nvencBFrames, "2");
         keepChoice(kNvencBRefModes, s.nvencBRefMode, "");
         keepChoice(kNvencGpus, s.nvencGpu, "");
@@ -354,6 +355,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         encoding["nvencTune"] = s.nvencTune;
         encoding["nvencRc"] = s.nvencRc;
         encoding["nvencMultipass"] = s.nvencMultipass;
+        encoding["nvencSplitEncode"] = s.nvencSplitEncode;
         encoding["nvencLookahead"] = s.nvencLookahead;
         encoding["nvencSpatialAq"] = s.nvencSpatialAq;
         encoding["nvencAqStrength"] = s.nvencAqStrength;
@@ -492,6 +494,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readString(*e, "nvencTune", out.nvencTune);
             readString(*e, "nvencRc", out.nvencRc);
             readString(*e, "nvencMultipass", out.nvencMultipass);
+            readString(*e, "nvencSplitEncode", out.nvencSplitEncode);
             readInt(*e, "nvencLookahead", out.nvencLookahead);
             readBool(*e, "nvencSpatialAq", out.nvencSpatialAq);
             readInt(*e, "nvencAqStrength", out.nvencAqStrength);

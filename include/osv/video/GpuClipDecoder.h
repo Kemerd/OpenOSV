@@ -329,6 +329,11 @@ public:
     /// leases and retry), Internal (the decoder is shutting down).
     [[nodiscard]] Result<GpuFrameLease> acquire(std::uint32_t frameIndex);
 
+    /// Non-blocking cache peek: pin and return `frameIndex` ONLY if it is
+    /// already decoded in the VRAM cache.  Never decodes, never seeks, and
+    /// does not disturb the sequential decode-ahead window.
+    [[nodiscard]] std::optional<GpuFrameLease> tryAcquireCached(std::uint32_t frameIndex);
+
     /// True when `frameIndex` is in the cache right now.  Pure query: it does
     /// not count as an access (no LRU touch, no sequential detection).
     [[nodiscard]] bool isCached(std::uint32_t frameIndex) const noexcept;

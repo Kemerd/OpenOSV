@@ -180,6 +180,15 @@ inline constexpr Choice kNvencMultipasses[] = {
     {"disabled", "Disabled (1-pass)"},
 };
 
+/// NVIDIA NVENC split-frame encoding (`-split_encode_mode`, multi-NVENC GPUs).
+inline constexpr Choice kNvencSplitEncodeModes[] = {
+    {"", "Auto (Driver default)"},
+    {"forced", "Forced (All NVENCs)"},
+    {"2", "2 strips (Dual NVENC)"},
+    {"3", "3 strips (Triple NVENC)"},
+    {"disabled", "Disabled (Single NVENC)"},
+};
+
 /// NVIDIA NVENC B-frame reference mode (`-b_ref_mode`).
 inline constexpr Choice kNvencBRefModes[] = {
     {"", "Auto"},
@@ -391,6 +400,7 @@ struct GuiSettings {
     std::string nvencTune = "hq";             ///< kNvencTunes
     std::string nvencRc = "vbr";              ///< kNvencRcs
     std::string nvencMultipass = "fullres";   ///< kNvencMultipasses
+    std::string nvencSplitEncode;             ///< kNvencSplitEncodeModes (-split_encode_mode)
     int nvencLookahead = 32;                  ///< -rc-lookahead (0..32)
     bool nvencSpatialAq = true;               ///< -spatial-aq (0/1)
     int nvencAqStrength = 8;                  ///< -aq-strength (1..15)

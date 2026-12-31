@@ -439,6 +439,9 @@ EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
         if (settings.nvencMultipass != "fullres") {
             appendFlag(extra, "-multipass", settings.nvencMultipass);
         }
+        if (!settings.nvencSplitEncode.empty() && (!ec.probedNvenc || ec.nvencSplitEncode)) {
+            appendFlag(extra, "-split_encode_mode", settings.nvencSplitEncode);
+        }
         if (settings.nvencLookahead != 32) {
             appendFlag(extra, "-rc-lookahead", std::to_string(settings.nvencLookahead));
         }

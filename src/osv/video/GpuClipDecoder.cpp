@@ -1826,6 +1826,40 @@ Result<GpuFrameLease> GpuClipDecoder::acquire(std::uint32_t frameIndex) {
     }
 }
 
+std::optional<GpuFrameLease> GpuClipDecoder::tryAcquireCached(std::uint32_t frameIndex) {
+    try {
+        if (!m_impl || !m_impl->store) {
+            return std::nullopt;
+        }
+        Impl& impl = *m_impl;
+        detail::GpuFrameStore& s = *impl.store;
+        if (frameIndex >= impl.frameCount) {
+            return std::nullopt;
+        }
+        auto pin = std::make_shared<detail::GpuSlotPin>();
+        std::unique_lock<std::mutex> lock(s.mutex);
+        if (impl.stopping) {
+            return std::nullopt;
+        }
+        const std::int32_t cached = s.frameToSlot[frameIndex];
+        if (cached < 0) {
+            return std::nullopt;
+        }
+        detail::GpuSlot& slot = s.slots[static_cast<std::size_t>(cached)];
+        ++slot.pins;
+        pin->store = impl.store;
+        pin->slot = static_cast<std::uint32_t>(cached);
+        lock.unlock();
+        auto lease = impl.makeLease(std::move(pin), frameIndex, LeaseSource::CacheHit);
+        if (!lease.ok()) {
+            return std::nullopt;
+        }
+        return std::move(lease).value();
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 Result<GpuFrameLease> GpuClipDecoder::acquireExact(std::uint32_t frameIndex, std::uint32_t requested) {
     try {
         if (!m_impl || !m_impl->store) {
@@ -2267,6 +2301,8 @@ Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesyst
 Result<GpuFrameLease> GpuClipDecoder::acquire(std::uint32_t /*frameIndex*/) {
     return Error{ErrorCode::Unsupported, "this build of OpenOSV has no CUDA support"};
 }
+
+std::optional<GpuFrameLease> GpuClipDecoder::tryAcquireCached(std::uint32_t /*frameIndex*/) { return std::nullopt; }
 
 bool GpuClipDecoder::isCached(std::uint32_t /*frameIndex*/) const noexcept { return false; }
 std::uint32_t GpuClipDecoder::dropCachedFrames() noexcept { return 0; }
