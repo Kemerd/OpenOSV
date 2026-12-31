@@ -26,6 +26,7 @@
 #include "OfxCuda.h"
 #include "OfxGpuView.h"
 #include "OfxHostImage.h"
+#include "OfxInteract.h"
 #include "OfxOpenCl.h"
 #include "OfxRender.h"
 
@@ -116,6 +117,17 @@ OfxStatus describe(OfxImageEffectHandle effect) noexcept {
     setInt(props, kOfxImageEffectPropTemporalClipAccess, 0);
     setInt(props, kOfxImageEffectPropSupportsMultipleClipDepths, 0);
     setInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0);
+
+    // Interactive viewer overlay (DJI Studio-style Pan/Tilt grab, Roll arcs,
+    // corner FOV/Zoom grips) for DaVinci Resolve and other OpenFX hosts.
+    // VEGAS Pro does not use OpenFX viewer interacts, so keep its descriptor
+    // untouched.
+    if (profile != HostProfile::Vegas) {
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV2,
+                   reinterpret_cast<void*>(&interact::mainEntryV2));
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV1,
+                   reinterpret_cast<void*>(&interact::mainEntryV1));
+    }
 
 #if defined(OSV_OFX_HAVE_CUDA)
     // OpenFX 1.5 CUDA render: the host may hand us device images and its own

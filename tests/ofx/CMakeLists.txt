@@ -57,6 +57,7 @@ add_executable(osv_ofx_tests
   OfxTestSupport.h
   test_ofx_module.cpp
   test_ofx_reframe.cpp
+  test_ofx_interact.cpp
   test_ofx_source.cpp
   test_ofx_bundle.cpp
   test_ofx_snapshot.cpp

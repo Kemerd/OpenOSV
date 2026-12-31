@@ -80,6 +80,8 @@ set(_osv_ofx_sources
   OfxGpuPipeline.cpp  # [WP-V-GPU] pools, upload, pack kernels, banded readback
   OfxGpuPipeline.h
   OfxHostImage.h
+  OfxInteract.cpp
+  OfxInteract.h
   OfxRender.cpp
   OfxRender.h
   OfxReframe.cpp
@@ -98,6 +100,7 @@ set(_osv_ofx_sources
   # ---- the camera, exactly the Premiere effect's ----
   "${_osv_ofx_reframe}/ReframeCpu.cpp"
   "${_osv_ofx_reframe}/ReframeEasing.cpp"
+  "${_osv_ofx_reframe}/ReframeUi.cpp"
   # The direct path's parameter builder (camera + the engine's stitch block
   # -> one reframe-mode block): the generator's GPU view is traced straight
   # from the fisheyes with it (OfxGpuView.cpp).  Host code only, no SDK.

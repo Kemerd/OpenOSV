@@ -33,6 +33,7 @@
 #include "OfxFileDialog.h"
 #include "OfxGpuView.h"
 #include "OfxHostImage.h"
+#include "OfxInteract.h"
 #include "OfxRender.h"
 #include "OfxSourceParams.h"
 
@@ -380,6 +381,15 @@ OfxStatus describe(OfxImageEffectHandle effect) noexcept {
     setInt(props, kOfxImageEffectPropSupportsTiles, 0);
     setInt(props, kOfxImageEffectPropTemporalClipAccess, 0);
     setInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0);
+
+    // Interactive viewer overlay (active when Output == Reframed view) for
+    // DaVinci Resolve and other OpenFX hosts.  VEGAS stays untouched.
+    if (profile != HostProfile::Vegas) {
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV2,
+                   reinterpret_cast<void*>(&interact::mainEntryV2));
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV1,
+                   reinterpret_cast<void*>(&interact::mainEntryV1));
+    }
 #if defined(OSV_OFX_HAVE_CUDA)
     // OpenFX 1.5 CUDA render on Resolve / Generic hosts: stitch/direct-view
     // directly into the host's CUDA VRAM buffer on the host's stream (zero

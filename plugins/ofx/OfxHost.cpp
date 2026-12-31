@@ -110,6 +110,8 @@ bool fetchSuites() noexcept {
     g_suites.param = static_cast<const OfxParameterSuiteV1*>(fetch(kOfxParameterSuite, 1));
     g_suites.effect = static_cast<const OfxImageEffectSuiteV1*>(fetch(kOfxImageEffectSuite, 1));
     g_suites.message = static_cast<const OfxMessageSuiteV1*>(fetch(kOfxMessageSuite, 1));
+    g_suites.interact = static_cast<const OfxInteractSuiteV1*>(fetch(kOfxInteractSuite, 1));
+    g_suites.draw = static_cast<const OfxDrawSuiteV1*>(fetch(kOfxDrawSuite, 1));
     if (!g_suites.prop || !g_suites.param || !g_suites.effect) {
         PluginLog::error("ofx: the host is missing a required suite (property {}, parameter {}, image effect {})",
                          g_suites.prop ? "ok" : "MISSING", g_suites.param ? "ok" : "MISSING",
@@ -128,6 +130,8 @@ void clearSuites() noexcept {
     g_suites.param = nullptr;
     g_suites.effect = nullptr;
     g_suites.message = nullptr;
+    g_suites.interact = nullptr;
+    g_suites.draw = nullptr;
 }
 
 const Suites& suites() noexcept { return g_suites; }
@@ -1123,6 +1127,25 @@ void renderScale(OfxPropertySetHandle inArgs, double& sx, double& sy) noexcept {
     }
     sx = s[0];
     sy = s[1];
+}
+
+OfxPropertySetHandle interactProps(OfxInteractHandle interact) noexcept {
+    const OfxInteractSuiteV1* is = g_suites.interact;
+    if (!is || !interact || !is->interactGetPropertySet) {
+        return nullptr;
+    }
+    OfxPropertySetHandle props = nullptr;
+    if (is->interactGetPropertySet(interact, &props) != kOfxStatOK) {
+        return nullptr;
+    }
+    return props;
+}
+
+void interactRedraw(OfxInteractHandle interact) noexcept {
+    const OfxInteractSuiteV1* is = g_suites.interact;
+    if (is && interact && is->interactRedraw) {
+        (void)is->interactRedraw(interact);
+    }
 }
 
 }  // namespace osv::ofx

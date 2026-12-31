@@ -49,8 +49,10 @@
 #pragma once
 
 #include "ofxCore.h"
+#include "ofxDrawSuite.h"
 #include "ofxGPURender.h"
 #include "ofxImageEffect.h"
+#include "ofxInteract.h"
 #include "ofxMessage.h"
 #include "ofxParam.h"
 #include "ofxProperty.h"
@@ -173,6 +175,28 @@ struct Effect {
     [[nodiscard]] OfxImageEffectHandle handle() noexcept { return reinterpret_cast<OfxImageEffectHandle>(this); }
     [[nodiscard]] static Effect* from(OfxImageEffectHandle h) noexcept { return reinterpret_cast<Effect*>(h); }
     [[nodiscard]] Clip* clip(const std::string& name);
+};
+
+/// One mock OpenFX viewer overlay interact instance.
+struct Interact {
+    PropertySet props;
+    int redraws = 0;
+
+    [[nodiscard]] OfxInteractHandle handle() noexcept { return reinterpret_cast<OfxInteractHandle>(this); }
+    [[nodiscard]] static Interact* from(OfxInteractHandle h) noexcept { return reinterpret_cast<Interact*>(h); }
+};
+
+/// Captures every OfxDrawSuiteV1 call made during kOfxInteractActionDraw.
+struct DrawRecorder {
+    int drawCalls = 0;
+    int linePrimitives = 0;
+    int stripPrimitives = 0;
+    std::vector<std::string> texts;
+
+    [[nodiscard]] OfxDrawContextHandle handle() noexcept { return reinterpret_cast<OfxDrawContextHandle>(this); }
+    [[nodiscard]] static DrawRecorder* from(OfxDrawContextHandle h) noexcept {
+        return reinterpret_cast<DrawRecorder*>(h);
+    }
 };
 
 // ===========================================================================

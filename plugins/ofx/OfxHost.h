@@ -32,8 +32,10 @@
 #include "OfxHostImage.h"
 
 #include "ofxCore.h"
+#include "ofxDrawSuite.h"
 #include "ofxGPURender.h"
 #include "ofxImageEffect.h"
+#include "ofxInteract.h"
 #include "ofxMemory.h"
 #include "ofxMessage.h"
 #include "ofxMultiThread.h"
@@ -64,6 +66,8 @@ struct Suites {
     const OfxParameterSuiteV1* param = nullptr;       ///< Required.
     const OfxImageEffectSuiteV1* effect = nullptr;    ///< Required.
     const OfxMessageSuiteV1* message = nullptr;       ///< Optional (user-facing messages).
+    const OfxInteractSuiteV1* interact = nullptr;     ///< Optional (viewer overlay interacts).
+    const OfxDrawSuiteV1* draw = nullptr;             ///< Optional (OpenFX 1.5 host-agnostic overlay drawing).
 
     /// True when the three required suites are present.
     [[nodiscard]] bool ready() const noexcept { return host && prop && param && effect; }
@@ -496,5 +500,11 @@ void postMessage(OfxImageEffectHandle effect, const char* type, const std::strin
 
 /// The render scale (x, y) of an action's inArgs, 1 when unset or unusable.
 void renderScale(OfxPropertySetHandle inArgs, double& sx, double& sy) noexcept;
+
+/// Property set of an interact handle (descriptor or instance), or null.
+[[nodiscard]] OfxPropertySetHandle interactProps(OfxInteractHandle interact) noexcept;
+
+/// Request a host redraw of an interact overlay (no-op if the suite is absent).
+void interactRedraw(OfxInteractHandle interact) noexcept;
 
 }  // namespace osv::ofx
