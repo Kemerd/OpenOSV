@@ -15,6 +15,8 @@
 
 #include "osv/render/osv_kernel.h"
 
+#include <cstdint>
+
 namespace osv::render::hip {
 
 /// Both plane descriptors in one by-value kernel argument.
@@ -30,6 +32,12 @@ extern "C" {
 hipError_t osvHipLaunchReframe(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
                                const float* seam, const float* warp, const float* blendSeam, const float* photo,
                                const float* seamLow, float* out, int outPitchFloats, hipStream_t stream);
+
+/// Launch the reframe/stitch kernel directly into tightly-packed rgb48le
+/// (3 x uint16 per pixel, little-endian, matching FfmpegPipeWriter) on `stream`.
+hipError_t osvHipLaunchReframeRgb48(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+                                    const float* seam, const float* warp, const float* blendSeam, const float* photo,
+                                    const float* seamLow, std::uint16_t* outRgb48, hipStream_t stream);
 
 /// Build the seam smoothing's two-lens low band from DEVICE planes on `stream`.
 hipError_t osvHipBuildSeamLow(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,

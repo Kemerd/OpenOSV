@@ -496,6 +496,17 @@ public:
                                                                 RenderPurpose purpose = RenderPurpose::Exact,
                                                                 int outputTransfer = -1);
 
+    /// Render one frame directly into tightly-packed 16-bit little-endian RGB
+    /// (`width * height * 6` bytes, matching FfmpegPipeWriter's rgb48le layout)
+    /// when the active renderer supports GPU-side rgb48le packing (e.g. AMD HIP).
+    /// Returns `true` when `outRgb48` was written, or `false` when the active
+    /// renderer does not support rgb48le output (caller should use renderFrame()).
+    ///
+    /// The caller MUST hold lock() for the whole call.
+    [[nodiscard]] Result<bool> renderFrameRgb48(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                RenderPurpose purpose, std::vector<std::uint8_t>& outRgb48,
+                                                int outputTransfer = -1);
+
     /// Backend that served the last renderFrame() ("cpu", "cuda", "opencl";
     /// empty before the first frame).
     [[nodiscard]] std::string rendererName() const;

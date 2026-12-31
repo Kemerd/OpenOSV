@@ -12,6 +12,7 @@
 #include "osv/core/Result.h"
 #include "osv/render/ImageRGBAf.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -90,6 +91,10 @@ public:
 
     /// Convert one frame to rgb48le and push it down the pipe.
     Status writeFrame(const render::ImageRGBAf& image);
+
+    /// Push a pre-packed rgb48le frame (`width * height * 6` bytes, 3 x uint16
+    /// little-endian per pixel) straight into the pipe with no CPU conversion.
+    Status writeFrameRgb48(const std::uint8_t* data, std::size_t bytes);
 
     /// Close stdin, wait for ffmpeg and report a non-zero exit code as Io.
     Status close();

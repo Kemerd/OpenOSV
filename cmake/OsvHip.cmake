@@ -159,7 +159,7 @@ function(osv_compile_hip_kernels out_var)
     set(_obj_ext ".o")
   endif()
 
-  set(_opt_flags "$<IF:$<CONFIG:Debug>,-O0,-O2>")
+  set(_opt_flags "$<IF:$<CONFIG:Debug>,-O0,-O3>")
 
   set(_obj_dir "${CMAKE_CURRENT_BINARY_DIR}/hip_objects")
   file(MAKE_DIRECTORY "${_obj_dir}")

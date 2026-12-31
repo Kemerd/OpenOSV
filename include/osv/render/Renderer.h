@@ -10,9 +10,11 @@
 #include "osv/render/ImageRGBAf.h"
 #include "osv/render/RenderJob.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace osv::render {
 
@@ -38,6 +40,20 @@ public:
         OSV_TRY_ASSIGN(ImageRGBAf image, render(job));
         out = std::move(image);
         return okStatus();
+    }
+
+    /// True when this backend can pack tightly-interleaved rgb48le directly on
+    /// the device (renderIntoRgb48), avoiding float32 RGBA readback and CPU
+    /// conversion when piping video frames to ffmpeg.
+    [[nodiscard]] virtual bool supportsRgb48() const noexcept { return false; }
+
+    /// Render one frame directly into tightly-packed 16-bit little-endian RGB
+    /// (`outW * outH * 6` bytes, matching FfmpegPipeWriter's rgb48le layout),
+    /// reusing `outRgb48`'s existing capacity across frames.
+    virtual Status renderIntoRgb48(const RenderJob& job, std::vector<std::uint8_t>& outRgb48) {
+        (void)job;
+        (void)outRgb48;
+        return failStatus(ErrorCode::Unsupported, "renderIntoRgb48 is not supported by this renderer");
     }
 
     /// Backend name for logs and --version ("cpu", "cuda", "opencl").

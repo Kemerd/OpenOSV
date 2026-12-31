@@ -92,6 +92,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace osvtool {
 
@@ -396,29 +397,42 @@ std::filesystem::path outputPathFor(const std::string& pattern, std::uint32_t fr
     return p.parent_path() / stem;
 }
 
+/// One frame queued for the writer thread: either a float RGBA image or
+/// GPU-packed rgb48le bytes (for video output when the renderer supports it).
+struct FramePacket {
+    std::uint32_t index = 0;
+    bool isRgb48 = false;
+    render::ImageRGBAf image;
+    std::vector<std::uint8_t> rgb48;
+};
+
 /// Bounded queue of rendered frames feeding the writer thread.
 class FrameQueue {
 public:
     explicit FrameQueue(std::size_t capacity) : m_capacity(capacity) {}
 
-    void push(std::uint32_t index, render::ImageRGBAf image) {
+    void setCapacity(std::size_t capacity) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_capacity = std::max<std::size_t>(1, capacity);
+    }
+
+    void push(FramePacket packet) {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_notFull.wait(lock, [&] { return m_items.size() < m_capacity || m_closed; });
         if (m_closed) {
             return;
         }
-        m_items.emplace_back(index, std::move(image));
+        m_items.emplace_back(std::move(packet));
         m_notEmpty.notify_one();
     }
 
-    bool pop(std::uint32_t& index, render::ImageRGBAf& image) {
+    bool pop(FramePacket& packet) {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_notEmpty.wait(lock, [&] { return !m_items.empty() || m_closed; });
         if (m_items.empty()) {
             return false;
         }
-        index = m_items.front().first;
-        image = std::move(m_items.front().second);
+        packet = std::move(m_items.front());
         m_items.pop_front();
         m_notFull.notify_one();
         return true;
@@ -433,7 +447,7 @@ public:
 
 private:
     std::size_t m_capacity;
-    std::deque<std::pair<std::uint32_t, render::ImageRGBAf>> m_items;
+    std::deque<FramePacket> m_items;
     std::mutex m_mutex;
     std::condition_variable m_notEmpty;
     std::condition_variable m_notFull;
@@ -680,12 +694,76 @@ public:
                 m_tag.includeAlpha = true;
             }
         }
+        // Give rgb48le video pipes a 4-frame buffer (still < half the RAM of 3 float RGBA frames).
+        m_queue.setCapacity(toVideo ? 4u : 3u);
         m_writer = std::thread([this] { writerLoop(); });
         return kExitOk;
     }
 
-    /// Queue one frame (blocks while the queue is full).
-    void push(std::uint32_t index, render::ImageRGBAf image) { m_queue.push(index, std::move(image)); }
+    /// True when writing to an ffmpeg video pipe (rather than image stills).
+    [[nodiscard]] bool isVideo() const noexcept { return m_pipe.has_value(); }
+
+    /// Take a recycled float RGBA image buffer (zero allocation after warm-up).
+    [[nodiscard]] render::ImageRGBAf acquireImage() {
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (!m_freeImages.empty()) {
+            render::ImageRGBAf img = std::move(m_freeImages.back());
+            m_freeImages.pop_back();
+            return img;
+        }
+        return {};
+    }
+
+    /// Return an unused float RGBA image buffer to the recycle pool.
+    void recycleImage(render::ImageRGBAf image) {
+        if (image.data.capacity() == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (m_freeImages.size() < 4u) {
+            m_freeImages.push_back(std::move(image));
+        }
+    }
+
+    /// Take a recycled rgb48le byte buffer (zero allocation after warm-up).
+    [[nodiscard]] std::vector<std::uint8_t> acquireRgb48() {
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (!m_freeRgb48.empty()) {
+            std::vector<std::uint8_t> buf = std::move(m_freeRgb48.back());
+            m_freeRgb48.pop_back();
+            return buf;
+        }
+        return {};
+    }
+
+    /// Return an unused rgb48le byte buffer to the recycle pool.
+    void recycleRgb48(std::vector<std::uint8_t> buf) {
+        if (buf.capacity() == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (m_freeRgb48.size() < 5u) {
+            m_freeRgb48.push_back(std::move(buf));
+        }
+    }
+
+    /// Queue one float RGBA frame (blocks while the queue is full).
+    void push(std::uint32_t index, render::ImageRGBAf image) {
+        FramePacket pkt;
+        pkt.index = index;
+        pkt.isRgb48 = false;
+        pkt.image = std::move(image);
+        m_queue.push(std::move(pkt));
+    }
+
+    /// Queue one pre-packed rgb48le video frame (blocks while the queue is full).
+    void pushRgb48(std::uint32_t index, std::vector<std::uint8_t> rgb48) {
+        FramePacket pkt;
+        pkt.index = index;
+        pkt.isRgb48 = true;
+        pkt.rgb48 = std::move(rgb48);
+        m_queue.push(std::move(pkt));
+    }
 
     /// True once the writer has failed; the render loop stops feeding it.
     [[nodiscard]] bool failed() const noexcept { return m_failed.load(); }
@@ -729,14 +807,22 @@ public:
 
 private:
     void writerLoop() {
-        std::uint32_t index = 0;
-        render::ImageRGBAf image;
-        while (m_queue.pop(index, image)) {
+        FramePacket pkt;
+        while (m_queue.pop(pkt)) {
             Status st = okStatus();
             if (m_pipe) {
-                st = m_pipe->writeFrame(image);
+                if (pkt.isRgb48) {
+                    st = m_pipe->writeFrameRgb48(pkt.rgb48.data(), pkt.rgb48.size());
+                } else {
+                    st = m_pipe->writeFrame(pkt.image);
+                }
             } else {
-                st = io::writeImage(outputPathFor(m_out, index, m_multi), image, m_imageFormat, m_tag);
+                st = io::writeImage(outputPathFor(m_out, pkt.index, m_multi), pkt.image, m_imageFormat, m_tag);
+            }
+            if (pkt.isRgb48) {
+                recycleRgb48(std::move(pkt.rgb48));
+            } else {
+                recycleImage(std::move(pkt.image));
             }
             if (!st.ok()) {
                 std::lock_guard<std::mutex> lock(m_errorMutex);
@@ -762,6 +848,9 @@ private:
     io::ImageFormat m_imageFormat = io::ImageFormat::Png16;
     std::optional<io::FfmpegPipeWriter> m_pipe;
     FrameQueue m_queue{3};
+    std::mutex m_poolMutex;
+    std::vector<render::ImageRGBAf> m_freeImages;
+    std::vector<std::vector<std::uint8_t>> m_freeRgb48;
     std::thread m_writer;
     std::atomic<bool> m_failed{false};
     std::string m_error;
@@ -1101,7 +1190,9 @@ int runRender(const RenderOptions& o) {
     // [VFR] The picture a held timeline frame repeats: kept only while the
     // NEXT timeline frame shows the same sample, so a constant-rate clip
     // never copies a frame.
+    const bool useRgb48 = sink.isVideo() && P.renderer->supportsRgb48();
     std::optional<render::ImageRGBAf> held;
+    std::optional<std::vector<std::uint8_t>> heldRgb48;
     std::uint32_t heldSample = 0;
     const auto reportProgress = [&](std::uint32_t tf) {
         if ((tf - first) % 10 == 9 || tf == last) {
@@ -1116,10 +1207,22 @@ int runRender(const RenderOptions& o) {
         // on a constant-rate clip); everything below works on the sample.
         const std::uint32_t f = timeline.identity() ? tf : timeline.sampleFor(tf);
         const bool nextHolds = !timeline.identity() && tf < last && timeline.sampleFor(tf + 1u) == f;
+        if (useRgb48 && heldRgb48 && heldSample == f) {
+            std::vector<std::uint8_t> copy = sink.acquireRgb48();
+            copy.assign(heldRgb48->begin(), heldRgb48->end());
+            sink.pushRgb48(tf, std::move(copy));
+            if (!nextHolds) {
+                heldRgb48.reset();
+            }
+            reportProgress(tf);
+            continue;
+        }
         if (held && heldSample == f) {
             // A frame the camera dropped: the previous picture again, no
             // decode and no analysis.
-            sink.push(tf, *held);
+            render::ImageRGBAf copy = sink.acquireImage();
+            copy = *held;
+            sink.push(tf, std::move(copy));
             if (!nextHolds) {
                 held.reset();
             }
@@ -1127,6 +1230,7 @@ int runRender(const RenderOptions& o) {
             continue;
         }
         held.reset();
+        heldRgb48.reset();
         auto pair = P.reader->read(f);
         if (!pair.ok()) {
             std::fprintf(stderr, "error: frame %u: %s\n", tf, log::safe(pair.error().toString()).c_str());
@@ -1345,18 +1449,36 @@ int runRender(const RenderOptions& o) {
             exitCode = kExitRuntime;
             break;
         }
-        auto img = P.renderer->render(job.value());
-        if (!img.ok()) {
-            std::fprintf(stderr, "error: frame %u: %s\n", tf, log::safe(img.error().toString()).c_str());
-            exitCode = kExitRuntime;
-            break;
+        if (useRgb48) {
+            std::vector<std::uint8_t> rgb48 = sink.acquireRgb48();
+            const Status st = P.renderer->renderIntoRgb48(job.value(), rgb48);
+            if (!st.ok()) {
+                sink.recycleRgb48(std::move(rgb48));
+                std::fprintf(stderr, "error: frame %u: %s\n", tf, log::safe(st.error().toString()).c_str());
+                exitCode = kExitRuntime;
+                break;
+            }
+            if (nextHolds) {
+                heldRgb48 = rgb48;
+                heldSample = f;
+            }
+            sink.pushRgb48(tf, std::move(rgb48));
+        } else {
+            render::ImageRGBAf img = sink.acquireImage();
+            const Status st = P.renderer->renderInto(job.value(), img);
+            if (!st.ok()) {
+                sink.recycleImage(std::move(img));
+                std::fprintf(stderr, "error: frame %u: %s\n", tf, log::safe(st.error().toString()).c_str());
+                exitCode = kExitRuntime;
+                break;
+            }
+            // [VFR] The next timeline frame repeats this picture: keep a copy.
+            if (nextHolds) {
+                held = img;
+                heldSample = f;
+            }
+            sink.push(tf, std::move(img));
         }
-        // [VFR] The next timeline frame repeats this picture: keep a copy.
-        if (nextHolds) {
-            held = img.value();
-            heldSample = f;
-        }
-        sink.push(tf, std::move(img).value());
         reportProgress(tf);
     }
     return sink.finish(exitCode);
@@ -2030,6 +2152,31 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                   parkedFinal ? "final" : "NOT final", pass1Final, last - first + 1);
     }
 
+    // Fast video path: render directly to GPU-packed rgb48le when the active
+    // renderer supports it (e.g. AMD HIP), bypassing 472 MB float32 RGBA
+    // readback, per-frame host copies, and single-threaded CPU rgb48 packing.
+    bool useRgb48Path = sink.isVideo();
+    const auto renderOneRgb48 = [&](std::uint32_t f, pr::RenderPurpose purpose, std::vector<std::uint8_t>& outRgb48,
+                                    bool& final, bool& supported) -> bool {
+        const std::uint32_t sample = clip->ownSourceFrameFor(f);
+        std::lock_guard<std::mutex> lock(clip->lock());
+        auto rendered = clip->renderFrameRgb48(sample, geometry, false, purpose, outRgb48);
+        if (!rendered.ok()) {
+            if (sample == f) {
+                std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(rendered.error().toString()).c_str());
+            } else {
+                std::fprintf(stderr, "error: frame %u (sample %u): %s\n", f, sample,
+                             log::safe(rendered.error().toString()).c_str());
+            }
+            return false;
+        }
+        supported = rendered.value();
+        if (supported) {
+            final = clip->lastRenderExact();
+        }
+        return true;
+    };
+
     // ---- main loop ----------------------------------------------------------------------------------
     // The frames written: Exact renders, the Interactive pass, or the
     // playback check's second pass - each frame of which is asked again
@@ -2040,47 +2187,135 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     std::uint32_t finalAtOnce = 0;
     std::uint32_t finalAfterWait = 0;
     std::uint32_t neverFinal = 0;
+    std::uint32_t renderedCount = 0;
+    double totalRenderMs = 0.0;
+    double totalPushMs = 0.0;
+    std::optional<std::vector<std::uint8_t>> heldRgb48;
+    std::uint32_t heldRgb48Sample = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t f = first; f <= last && !sink.failed() && exitCode == kExitOk; ++f) {
-        render::ImageRGBAf frame;
         bool final = false;
         // play: the parked first frame is Exact, the rest as playback asks.
         const pr::RenderPurpose framePurpose = (playOnce && f == first) ? pr::RenderPurpose::Exact : purpose;
-        if (!renderOne(f, framePurpose, &frame, final)) {
-            exitCode = kExitRuntime;
-            break;
-        }
-        if (playbackCheck && !final) {
-            // Not final yet: ask again until it is, as Premiere does with a
-            // frame that stayed out of its cache.
-            const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
-            while (!final && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                if (!renderOne(f, purpose, &frame, final, true)) {
+        const std::uint32_t sample = clip->ownSourceFrameFor(f);
+        const bool nextHolds = !clip->ownTimeline().identity() && f < last && clip->ownSourceFrameFor(f + 1u) == sample;
+
+        const auto tRenderStart = std::chrono::steady_clock::now();
+        bool wroteRgb48 = false;
+        std::vector<std::uint8_t> rgb48;
+        render::ImageRGBAf frame;
+
+        if (useRgb48Path) {
+            if (heldRgb48 && heldRgb48Sample == sample && !playbackCheck) {
+                rgb48 = sink.acquireRgb48();
+                rgb48.assign(heldRgb48->begin(), heldRgb48->end());
+                final = true;
+                ++finalAtOnce;
+                wroteRgb48 = true;
+                if (!nextHolds) {
+                    heldRgb48.reset();
+                }
+            } else {
+                heldRgb48.reset();
+                rgb48 = sink.acquireRgb48();
+                bool supported = false;
+                if (!renderOneRgb48(f, framePurpose, rgb48, final, supported)) {
+                    sink.recycleRgb48(std::move(rgb48));
                     exitCode = kExitRuntime;
                     break;
                 }
+                if (supported) {
+                    wroteRgb48 = true;
+                    if (playbackCheck && !final) {
+                        const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
+                        while (!final && std::chrono::steady_clock::now() < deadline) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                            if (!renderOneRgb48(f, purpose, rgb48, final, supported)) {
+                                sink.recycleRgb48(std::move(rgb48));
+                                exitCode = kExitRuntime;
+                                break;
+                            }
+                        }
+                        if (exitCode != kExitOk) {
+                            break;
+                        }
+                        finalAfterWait += final ? 1u : 0u;
+                        neverFinal += final ? 0u : 1u;
+                        if (!final) {
+                            log::warn("playback check: frame {} never became final within {} s", f, kFinalWait.count());
+                        }
+                    } else {
+                        finalAtOnce += final ? 1u : 0u;
+                        neverFinal += (!final && (interactivePass || playOnce)) ? 1u : 0u;
+                    }
+                    if (nextHolds && final && !playbackCheck) {
+                        heldRgb48 = rgb48;
+                        heldRgb48Sample = sample;
+                    }
+                } else {
+                    sink.recycleRgb48(std::move(rgb48));
+                    useRgb48Path = false;
+                }
             }
-            if (exitCode != kExitOk) {
+        }
+
+        if (!wroteRgb48) {
+            frame = sink.acquireImage();
+            if (!renderOne(f, framePurpose, &frame, final)) {
+                sink.recycleImage(std::move(frame));
+                exitCode = kExitRuntime;
                 break;
             }
-            finalAfterWait += final ? 1u : 0u;
-            neverFinal += final ? 0u : 1u;
-            if (!final) {
-                log::warn("playback check: frame {} never became final within {} s", f, kFinalWait.count());
+            if (playbackCheck && !final) {
+                // Not final yet: ask again until it is, as Premiere does with a
+                // frame that stayed out of its cache.
+                const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
+                while (!final && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (!renderOne(f, purpose, &frame, final, true)) {
+                        sink.recycleImage(std::move(frame));
+                        exitCode = kExitRuntime;
+                        break;
+                    }
+                }
+                if (exitCode != kExitOk) {
+                    break;
+                }
+                finalAfterWait += final ? 1u : 0u;
+                neverFinal += final ? 0u : 1u;
+                if (!final) {
+                    log::warn("playback check: frame {} never became final within {} s", f, kFinalWait.count());
+                }
+            } else {
+                finalAtOnce += final ? 1u : 0u;
+                neverFinal += (!final && (interactivePass || playOnce)) ? 1u : 0u;
             }
-        } else {
-            finalAtOnce += final ? 1u : 0u;
-            neverFinal += (!final && (interactivePass || playOnce)) ? 1u : 0u;
         }
-        sink.push(f, std::move(frame));
+
+        const auto tPushStart = std::chrono::steady_clock::now();
+        if (wroteRgb48) {
+            sink.pushRgb48(f, std::move(rgb48));
+        } else {
+            sink.push(f, std::move(frame));
+        }
+        const auto tPushEnd = std::chrono::steady_clock::now();
+        totalRenderMs += std::chrono::duration<double, std::milli>(tPushStart - tRenderStart).count();
+        totalPushMs += std::chrono::duration<double, std::milli>(tPushEnd - tPushStart).count();
+        ++renderedCount;
 
         if ((f - first) % 10 == 9 || f == last) {
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const double sec = std::chrono::duration<double>(tPushEnd - t0).count();
             const double done = static_cast<double>(f - first + 1);
             std::fprintf(stderr, "  %u/%u frames  %.1f fps  (%s)\n", f - first + 1, last - first + 1,
                          sec > 0 ? done / sec : 0.0, clip->rendererName().c_str());
         }
+    }
+    if (renderedCount > 1u && exitCode == kExitOk) {
+        const double wallSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        log::info("render timing: {} frames in {:.2f} s ({:.2f} fps) | avg render {:.1f} ms, sink-wait {:.1f} ms ({}{})",
+                  renderedCount, wallSec, wallSec > 0.0 ? static_cast<double>(renderedCount) / wallSec : 0.0,
+                  totalRenderMs / static_cast<double>(renderedCount), totalPushMs / static_cast<double>(renderedCount),
+                  clip->rendererName(), useRgb48Path ? " rgb48le GPU path" : "");
     }
     if (playbackCheck || interactivePass || playOnce) {
         log::info("{}: {} of {} frames final at once, {} after waiting for the background measurements, {} not "

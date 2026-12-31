@@ -636,6 +636,8 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
 
 struct FfmpegPipeWriter::Impl {
     std::string commandLine;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
     std::uint64_t frames = 0;
     std::vector<std::uint8_t> rowBuffer;
     bool closed = false;
@@ -707,7 +709,8 @@ struct FfmpegPipeWriter::Impl {
         sa.bInheritHandle = TRUE;
         HANDLE readEnd = nullptr;
         HANDLE writeEnd = nullptr;
-        if (!CreatePipe(&readEnd, &writeEnd, &sa, 1 << 20)) {
+        // Larger pipe buffer (16 MiB) reduces write stalls on 8K rgb48le frames (~177 MiB/frame).
+        if (!CreatePipe(&readEnd, &writeEnd, &sa, 16u << 20)) {
             if (error) {
                 *error = "CreatePipe failed";
             }
@@ -834,7 +837,7 @@ struct FfmpegPipeWriter::Impl {
 #if defined(_WIN32)
         while (bytes > 0) {
             DWORD written = 0;
-            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, 1u << 20));
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, 4u << 20));
             if (!WriteFile(stdinWrite, data, chunk, &written, nullptr) || written == 0) {
                 return false;
             }
@@ -933,6 +936,8 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     }
     const std::filesystem::path exe = resolveExecutable(options.ffmpegExe);
     FfmpegPipeWriter w;
+    w.m_impl->width = options.width;
+    w.m_impl->height = options.height;
     std::string error;
     bool amfAdapterApplied = false;
     {
@@ -1003,26 +1008,64 @@ Status FfmpegPipeWriter::writeFrame(const render::ImageRGBAf& image) {
     if (!image.valid()) {
         return failStatus(ErrorCode::InvalidArgument, "writeFrame: invalid image");
     }
-    // Convert one row at a time to rgb48le (3 x uint16 little endian).
-    const std::size_t rowBytes = static_cast<std::size_t>(image.w) * 3 * 2;
-    impl.rowBuffer.resize(rowBytes);
-    for (std::uint32_t y = 0; y < image.h; ++y) {
-        const float* src = image.row(y);
-        std::uint8_t* dst = impl.rowBuffer.data();
-        for (std::uint32_t x = 0; x < image.w; ++x) {
-            for (int c = 0; c < 3; ++c) {
-                const float v = src[x * 4 + c];
-                std::uint32_t q = 0;
-                if (v > 0.0f) {
-                    q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+    // Convert in 64-row batches (~2.9 MiB at 8K) into rgb48le (3 x uint16 little endian)
+    // to cut WriteFile/write syscalls by 60x compared to one-row writes.
+    constexpr std::uint32_t kBatchRows = 64u;
+    const std::size_t rowBytes = static_cast<std::size_t>(image.w) * 3u * 2u;
+    const std::uint32_t batchCap = std::min<std::uint32_t>(kBatchRows, image.h);
+    impl.rowBuffer.resize(rowBytes * batchCap);
+    for (std::uint32_t y0 = 0; y0 < image.h; y0 += batchCap) {
+        const std::uint32_t rows = std::min<std::uint32_t>(batchCap, image.h - y0);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            const float* src = image.row(y0 + r);
+            std::uint8_t* dstRow = impl.rowBuffer.data() + static_cast<std::size_t>(r) * rowBytes;
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            auto* dst16 = reinterpret_cast<std::uint16_t*>(dstRow);
+            for (std::uint32_t x = 0; x < image.w; ++x) {
+                const float* p = src + static_cast<std::size_t>(x) * 4u;
+                std::uint16_t* o = dst16 + static_cast<std::size_t>(x) * 3u;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = p[c];
+                    std::uint32_t q = 0;
+                    if (v > 0.0f) {
+                        q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+                    }
+                    o[c] = static_cast<std::uint16_t>(q);
                 }
-                dst[(x * 3 + c) * 2] = static_cast<std::uint8_t>(q & 0xFF);
-                dst[(x * 3 + c) * 2 + 1] = static_cast<std::uint8_t>(q >> 8);
             }
+#else
+            for (std::uint32_t x = 0; x < image.w; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const float v = src[x * 4 + c];
+                    std::uint32_t q = 0;
+                    if (v > 0.0f) {
+                        q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+                    }
+                    dstRow[(x * 3 + c) * 2] = static_cast<std::uint8_t>(q & 0xFF);
+                    dstRow[(x * 3 + c) * 2 + 1] = static_cast<std::uint8_t>(q >> 8);
+                }
+            }
+#endif
         }
-        if (!impl.writeAll(impl.rowBuffer.data(), rowBytes)) {
+        if (!impl.writeAll(impl.rowBuffer.data(), rowBytes * rows)) {
             return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
         }
+    }
+    ++impl.frames;
+    return okStatus();
+}
+
+Status FfmpegPipeWriter::writeFrameRgb48(const std::uint8_t* data, std::size_t bytes) {
+    Impl& impl = *m_impl;
+    if (!impl.pipeOpen()) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe is not open");
+    }
+    const std::size_t expected = static_cast<std::size_t>(impl.width) * static_cast<std::size_t>(impl.height) * 6u;
+    if (!data || bytes != expected) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameRgb48: buffer size mismatch");
+    }
+    if (!impl.writeAll(data, bytes)) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
     }
     ++impl.frames;
     return okStatus();
