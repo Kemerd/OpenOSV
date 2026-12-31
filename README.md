@@ -29,14 +29,14 @@ The [changelog](CHANGELOG.md) has the full list, fixes included.
 
 8K (7680 x 3840) 10-bit HDR exports. Your speed will depend on the footage.
 
-**NVIDIA GeForce RTX 4070 Ti,** two clips, start-up not counted:
+**NVIDIA GeForce RTX 4070 Ti,** one clip, start-up not counted:
 
-| Export | Clip 1 | Clip 2 |
-|---|---|---|
-| OpenOSV 0.6.5 | 3.5 fps | 3.2 fps |
-| Remix, default settings (higher-quality encode) | 11.5 fps | 10.4 fps |
-| Remix, encoder set like the original's | 30.9 fps | 12.8 fps |
-| Remix, p5 with split encoding | 47.4 fps | 12.5 fps |
+| Export | Speed |
+|---|---|
+| OpenOSV 0.6.5 | 3.5 fps |
+| Remix, default settings (higher-quality encode) | 11.5 fps |
+| Remix, encoder set like the original's | 30.9 fps |
+| Remix, p5 with split encoding | 47.4 fps |
 
 **AMD Radeon RX 6700S,** one clip, start-up counted:
 
