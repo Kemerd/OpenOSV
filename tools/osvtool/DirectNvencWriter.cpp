@@ -763,19 +763,27 @@ Result<DirectNvencWriter> DirectNvencWriter::open(const DirectNvencOptions& opt,
                     if (availForLookahead > 0.0 && perLookaheadBytes > 0.0) {
                         maxSafeLa = static_cast<int>(availForLookahead / perLookaheadBytes);
                     }
-                    // Keep at least 8 frames when any reasonable budget exists; cap below requested.
+                    // Clamp below requested; NVENC rejects rc-lookahead=1 with
+                    // invalid param (8), and values 1..3 offer minimal benefit
+                    // vs turning lookahead off (0) to keep 8 GB GPUs in VRAM.
                     maxSafeLa = std::clamp(maxSafeLa, 0, requestedLookahead);
+                    if (maxSafeLa < 4) {
+                        maxSafeLa = 0;
+                    }
                     if (maxSafeLa < requestedLookahead) {
-                        const int capped = std::max(0, maxSafeLa);
-                        av_dict_set(&encOpts, "rc-lookahead", std::to_string(capped).c_str(), 0);
+                        av_dict_set(&encOpts, "rc-lookahead", std::to_string(maxSafeLa).c_str(), 0);
                         log::info("direct NVENC: capped rc-lookahead {} -> {} ({}x{}, {}, {:.1f}/{:.1f} GiB VRAM "
                                   "free) to prevent VRAM paging (set OPENOSV_NVENC_NO_VRAM_CAP=1 to override)",
-                                  requestedLookahead, capped, opt.width, opt.height, tuneUhq ? "tune uhq" : "tune hq",
+                                  requestedLookahead, maxSafeLa, opt.width, opt.height, tuneUhq ? "tune uhq" : "tune hq",
                                   static_cast<double>(freeVram) / gib, static_cast<double>(totalVram) / gib);
                     }
                 }
             }
         }
+    }
+    // Guard against explicit -rc-lookahead 1 (rejected by NVENC with invalid param (8)).
+    if (requestedLookahead == 1) {
+        av_dict_set(&encOpts, "rc-lookahead", "0", 0);
     }
 
     ret = avcodec_open2(ec, codec, &encOpts);
