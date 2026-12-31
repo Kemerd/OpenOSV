@@ -9,39 +9,44 @@
 
 namespace {
 
-using osv::render::hip::OsvHipPlanePair;
+using osv::render::hip::OsvHipFrameArgs;
 
 constexpr unsigned kBandBlockX = 64;
 constexpr unsigned kBandBlockY = 4;
 
-__global__ void osvHipBandRgbaKernel(const OsvRenderParams params, const OsvHipPlanePair planes,
+// Pass OsvRenderParams + OsvHipPlanePair via a device-resident pointer rather
+// than by value.  Passing the ~3.3 KB struct by value and taking `&params`
+// forces AMDGPU LLVM to copy the whole struct into private scratch memory per
+// thread (3,332 B/lane, 91 VGPRs on gfx1032), whereas reading through a global
+// pointer keeps it in constant/L1 cache with ~20 B scratch.
+__global__ void osvHipBandRgbaKernel(const OsvHipFrameArgs* __restrict__ args, int outW,
                                      const float* __restrict__ seam, const float* __restrict__ warp, int row0, int rows,
                                      float* __restrict__ out) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (x >= params.outW || r >= rows) {
+    if (x >= outW || r >= rows) {
         return;
     }
     float rgba[4];
-    osvShadePixelW(&params, planes.p, seam, warp, x, row0 + r, rgba);
-    float* dst = out + (static_cast<size_t>(r) * static_cast<size_t>(params.outW) + static_cast<size_t>(x)) * 4u;
+    osvShadePixelW(&args->params, args->planes.p, seam, warp, x, row0 + r, rgba);
+    float* dst = out + (static_cast<size_t>(r) * static_cast<size_t>(outW) + static_cast<size_t>(x)) * 4u;
     dst[0] = rgba[0];
     dst[1] = rgba[1];
     dst[2] = rgba[2];
     dst[3] = rgba[3];
 }
 
-__global__ void osvHipBandLumaAlphaKernel(const OsvRenderParams params, const OsvHipPlanePair planes,
+__global__ void osvHipBandLumaAlphaKernel(const OsvHipFrameArgs* __restrict__ args, int outW,
                                           const float* __restrict__ seam, const float* __restrict__ warp, int row0,
                                           int rows, float* __restrict__ luma, float* __restrict__ alpha) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (x >= params.outW || r >= rows) {
+    if (x >= outW || r >= rows) {
         return;
     }
     float rgba[4];
-    osvShadePixelW(&params, planes.p, seam, warp, x, row0 + r, rgba);
-    const size_t i = static_cast<size_t>(r) * static_cast<size_t>(params.outW) + static_cast<size_t>(x);
+    osvShadePixelW(&args->params, args->planes.p, seam, warp, x, row0 + r, rgba);
+    const size_t i = static_cast<size_t>(r) * static_cast<size_t>(outW) + static_cast<size_t>(x);
     luma[i] = 0.2627f * rgba[0] + 0.6780f * rgba[1] + 0.0593f * rgba[2];
     alpha[i] = rgba[3];
 }
@@ -55,26 +60,25 @@ dim3 bandGrid(int outW, int rows) {
 
 extern "C" {
 
-hipError_t osvHipLaunchBandRgba(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+hipError_t osvHipLaunchBandRgba(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH,
                                 const float* seam, const float* warp, int row0, int rows, float* out,
                                 hipStream_t stream) {
-    if (!params || !planes || !out || params->outW <= 0 || rows <= 0 || row0 < 0 || row0 + rows > params->outH) {
+    if (!devArgs || !out || outW <= 0 || rows <= 0 || row0 < 0 || row0 + rows > outH) {
         return hipErrorInvalidValue;
     }
-    hipLaunchKernelGGL(osvHipBandRgbaKernel, bandGrid(params->outW, rows), dim3(kBandBlockX, kBandBlockY), 0, stream,
-                       *params, *planes, seam, warp, row0, rows, out);
+    hipLaunchKernelGGL(osvHipBandRgbaKernel, bandGrid(outW, rows), dim3(kBandBlockX, kBandBlockY), 0, stream, devArgs,
+                       outW, seam, warp, row0, rows, out);
     return hipGetLastError();
 }
 
-hipError_t osvHipLaunchBandLumaAlpha(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+hipError_t osvHipLaunchBandLumaAlpha(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH,
                                      const float* seam, const float* warp, int row0, int rows, float* luma,
                                      float* alpha, hipStream_t stream) {
-    if (!params || !planes || !luma || !alpha || params->outW <= 0 || rows <= 0 || row0 < 0 ||
-        row0 + rows > params->outH) {
+    if (!devArgs || !luma || !alpha || outW <= 0 || rows <= 0 || row0 < 0 || row0 + rows > outH) {
         return hipErrorInvalidValue;
     }
-    hipLaunchKernelGGL(osvHipBandLumaAlphaKernel, bandGrid(params->outW, rows), dim3(kBandBlockX, kBandBlockY), 0,
-                       stream, *params, *planes, seam, warp, row0, rows, luma, alpha);
+    hipLaunchKernelGGL(osvHipBandLumaAlphaKernel, bandGrid(outW, rows), dim3(kBandBlockX, kBandBlockY), 0, stream,
+                       devArgs, outW, seam, warp, row0, rows, luma, alpha);
     return hipGetLastError();
 }
 

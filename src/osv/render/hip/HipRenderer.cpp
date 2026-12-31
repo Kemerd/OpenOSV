@@ -181,6 +181,12 @@ struct PinnedBuffer {
     }
 };
 
+void freeHipPinnedBuffer(std::uint8_t* ptr) noexcept {
+    if (ptr && hip::runtimeAvailable()) {
+        (void)hipHostFree(ptr);
+    }
+}
+
 std::size_t alignUp64(std::size_t v) noexcept { return (v + 63u) & ~static_cast<std::size_t>(63u); }
 
 void copyRowsCompact(std::uint8_t* dst, const osv_u16* src, std::size_t srcStrideElems, std::size_t rowBytes,
@@ -678,12 +684,42 @@ Status HipRenderer::renderInto(const RenderJob& job, ImageRGBAf& image) {
     return okStatus();
 }
 
-Status HipRenderer::renderIntoRgb48(const RenderJob& job, std::vector<std::uint8_t>& outRgb48) {
+Status HipRenderer::renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     OSV_TRY(m_impl->launchRgb48(job));
 
     const std::size_t totalBytes =
         static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 6u;
+
+    // Zero-copy pinned DMA path: allocate a page-locked host buffer once per
+    // recycled FrameSink slot and DMA straight into it, eliminating the
+    // 177 MB/frame single-threaded CPU memcpy at 8K.
+    if (!outRgb48.isPinned() || outRgb48.capacity() < totalBytes) {
+        void* pinnedPtr = nullptr;
+        const hipError_t allocErr = hipHostMalloc(&pinnedPtr, totalBytes, hipHostMallocDefault);
+        if (allocErr == hipSuccess && pinnedPtr != nullptr) {
+            outRgb48.assignOwned(static_cast<std::uint8_t*>(pinnedPtr), totalBytes, &freeHipPinnedBuffer, true);
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+
+    if (outRgb48.isPinned() && outRgb48.capacity() >= totalBytes) {
+        outRgb48.sizeBytes = totalBytes;
+        hipError_t err = hipMemcpyAsync(outRgb48.data(), m_impl->outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost,
+                                        m_impl->stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 readback", err));
+        }
+        err = hipStreamSynchronize(m_impl->stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 kernel execution", err));
+        }
+        return okStatus();
+    }
+
+    // Fallback when pinned host memory cannot be allocated (low-RAM machine):
+    // reuse the renderer's single pinned staging buffer and copy out.
     OSV_TRY(m_impl->staging.ensure(totalBytes));
     hipError_t err = hipMemcpyAsync(m_impl->staging.ptr, m_impl->outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost,
                                     m_impl->stream);
@@ -694,7 +730,7 @@ Status HipRenderer::renderIntoRgb48(const RenderJob& job, std::vector<std::uint8
     if (err != hipSuccess) {
         return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 kernel execution", err));
     }
-    outRgb48.resize(totalBytes);
+    outRgb48.resizeHost(totalBytes);
     std::memcpy(outRgb48.data(), m_impl->staging.ptr, totalBytes);
     return okStatus();
 }

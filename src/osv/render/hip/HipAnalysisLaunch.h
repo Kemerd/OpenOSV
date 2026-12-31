@@ -85,11 +85,11 @@ struct DisSolveConsts {
 
 extern "C" {
 
-hipError_t osvHipLaunchBandRgba(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+hipError_t osvHipLaunchBandRgba(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH,
                                 const float* seam, const float* warp, int row0, int rows, float* out,
                                 hipStream_t stream);
 
-hipError_t osvHipLaunchBandLumaAlpha(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
+hipError_t osvHipLaunchBandLumaAlpha(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH,
                                      const float* seam, const float* warp, int row0, int rows, float* luma,
                                      float* alpha, hipStream_t stream);
 

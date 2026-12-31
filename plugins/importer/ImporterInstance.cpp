@@ -1212,8 +1212,112 @@ Status ImporterInstance::ensureReader() {
     return Error{ErrorCode::Decoder, "no video decoder could be opened"};
 }
 
+void ImporterInstance::decodePrefetchLoop() {
+    for (;;) {
+        std::uint32_t target = kNoHostPair;
+        {
+            std::unique_lock<std::mutex> lock(m_prefetchMutex);
+            m_prefetchCv.wait(lock, [&] { return m_prefetchStop || m_prefetchRequested; });
+            if (m_prefetchStop) {
+                return;
+            }
+            target = m_prefetchTarget;
+            m_prefetchRequested = false;
+        }
+        Result<video::FramePair> decoded = Error{ErrorCode::InvalidArgument, "prefetch reader not open"};
+        if (m_reader && m_reader->isOpen()) {
+            try {
+                decoded = m_reader->read(target);
+            } catch (const std::exception& e) {
+                decoded = Error{ErrorCode::Decoder, std::string("prefetch decode: ") + e.what()};
+            } catch (...) {
+                decoded = Error{ErrorCode::Decoder, "prefetch decode: unknown exception"};
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_prefetchMutex);
+            m_prefetchResultIndex = target;
+            m_prefetchResult.emplace(std::move(decoded));
+            m_prefetchHasResult = true;
+            m_prefetchBusy = false;
+        }
+        m_prefetchCv.notify_all();
+    }
+}
+
+void ImporterInstance::startDecodePrefetchLocked(std::uint32_t nextIndex) {
+    if (!m_reader || !m_reader->isOpen() || nextIndex >= m_frameCount) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_prefetchMutex);
+        if (m_prefetchBusy || m_prefetchRequested) {
+            return;
+        }
+        if (m_prefetchHasResult && m_prefetchResultIndex == nextIndex) {
+            return;
+        }
+        m_prefetchHasResult = false;
+        m_prefetchResult.reset();
+        if (!m_prefetchThread.joinable()) {
+            m_prefetchStop = false;
+            m_prefetchThread = std::thread([this] { decodePrefetchLoop(); });
+        }
+        m_prefetchTarget = nextIndex;
+        m_prefetchRequested = true;
+        m_prefetchBusy = true;
+    }
+    m_prefetchCv.notify_one();
+}
+
+void ImporterInstance::waitDecodePrefetchIdle() noexcept {
+    std::unique_lock<std::mutex> lock(m_prefetchMutex);
+    m_prefetchCv.wait(lock, [&] { return !m_prefetchBusy; });
+}
+
+std::optional<video::FramePair> ImporterInstance::takePrefetchedPairLocked(std::uint32_t index) {
+    std::unique_lock<std::mutex> lock(m_prefetchMutex);
+    m_prefetchCv.wait(lock, [&] { return !m_prefetchBusy; });
+    if (!m_prefetchHasResult) {
+        return std::nullopt;
+    }
+    const bool hit = (m_prefetchResultIndex == index && m_prefetchResult.has_value() && m_prefetchResult->ok());
+    std::optional<video::FramePair> out;
+    if (hit) {
+        out.emplace(std::move(m_prefetchResult->value()));
+    }
+    m_prefetchHasResult = false;
+    m_prefetchResultIndex = kNoHostPair;
+    m_prefetchResult.reset();
+    return out;
+}
+
+void ImporterInstance::stopDecodePrefetch() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(m_prefetchMutex);
+        m_prefetchStop = true;
+        m_prefetchRequested = false;
+        m_prefetchHasResult = false;
+        m_prefetchResultIndex = kNoHostPair;
+        m_prefetchResult.reset();
+    }
+    m_prefetchCv.notify_all();
+    if (m_prefetchThread.joinable()) {
+        try {
+            m_prefetchThread.join();
+        } catch (...) {
+        }
+    }
+    std::lock_guard<std::mutex> lock(m_prefetchMutex);
+    m_prefetchStop = false;
+    m_prefetchBusy = false;
+}
+
 Result<video::FramePair> ImporterInstance::readPair(std::uint32_t index) {
     // The caller holds m_mutex (renderFrame's contract).
+    if (auto prefetched = takePrefetchedPairLocked(index); prefetched.has_value()) {
+        return std::move(*prefetched);
+    }
     if (!m_reader || !m_reader->isOpen()) {
         return Error{ErrorCode::InvalidArgument, "readPair without an open reader"};
     }
@@ -1261,6 +1365,7 @@ void ImporterInstance::releaseHeavy() noexcept {
     // and a quiet must not leave a thread running against a clip that is
     // about to lose its decoders.  (Joining with m_mutex held is safe - the
     // worker never takes m_mutex; see the LOCK ORDER note in the header.)
+    stopDecodePrefetch();
     stopParallaxWorker();
     m_flare.stop();   // [WP-FLARE] the same rule: its worker never takes m_mutex
     m_steady.stop();  // [WP-STEADY] likewise; what it measured stays in the process-wide caches
@@ -4629,8 +4734,8 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
 }
 
 Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const OutputGeometry& geometry, bool draft,
-                                                RenderPurpose purpose, std::vector<std::uint8_t>& outRgb48,
-                                                int outputTransfer) {
+                                                RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
+                                                int outputTransfer, std::optional<std::uint32_t> prefetchNextSample) {
     if (!m_parsed) {
         return Error{ErrorCode::InvalidArgument, "renderFrameRgb48 before the clip was opened"};
     }
@@ -4695,6 +4800,14 @@ Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const Outpu
         return job.error();
     }
     const StageClock::time_point tRender = StageClock::now();
+
+    // Overlap the next sequential frame's D3D11VA/software decode with this
+    // frame's GPU stitch + pinned DMA readback.  `buildEquirectJob` has already
+    // finished any anchor reads on `m_reader`, and `pair.value()` owns its own
+    // decoded plane buffers independently of subsequent reads.
+    if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
+        startDecodePrefetchLocked(*prefetchNextSample);
+    }
 
     // Invalidate the float frame cache since this frame bypassed it.
     m_lastFrame.frameIndex = RenderedFrame::kNoFrame;

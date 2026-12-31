@@ -88,6 +88,7 @@ struct Workspace {
     DeviceBlock okCount;
 
     // ---- band shading ----------------------------------------------------
+    DeviceBlock bandArgs;
     DeviceBlock bandOut0;
     DeviceBlock bandOut1;
     DeviceBlock seamTable;

@@ -403,7 +403,7 @@ struct FramePacket {
     std::uint32_t index = 0;
     bool isRgb48 = false;
     render::ImageRGBAf image;
-    std::vector<std::uint8_t> rgb48;
+    render::Rgb48Buffer rgb48;
 };
 
 /// Bounded queue of rendered frames feeding the writer thread.
@@ -443,6 +443,11 @@ public:
         m_closed = true;
         m_notEmpty.notify_all();
         m_notFull.notify_all();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_items.clear();
     }
 
 private:
@@ -726,10 +731,10 @@ public:
     }
 
     /// Take a recycled rgb48le byte buffer (zero allocation after warm-up).
-    [[nodiscard]] std::vector<std::uint8_t> acquireRgb48() {
+    [[nodiscard]] render::Rgb48Buffer acquireRgb48() {
         std::lock_guard<std::mutex> lock(m_poolMutex);
         if (!m_freeRgb48.empty()) {
-            std::vector<std::uint8_t> buf = std::move(m_freeRgb48.back());
+            render::Rgb48Buffer buf = std::move(m_freeRgb48.back());
             m_freeRgb48.pop_back();
             return buf;
         }
@@ -737,7 +742,7 @@ public:
     }
 
     /// Return an unused rgb48le byte buffer to the recycle pool.
-    void recycleRgb48(std::vector<std::uint8_t> buf) {
+    void recycleRgb48(render::Rgb48Buffer buf) {
         if (buf.capacity() == 0) {
             return;
         }
@@ -757,7 +762,7 @@ public:
     }
 
     /// Queue one pre-packed rgb48le video frame (blocks while the queue is full).
-    void pushRgb48(std::uint32_t index, std::vector<std::uint8_t> rgb48) {
+    void pushRgb48(std::uint32_t index, render::Rgb48Buffer rgb48) {
         FramePacket pkt;
         pkt.index = index;
         pkt.isRgb48 = true;
@@ -839,6 +844,12 @@ private:
         if (m_writer.joinable()) {
             m_writer.join();
         }
+        // Release any queued or recycled buffers (including HIP pinned host
+        // buffers) before HostContext::shutdown() tears down the GPU runtime.
+        m_queue.clear();
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        m_freeRgb48.clear();
+        m_freeImages.clear();
     }
 
     std::string m_out;
@@ -850,7 +861,7 @@ private:
     FrameQueue m_queue{3};
     std::mutex m_poolMutex;
     std::vector<render::ImageRGBAf> m_freeImages;
-    std::vector<std::vector<std::uint8_t>> m_freeRgb48;
+    std::vector<render::Rgb48Buffer> m_freeRgb48;
     std::thread m_writer;
     std::atomic<bool> m_failed{false};
     std::string m_error;
@@ -1208,8 +1219,9 @@ int runRender(const RenderOptions& o) {
         const std::uint32_t f = timeline.identity() ? tf : timeline.sampleFor(tf);
         const bool nextHolds = !timeline.identity() && tf < last && timeline.sampleFor(tf + 1u) == f;
         if (useRgb48 && heldRgb48 && heldSample == f) {
-            std::vector<std::uint8_t> copy = sink.acquireRgb48();
-            copy.assign(heldRgb48->begin(), heldRgb48->end());
+            render::Rgb48Buffer copy = sink.acquireRgb48();
+            copy.resizeHost(heldRgb48->size());
+            std::memcpy(copy.data(), heldRgb48->data(), heldRgb48->size());
             sink.pushRgb48(tf, std::move(copy));
             if (!nextHolds) {
                 heldRgb48.reset();
@@ -1450,7 +1462,7 @@ int runRender(const RenderOptions& o) {
             break;
         }
         if (useRgb48) {
-            std::vector<std::uint8_t> rgb48 = sink.acquireRgb48();
+            render::Rgb48Buffer rgb48 = sink.acquireRgb48();
             const Status st = P.renderer->renderIntoRgb48(job.value(), rgb48);
             if (!st.ok()) {
                 sink.recycleRgb48(std::move(rgb48));
@@ -1459,7 +1471,7 @@ int runRender(const RenderOptions& o) {
                 break;
             }
             if (nextHolds) {
-                heldRgb48 = rgb48;
+                heldRgb48.emplace(rgb48.data(), rgb48.data() + rgb48.size());
                 heldSample = f;
             }
             sink.pushRgb48(tf, std::move(rgb48));
@@ -2156,11 +2168,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     // renderer supports it (e.g. AMD HIP), bypassing 472 MB float32 RGBA
     // readback, per-frame host copies, and single-threaded CPU rgb48 packing.
     bool useRgb48Path = sink.isVideo();
-    const auto renderOneRgb48 = [&](std::uint32_t f, pr::RenderPurpose purpose, std::vector<std::uint8_t>& outRgb48,
-                                    bool& final, bool& supported) -> bool {
+    const auto renderOneRgb48 = [&](std::uint32_t f, pr::RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
+                                    bool& final, bool& supported,
+                                    std::optional<std::uint32_t> prefetchNextSample) -> bool {
         const std::uint32_t sample = clip->ownSourceFrameFor(f);
         std::lock_guard<std::mutex> lock(clip->lock());
-        auto rendered = clip->renderFrameRgb48(sample, geometry, false, purpose, outRgb48);
+        auto rendered =
+            clip->renderFrameRgb48(sample, geometry, false, purpose, outRgb48, -1, prefetchNextSample);
         if (!rendered.ok()) {
             if (sample == f) {
                 std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(rendered.error().toString()).c_str());
@@ -2202,13 +2216,14 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
 
         const auto tRenderStart = std::chrono::steady_clock::now();
         bool wroteRgb48 = false;
-        std::vector<std::uint8_t> rgb48;
+        render::Rgb48Buffer rgb48;
         render::ImageRGBAf frame;
 
         if (useRgb48Path) {
             if (heldRgb48 && heldRgb48Sample == sample && !playbackCheck) {
                 rgb48 = sink.acquireRgb48();
-                rgb48.assign(heldRgb48->begin(), heldRgb48->end());
+                rgb48.resizeHost(heldRgb48->size());
+                std::memcpy(rgb48.data(), heldRgb48->data(), heldRgb48->size());
                 final = true;
                 ++finalAtOnce;
                 wroteRgb48 = true;
@@ -2218,8 +2233,15 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
             } else {
                 heldRgb48.reset();
                 rgb48 = sink.acquireRgb48();
+                std::optional<std::uint32_t> nextPrefetch;
+                if (f < last && !playbackCheck) {
+                    const std::uint32_t nextSample = clip->ownSourceFrameFor(f + 1u);
+                    if (nextSample != sample) {
+                        nextPrefetch = nextSample;
+                    }
+                }
                 bool supported = false;
-                if (!renderOneRgb48(f, framePurpose, rgb48, final, supported)) {
+                if (!renderOneRgb48(f, framePurpose, rgb48, final, supported, nextPrefetch)) {
                     sink.recycleRgb48(std::move(rgb48));
                     exitCode = kExitRuntime;
                     break;
@@ -2230,7 +2252,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                         const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
                         while (!final && std::chrono::steady_clock::now() < deadline) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                            if (!renderOneRgb48(f, purpose, rgb48, final, supported)) {
+                            if (!renderOneRgb48(f, purpose, rgb48, final, supported, std::nullopt)) {
                                 sink.recycleRgb48(std::move(rgb48));
                                 exitCode = kExitRuntime;
                                 break;
@@ -2249,7 +2271,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                         neverFinal += (!final && (interactivePass || playOnce)) ? 1u : 0u;
                     }
                     if (nextHolds && final && !playbackCheck) {
-                        heldRgb48 = rgb48;
+                        heldRgb48.emplace(rgb48.data(), rgb48.data() + rgb48.size());
                         heldRgb48Sample = sample;
                     }
                 } else {

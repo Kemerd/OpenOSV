@@ -62,7 +62,7 @@ public:
     /// Reuses `out`'s allocation across same-sized frames (IRenderer::renderInto).
     Status renderInto(const RenderJob& job, ImageRGBAf& out) override;
     [[nodiscard]] bool supportsRgb48() const noexcept override { return true; }
-    Status renderIntoRgb48(const RenderJob& job, std::vector<std::uint8_t>& outRgb48) override;
+    Status renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) override;
     [[nodiscard]] const char* name() const noexcept override { return "hip"; }
 
     /// Render and leave the result on the device.  Returns the float4 buffer

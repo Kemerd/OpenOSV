@@ -56,6 +56,7 @@
 #include "osv/meta/MetadataTrack.h"
 #include "osv/meta/Types.h"
 #include "osv/render/ImageRGBAf.h"
+#include "osv/render/Renderer.h"
 #include "osv/render/LensShading.h"  // [WP-VIGNETTE]
 #include "osv/render/MeshWarp.h"     // [WP-M] the one correction field
 #include "osv/render/ParallaxWarp.h"
@@ -501,11 +502,14 @@ public:
     /// when the active renderer supports GPU-side rgb48le packing (e.g. AMD HIP).
     /// Returns `true` when `outRgb48` was written, or `false` when the active
     /// renderer does not support rgb48le output (caller should use renderFrame()).
+    /// When `prefetchNextSample` is set, the next sequential frame's decode is
+    /// overlapped asynchronously with this frame's GPU stitch/readback.
     ///
     /// The caller MUST hold lock() for the whole call.
     [[nodiscard]] Result<bool> renderFrameRgb48(std::uint32_t index, const OutputGeometry& geometry, bool draft,
-                                                RenderPurpose purpose, std::vector<std::uint8_t>& outRgb48,
-                                                int outputTransfer = -1);
+                                                RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
+                                                int outputTransfer = -1,
+                                                std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
 
     /// Backend that served the last renderFrame() ("cpu", "cuda", "opencl";
     /// empty before the first frame).
@@ -1601,6 +1605,27 @@ private:
     video::FramePair m_deviceHostPair;
     /// FramePath of the last renderFrameToHost(), atomic for lastFramePath().
     std::atomic<int> m_lastFramePath{0};
+
+    // ---- Async 1-frame decode prefetch (sequential video renders) ----------
+    // Overlaps frame N+1 D3D11VA/software decode with frame N GPU stitch and
+    // readback.  The worker never takes m_mutex and never replaces m_reader;
+    // readPair(), ensureReader(), and releaseHeavy() wait for or stop it first.
+    void decodePrefetchLoop();
+    void startDecodePrefetchLocked(std::uint32_t nextIndex);
+    void waitDecodePrefetchIdle() noexcept;
+    [[nodiscard]] std::optional<video::FramePair> takePrefetchedPairLocked(std::uint32_t index);
+    void stopDecodePrefetch() noexcept;
+
+    std::mutex m_prefetchMutex;
+    std::condition_variable m_prefetchCv;
+    std::thread m_prefetchThread;
+    bool m_prefetchStop = false;
+    bool m_prefetchRequested = false;
+    bool m_prefetchBusy = false;
+    std::uint32_t m_prefetchTarget = kNoHostPair;
+    bool m_prefetchHasResult = false;
+    std::uint32_t m_prefetchResultIndex = kNoHostPair;
+    std::optional<Result<video::FramePair>> m_prefetchResult;
 
     // ---- [WP-STEADY] per-clip lens alignment and steady seam corrections -----
     // (SteadyStage.h, render/LensAlign.h, render/ClipSteady.h).  Guarded by
