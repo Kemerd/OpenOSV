@@ -6,6 +6,14 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ## [Unreleased]
 
+## [Remix 0.6.5.1] - 2026-12-31
+
+A playback fix for NVIDIA cards. This version has not been tried on an AMD card yet.
+
+### Fixed
+
+* **Playback in DaVinci Resolve no longer stays slow after switching between clips** (NVIDIA). A clip opened while the graphics card was full dropped to decoding on the processor and never left it. It now returns to the GPU decoder once there is memory, and clips you are not looking at give their video memory back when another one needs it. The same applies in VEGAS Pro.
+
 ## [Remix 0.6.5] - 2026-12-31
 
 **OpenOSV Remix.** Everything this fork has changed since OpenOSV 0.6.5: native AMD rendering, faster exports, viewer controls in DaVinci Resolve, and encoder tuning in OpenOSV Studio.

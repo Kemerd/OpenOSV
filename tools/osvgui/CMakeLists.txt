@@ -65,6 +65,12 @@ if(WIN32)
 
   # ---- VERSIONINFO and the icon, as GLFW_ICON so GLFW uses it for the window ----
   set(OSVGUI_ICON_FILE "${_osvgui_ico}")
+  # Windows wants four numbers; the fourth is set only between two releases
+  # of the version this is based on.
+  set(_osvgui_version_tweak 0)
+  if(PROJECT_VERSION_TWEAK)
+    set(_osvgui_version_tweak ${PROJECT_VERSION_TWEAK})
+  endif()
   configure_file(osvgui.rc.in "${CMAKE_CURRENT_BINARY_DIR}/osvgui.rc" @ONLY)
   target_sources(osvgui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/osvgui.rc" "${_osvgui_ico}")
   set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/osvgui.rc" PROPERTIES OBJECT_DEPENDS "${_osvgui_ico}")

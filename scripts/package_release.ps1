@@ -435,7 +435,7 @@ function Get-ProjectVersion {
         throw "Cannot find '$cmakeLists'."
     }
     $text = Get-Content -LiteralPath $cmakeLists -Raw
-    $match = [regex]::Match($text, '(?s)project\s*\(\s*openosv\s+VERSION\s+(\d+\.\d+\.\d+)')
+    $match = [regex]::Match($text, '(?s)project\s*\(\s*openosv\s+VERSION\s+(\d+\.\d+\.\d+(?:\.\d+)?)')
     if (-not $match.Success) {
         throw "No 'project(openosv VERSION x.y.z' in '$cmakeLists'."
     }
@@ -3062,6 +3062,13 @@ function Write-ResolveReleaseNotes {
     param([string] $Path, [string] $Version, [string] $Commit, $Zip, [string] $FfmpegVersion)
     $tag = "$($script:RemixTagPrefix)$Version"
     $requirements = (Get-RequirementLines -Editor Resolve | ForEach-Object { "* $_" }) -join "`n"
+    # What is new: this version's own section of the changelog.
+    $changelog = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'CHANGELOG.md')).Replace("`r`n", "`n")
+    $section = [regex]::Match($changelog, "(?ms)^## \[Remix $([regex]::Escape($Version))\][^\n]*\n(.*?)(?=^## \[|\z)")
+    if (-not $section.Success) {
+        throw "CHANGELOG.md has no '## [Remix $Version]' section."
+    }
+    $new = $section.Groups[1].Value.Trim()
     $text = @'
 DJI Osmo 360 footage in DaVinci Resolve, with native AMD rendering, faster exports and viewer controls. A fork of [OpenOSV](https://github.com/Kemerd/OpenOSV) 0.6.5.
 
@@ -3078,6 +3085,10 @@ It has the Resolve plug-ins (OpenOSV Source and OpenOSV 360 Reframe), OpenOSV St
 OpenOSV Studio needs no install: run `cli\osvgui.exe`. To export video it needs FFmpeg: `winget install Gyan.FFmpeg`.
 
 To uninstall, close Resolve and double-click `Uninstall.cmd`. Guide: [`docs/RESOLVE.md`](@PROJECT@/blob/@TAG@/docs/RESOLVE.md).
+
+## What's new in @VERSION@
+
+@NEW@
 
 ## What's different from OpenOSV 0.6.5
 
@@ -3097,7 +3108,8 @@ Built from commit `@COMMIT@`.
 '@
     $text = $text.Replace('@ZIP@', $Zip.Name).Replace('@PROJECT@', $script:ProjectUrl).Replace('@TAG@', $tag).
         Replace('@SIZE@', ('{0:N0}' -f ($Zip.Bytes / 1MB))).Replace('@REQUIREMENTS@', $requirements).
-        Replace('@SHA@', $Zip.Sha256).Replace('@FFMPEG@', $FfmpegVersion).Replace('@COMMIT@', $Commit)
+        Replace('@SHA@', $Zip.Sha256).Replace('@FFMPEG@', $FfmpegVersion).Replace('@COMMIT@', $Commit).
+        Replace('@VERSION@', $Version).Replace('@NEW@', $new)
     Write-Utf8File -Path $Path -Text $text
 }
 

@@ -28,7 +28,9 @@ scripts\package_release.ps1 -ResolveOnly -VcpkgRoot C:\vcpkg
 
 * It makes `dist\OpenOSV-Remix-x.y.z-resolve-windows-x64.zip` and
   `dist\RELEASE_NOTES.md`. `x.y.z` is the OpenOSV version the remix is based
-  on. The tag is `remix-vx.y.z`, because `vx.y.z` is the original's.
+  on; a remix update on the same version adds a fourth number (`0.6.5.1`). The
+  notes quote that version's changelog section. The tag is `remix-vx.y.z`,
+  because `vx.y.z` is the original's.
 * `-VcpkgRoot` must be outside your user folder: FFmpeg records the path in its
   DLLs, and the check in section 5 fails on it.
 * Publish as in section 7, with FFmpeg's source and recipe attached. Don't mark

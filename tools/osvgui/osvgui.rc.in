@@ -13,8 +13,8 @@
 GLFW_ICON ICON "@OSVGUI_ICON_FILE@"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
- PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@_osvgui_version_tweak@
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@_osvgui_version_tweak@
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -32,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "The OpenOSV Contributors"
             VALUE "FileDescription",  "OpenOSV Studio - batch rendering for DJI Osmo 360 clips"
-            VALUE "FileVersion",      "@PROJECT_VERSION@.0"
+            VALUE "FileVersion",      "@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@.@_osvgui_version_tweak@"
             VALUE "InternalName",     "osvgui"
             VALUE "LegalCopyright",   "Copyright (C) 2026 The OpenOSV Contributors. Apache-2.0."
             VALUE "OriginalFilename", "osvgui.exe"
             VALUE "ProductName",      "OpenOSV"
-            VALUE "ProductVersion",   "@PROJECT_VERSION@.0"
+            VALUE "ProductVersion",   "@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@.@_osvgui_version_tweak@"
         END
     END
     BLOCK "VarFileInfo"
