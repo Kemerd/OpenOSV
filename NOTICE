@@ -175,6 +175,10 @@ Third-party components
 * AMD HIP runtime (amdhip64)        MIT                https://github.com/ROCm/clr
   Only in builds with OSV_ENABLE_HIP.  Loaded from the user's own AMD
   installation at run time; not redistributed here.
+* ROCm device library               NCSA               https://github.com/ROCm/llvm-project
+  Copyright (c) 2014-2016 Advanced Micro Devices, Inc.  Compiled into the HIP
+  kernels, with parts of the HIP headers (MIT), in builds with OSV_ENABLE_HIP.
+  Its licence is in cmake/licenses/ROCm-Device-Libs.txt.
 
 The Premiere Pro plug-ins are built against the Adobe Premiere Pro and After
 Effects SDKs, which are not redistributable and are not in this repository;

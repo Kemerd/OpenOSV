@@ -26,7 +26,11 @@ if not defined DEVCMD (
   exit /b 1
 )
 
+rem VsDevCmd.bat points VCPKG_ROOT at the vcpkg bundled with Visual Studio;
+rem keep the caller's own.
+set "OSV_VCPKG_ROOT=%VCPKG_ROOT%"
 call "%DEVCMD%" -arch=x64 -host_arch=x64 -no_logo >nul
+if defined OSV_VCPKG_ROOT set "VCPKG_ROOT=%OSV_VCPKG_ROOT%"
 if not defined VCPKG_ROOT set "VCPKG_ROOT=C:\vcpkg"
 %*
 exit /b %ERRORLEVEL%

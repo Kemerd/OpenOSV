@@ -15,6 +15,27 @@ What people download is one zip per editor: unzip, double-click
 * `OpenOSV-x.y.z-vegas-windows-x64.zip`: the same OpenFX bundle plus the VEGAS
   Pro extension.
 
+## The remix's download
+
+OpenOSV Remix publishes one zip, for DaVinci Resolve on Windows. It needs
+neither the Adobe SDKs nor VEGAS Pro, only the setup for the
+[`openosv-remix` build](BUILDING.md#openosv-remix-amd-and-nvidia-in-one-build).
+Commit and push first: the package records the commit.
+
+```powershell
+scripts\package_release.ps1 -ResolveOnly -VcpkgRoot C:\vcpkg
+```
+
+* It makes `dist\OpenOSV-Remix-x.y.z-resolve-windows-x64.zip` and
+  `dist\RELEASE_NOTES.md`. `x.y.z` is the OpenOSV version the remix is based
+  on. The tag is `remix-vx.y.z`, because `vx.y.z` is the original's.
+* `-VcpkgRoot` must be outside your user folder: FFmpeg records the path in its
+  DLLs, and the check in section 5 fails on it.
+* Publish as in section 7, with FFmpeg's source and recipe attached. Don't mark
+  it as a pre-release, or the README's `releases/latest` link won't find it.
+
+The rest of this page is the original's release, one zip per editor.
+
 ## What you need
 
 * The development setup from [`BUILDING.md`](BUILDING.md): Visual Studio 2022,

@@ -48,10 +48,24 @@ The [changelog](CHANGELOG.md) has the full list, fixes included.
 
 ## Get it
 
-There's no download yet, so build it from source. The original's release zips
-don't include any of these changes. On Windows you need Visual Studio 2022,
-CMake 3.28+, vcpkg, CUDA 12.8+ **and** the AMD HIP SDK 6.4, whichever card you
-have:
+**[Download the latest release](https://github.com/Italiandevil0505/openosv-remix/releases/latest)**
+for DaVinci Resolve on Windows. It works with AMD and NVIDIA cards.
+
+1. Close Resolve and extract the whole zip.
+2. Double-click `Install.cmd`. The files aren't code-signed, so if SmartScreen
+   stops it, choose **More info**, then **Run anyway**.
+3. Start Resolve. On the Edit page, search **Effects > Open FX** for OpenOSV.
+
+OpenOSV Studio needs no install: run `cli\osvgui.exe` from the zip. It needs
+FFmpeg to export video: `winget install Gyan.FFmpeg`.
+
+The Premiere Pro, VEGAS Pro and Mac versions are still in the source, but the
+remix has no download for them.
+
+### Build it yourself
+
+On Windows you need Visual Studio 2022, CMake 3.28+, vcpkg, CUDA 12.8+ **and**
+the AMD HIP SDK 6.4, whichever card you have:
 
 ```powershell
 $env:VCPKG_ROOT = "C:\vcpkg"

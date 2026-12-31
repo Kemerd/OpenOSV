@@ -6,6 +6,8 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ## [Unreleased]
 
+## [Remix 0.6.5] - 2026-12-31
+
 **OpenOSV Remix.** Everything this fork has changed since OpenOSV 0.6.5: native AMD rendering, faster exports, viewer controls in DaVinci Resolve, and encoder tuning in OpenOSV Studio.
 
 ### Added
@@ -19,6 +21,7 @@ All notable changes to OpenOSV are documented here. The format follows
 * **OpenOSV Studio** also chooses the render device, compute GPU, encoder GPU and hardware decoder.
 * **`osvtool selfcheck` needs no clip to test the GPUs:** it compares every GPU renderer, and its optical flow, with the CPU on a synthetic frame.
 * The bundled LUTs are copied to `bin/luts` when `osvtool` is built.
+* **A DaVinci Resolve download for Windows,** with OpenOSV Studio and `osvtool`. `scripts/package_release.ps1 -ResolveOnly` makes it without the Adobe SDKs or VEGAS Pro.
 
 ### Changed
 
@@ -41,6 +44,7 @@ All notable changes to OpenOSV are documented here. The format follows
 * The filter's OpenCL kernels build with NVIDIA's OpenCL 3.0 compiler.
 * `osvtool render` says why it stops when CUDA can no longer write NVENC surfaces, and `build_amd.ps1` fails when `selfcheck` does.
 * `osv_tests` starts on PCs without AMD's HIP runtime.
+* `scripts/vsdev.cmd` keeps your `VCPKG_ROOT`; Visual Studio's own vcpkg no longer replaces it.
 
 ## [0.6.5] - 2026-11-18
 

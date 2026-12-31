@@ -115,6 +115,12 @@
     OpenFX bundle but no VEGAS extension fails the package: the extension
     needs ScriptPortal.Vegas.dll from a VEGAS Pro install to build.
 
+.PARAMETER ResolveOnly
+    Make the DaVinci Resolve package alone, from the openosv-remix preset
+    (AMD HIP, CUDA and OpenCL in one build) in build\release-resolve.  It
+    needs neither the Adobe SDKs nor VEGAS Pro.  This is how OpenOSV Remix's
+    download is made.
+
 .PARAMETER PrivateRules
     A local text file of extra strings no shipped file may contain, kept
     OUTSIDE the repository because the strings themselves are private.
@@ -129,6 +135,10 @@
 .EXAMPLE
     scripts\package_release.ps1
     Builds everything and packages it.
+
+.EXAMPLE
+    scripts\package_release.ps1 -ResolveOnly
+    Builds and packages the DaVinci Resolve download alone.
 
 .EXAMPLE
     scripts\package_release.ps1 -SkipBuild
@@ -150,6 +160,7 @@ param(
     [ValidateRange(0, 256)]
     [int] $Jobs = 0,
     [switch] $SkipVegas,
+    [switch] $ResolveOnly,
     [string] $PrivateRules = (Join-Path $env:LOCALAPPDATA 'OpenOSV\release-hygiene.txt')
 )
 
@@ -167,6 +178,16 @@ $script:RepoRoot = Split-Path -Parent $PSScriptRoot
 # The configure preset a release is built from, and where it goes.
 $script:Preset = 'windows-msvc-premiere-release'
 $script:DefaultBuildDir = Join-Path $script:RepoRoot 'build\release-package'
+if ($ResolveOnly) {
+    $script:Preset = 'openosv-remix'
+    $script:DefaultBuildDir = Join-Path $script:RepoRoot 'build\release-resolve'
+    $SkipVegas = $true
+}
+
+# Where the -ResolveOnly package's texts point: this fork, whose releases are
+# tagged remix-v<version> because v<version> is the original's own tag.
+$script:ProjectUrl = 'https://github.com/Italiandevil0505/openosv-remix'
+$script:RemixTagPrefix = 'remix-v'
 
 # The three modules install_plugins.ps1 installs (the same list it keeps).
 $script:PluginModules = @('OpenOSVImporter.prm', 'Open360Reframe.aex', 'OpenOSVSourceSettings.aex')
@@ -195,8 +216,9 @@ $script:VegasExtensionFiles = @('OpenOSV.Vegas.dll', 'OpenOSV.Vegas.Core.dll')
 $script:ExpectedCudaArchitectures = '75-real;86-real;89-real;120-real;120-virtual'
 
 # DLLs a module may import that are neither ours nor Windows': the NVIDIA
-# driver installs nvcuda.dll (delay-loaded, only touched on an NVIDIA GPU).
-$script:DriverDlls = @('nvcuda.dll')
+# driver installs nvcuda.dll and AMD's installs amdhip64_6.dll (both
+# delay-loaded, only touched when that maker's GPU is there).
+$script:DriverDlls = @('nvcuda.dll', 'amdhip64_6.dll')
 
 # ---------------------------------------------------------------------------
 #  Third-party components, by vcpkg port.
@@ -586,6 +608,11 @@ function Invoke-ReleaseBuild {
     if ($Jobs -gt 0) {
         $buildArgs += [string]$Jobs
     }
+    if ($ResolveOnly) {
+        # Only what the package holds: the VEGAS extension's targets would
+        # need the .NET SDK.
+        $buildArgs += @('--target', 'osvtool', 'osvgui', 'OpenOSV', 'OpenOSVBundleTool')
+    }
     Invoke-Streamed -What 'CMake build' -FilePath 'cmake' -Arguments $buildArgs
 }
 
@@ -607,7 +634,7 @@ function Get-BuildInfo {
     if ($buildType -ne 'Release') {
         throw "'$Dir' is a '$buildType' build. Package a Release build (the $($script:Preset) preset)."
     }
-    if ((Get-CacheValue $cache 'OSV_BUILD_PREMIERE') -notmatch '^(ON|TRUE|1|YES)$') {
+    if (-not $ResolveOnly -and (Get-CacheValue $cache 'OSV_BUILD_PREMIERE') -notmatch '^(ON|TRUE|1|YES)$') {
         throw "'$Dir' was configured without the Premiere plug-ins (OSV_BUILD_PREMIERE is off)."
     }
 
@@ -617,7 +644,7 @@ function Get-BuildInfo {
         $stage = Join-Path $Dir 'plugins\OpenOSV'
     }
     $stage = [System.IO.Path]::GetFullPath($stage)
-    foreach ($module in $script:PluginModules) {
+    foreach ($module in @($script:PluginModules | Where-Object { -not $ResolveOnly })) {
         if (-not (Test-Path -LiteralPath (Join-Path $stage $module) -PathType Leaf)) {
             throw "The build has no '$module' in '$stage'. Build the $($script:Preset) preset completely first."
         }
@@ -651,6 +678,22 @@ function Get-BuildInfo {
         if (-not (Test-Path -LiteralPath (Join-Path $ofxBundle $script:OfxBinary) -PathType Leaf)) {
             throw "The build has no '$($script:OfxBinary)' in '$ofxBundle'. Build the $($script:Preset) preset completely first."
         }
+    }
+
+    if ($ResolveOnly -and -not $ofxBundle) {
+        throw "'$Dir' was configured without the OpenFX bundle (OSV_BUILD_OFX is off); -ResolveOnly has nothing to package."
+    }
+
+    # AMD HIP: the kernels are compiled in, so AMD's licences ship with them.
+    $hipRoot = $null
+    if ((Get-CacheValue $cache 'OSV_ENABLE_HIP') -match '^(ON|TRUE|1|YES)$') {
+        $hipRoot = Get-CacheValue $cache 'OSV_HIP_ROOT'
+        if (-not $hipRoot -or -not (Test-Path -LiteralPath (Join-Path $hipRoot 'include\hip\hip_runtime.h') -PathType Leaf)) {
+            throw "The build's AMD HIP SDK '$hipRoot' is gone; HIP's licence text comes from it."
+        }
+    }
+    elseif ($ResolveOnly) {
+        throw "'$Dir' was configured without AMD HIP (OSV_ENABLE_HIP is off), which the Resolve package's texts promise."
     }
 
     # The VEGAS extension: two managed assemblies the VEGAS package needs.
@@ -748,6 +791,7 @@ function Get-BuildInfo {
         Share        = $share
         Cuda         = $cuda
         OfxBundle    = $ofxBundle
+        HipRoot      = $hipRoot
         VegasExtension = $vegasExtension
         FfmpegBanner = if ($ffmpegLine.Count -gt 0) { $ffmpegLine[0].Trim() } else { '' }
     }
@@ -1484,6 +1528,13 @@ function Get-RequirementLines {
         )
     }
     if ($Editor -eq 'Resolve') {
+        if ($ResolveOnly) {
+            $gpu = @(
+                $gpu[0],
+                'AMD: Radeon RX 5000 series (RDNA 1) or later through HIP, which comes with the graphics driver. Tested on an RX 6700S; other cards are untested. When HIP cannot be used, OpenCL takes over.',
+                'Intel: OpenCL, through the graphics driver. No usable GPU: the CPU renders, slower.'
+            )
+        }
         return @(
             'Windows 10 or 11, 64-bit.',
             'DaVinci Resolve, free or Studio (first run on Resolve 21).'
@@ -1659,7 +1710,7 @@ DJI Osmo 360 .OSV files in DaVinci Resolve, free or Studio: stitched,
 converted and reframed by the same engine as OpenOSV's Premiere Pro
 plug-ins, as two OpenFX effects. A preview: tested against a mock OpenFX
 host, and run in Resolve 21 (free) on Windows. Please report what you see.
-Free and open source (Apache-2.0): https://github.com/Kemerd/OpenOSV
+Free and open source (Apache-2.0): @PROJECT@
 @OTHER@
 Built from commit @COMMIT@.
 
@@ -1707,7 +1758,7 @@ A generator has no audio. Take the clip's own track out and put it under
 the generator:
     cli\osvtool.exe extract CAM_0001.OSV --audio CAM_0001.aac
 
-The full guide: https://github.com/Kemerd/OpenOSV/blob/main/docs/RESOLVE.md
+The full guide: @GUIDE@
 
 
 UNINSTALL
@@ -1753,7 +1804,7 @@ TROUBLE
   %LOCALAPPDATA%\OpenOSV\OpenOSVOfx.log.
 * "Running scripts is disabled": your organisation sets PowerShell's
   policy centrally, and it wins. Ask whoever runs your IT.
-* Anything else: https://github.com/Kemerd/OpenOSV/issues
+* Anything else: @PROJECT@/issues
 '@
     # Where the Premiere Pro download is.
     $other = ''
@@ -1761,8 +1812,23 @@ TROUBLE
         $other = "`nEditing in Premiere Pro? That is the other download on the same`nrelease page: $PremiereZip`n"
     }
     $title = "OpenOSV $Version for DaVinci Resolve, Windows x64"
+    $project = 'https://github.com/Kemerd/OpenOSV'
+    $guide = "$project/blob/main/docs/RESOLVE.md"
+    if ($ResolveOnly) {
+        $title = "OpenOSV Remix $Version for DaVinci Resolve, Windows x64"
+        $project = $script:ProjectUrl
+        $guide = "$project/blob/$($script:RemixTagPrefix)$Version/docs/RESOLVE.md"
+        $other = "`nOpenOSV Remix is a fork of OpenOSV by Kemerd and contributors`n(https://github.com/Kemerd/OpenOSV), with native AMD rendering and`nfaster exports.`n"
+        # The remix has on-screen controls in Resolve's viewer.
+        $text = $text.Replace("`r`n", "`n").Replace("`n`nColour Output defaults", ("`n`n" +
+            "Aim in the viewer: with the clip selected, choose Open FX Overlay in the`n" +
+            "menu at the viewer's lower left, then drag the picture to pan and tilt,`n" +
+            "a side arc to roll, a corner grip to zoom. OpenOSV Source shows it only`n" +
+            "in Reframed view.`n`nColour Output defaults"))
+    }
     $text = $text.Replace('@TITLE@', ($title + "`n" + ('=' * $title.Length))).Replace('@COMMIT@', $Commit).
-        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other)
+        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other).
+        Replace('@PROJECT@', $project).Replace('@GUIDE@', $guide)
     Write-AsciiFile -Path (Join-Path $Package 'README.txt') -Text $text -LineEnding CRLF
 }
 
@@ -1898,7 +1964,8 @@ TROUBLE
     }
     $title = "OpenOSV $Version for VEGAS Pro, Windows x64"
     $text = $text.Replace('@TITLE@', ($title + "`n" + ('=' * $title.Length))).Replace('@COMMIT@', $Commit).
-        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other)
+        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other).
+        Replace('@PROJECT@', $project).Replace('@GUIDE@', $guide)
     Write-AsciiFile -Path (Join-Path $Package 'README.txt') -Text $text -LineEnding CRLF
 }
 
@@ -2114,9 +2181,10 @@ The build recipe and the patches it applies (vcpkg port ffmpeg
 To rebuild: check out vcpkg at @BASELINE@ and run
     vcpkg install "ffmpeg[@FEATURELIST@]:x64-windows"
 
-OpenOSV's own source: https://github.com/Kemerd/OpenOSV
+OpenOSV's own source: @PROJECT@
 '@
-    $text = $text.Replace('@VERSION@', $version).Replace('@PORTVERSION@', $portVersion).
+    $project = if ($ResolveOnly) { $script:ProjectUrl } else { 'https://github.com/Kemerd/OpenOSV' }
+    $text = $text.Replace('@VERSION@', $version).Replace('@PORTVERSION@', $portVersion).Replace('@PROJECT@', $project).
         Replace('@BANNER@', ($Build.FfmpegBanner -replace '^ffmpeg\s*:\s*', 'libraries: ')).
         Replace('@FILES@', ($ShippedFfmpeg -join "`n            ")).
         Replace('@OPTIONS@', $options).
@@ -2254,6 +2322,25 @@ function Write-Licenses {
         $rows.Add('    licence : NVIDIA CUDA Toolkit End User License Agreement, NVIDIA-CUDA-EULA.txt')
         $rows.Add('              (it lists the static runtime among the redistributable files)')
         $rows.Add((Format-Wrapped -Text "compiled into $cudaWhere" -First '    where   : ' -Rest '              '))
+        $rows.Add('')
+    }
+
+    # AMD HIP: its headers and ROCm's device library are compiled into the
+    # GPU kernels.  The runtime itself is the driver's and is not shipped.
+    if ($Build.HipRoot) {
+        $header = [System.IO.File]::ReadAllText((Join-Path $Build.HipRoot 'include\hip\hip_runtime.h'))
+        $notice = [regex]::Match($header, '(?s)^\s*/\*\s*(Copyright.*?)\s*\*/')
+        $deviceLibs = Join-Path $script:RepoRoot 'cmake\licenses\ROCm-Device-Libs.txt'
+        if (-not $notice.Success -or -not (Test-Path -LiteralPath $deviceLibs -PathType Leaf)) {
+            throw 'The licence texts of AMD HIP or the ROCm device library were not found.'
+        }
+        $amd = "AMD HIP headers`n===============`n`n" + ($notice.Groups[1].Value -replace "`r`n", "`n") +
+            "`n`n`n" + ([System.IO.File]::ReadAllText($deviceLibs) -replace "`r`n", "`n")
+        Write-AsciiFile -Path (Join-Path $target 'AMD-HIP.txt') -Text $amd -LineEnding CRLF
+        $hipWhere = (@('osvtool.exe', 'OpenOSV.ofx') | Where-Object { $shippedNames -contains $_.ToLowerInvariant() }) -join ', '
+        $rows.Add('AMD HIP headers and ROCm device library')
+        $rows.Add('    licence : MIT, and University of Illinois/NCSA; AMD-HIP.txt')
+        $rows.Add((Format-Wrapped -Text "compiled into the GPU code in $hipWhere" -First '    where   : ' -Rest '              '))
         $rows.Add('')
     }
 
@@ -2968,6 +3055,52 @@ Built from @COMMIT@.
     Write-Utf8File -Path $Path -Text $text
 }
 
+# ---------------------------------------------------------------------------
+#  dist\RELEASE_NOTES.md for -ResolveOnly: short, one download.
+# ---------------------------------------------------------------------------
+function Write-ResolveReleaseNotes {
+    param([string] $Path, [string] $Version, [string] $Commit, $Zip, [string] $FfmpegVersion)
+    $tag = "$($script:RemixTagPrefix)$Version"
+    $requirements = (Get-RequirementLines -Editor Resolve | ForEach-Object { "* $_" }) -join "`n"
+    $text = @'
+DJI Osmo 360 footage in DaVinci Resolve, with native AMD rendering, faster exports and viewer controls. A fork of [OpenOSV](https://github.com/Kemerd/OpenOSV) 0.6.5.
+
+**Download: [`@ZIP@`](@PROJECT@/releases/download/@TAG@/@ZIP@)** (Windows, @SIZE@ MB)
+
+It has the Resolve plug-ins (OpenOSV Source and OpenOSV 360 Reframe), OpenOSV Studio, `osvtool` and the D-Log M LUTs. There is no Premiere Pro, VEGAS Pro or Mac download here; their code is still in the source.
+
+## Install
+
+1. Close DaVinci Resolve.
+2. Extract the whole zip and double-click **`Install.cmd`**. The files aren't code-signed, so SmartScreen may step in: **More info**, then **Run anyway**. Windows then asks for administrator rights.
+3. Start Resolve. On the Edit page, open **Effects > Open FX** and search for **OpenOSV**.
+
+OpenOSV Studio needs no install: run `cli\osvgui.exe`. To export video it needs FFmpeg: `winget install Gyan.FFmpeg`.
+
+To uninstall, close Resolve and double-click `Uninstall.cmd`. Guide: [`docs/RESOLVE.md`](@PROJECT@/blob/@TAG@/docs/RESOLVE.md).
+
+## What's different from OpenOSV 0.6.5
+
+See the [README](@PROJECT@/blob/@TAG@/README.md) for a comparison and speeds, and the [changelog](@PROJECT@/blob/@TAG@/CHANGELOG.md) for the full list.
+
+## Requirements
+
+@REQUIREMENTS@
+
+## Checksum and licences
+
+SHA-256 of the zip: `@SHA@`
+
+OpenOSV is Apache-2.0. The zip's `licenses` folder has the licence of everything else in it. FFmpeg @FFMPEG@ is used under the LGPL-2.1, dynamically linked, with no GPL or nonfree parts; its source and build recipe are attached below.
+
+Built from commit `@COMMIT@`.
+'@
+    $text = $text.Replace('@ZIP@', $Zip.Name).Replace('@PROJECT@', $script:ProjectUrl).Replace('@TAG@', $tag).
+        Replace('@SIZE@', ('{0:N0}' -f ($Zip.Bytes / 1MB))).Replace('@REQUIREMENTS@', $requirements).
+        Replace('@SHA@', $Zip.Sha256).Replace('@FFMPEG@', $FfmpegVersion).Replace('@COMMIT@', $Commit)
+    Write-Utf8File -Path $Path -Text $text
+}
+
 # ===========================================================================
 #  Main
 # ===========================================================================
@@ -2994,7 +3127,8 @@ try {
     # One package per editor: what a Premiere Pro user and a DaVinci Resolve
     # user each install, and nothing of the other's.
     $premiereName = "OpenOSV-$version-premiere-windows-x64"
-    $resolveName = "OpenOSV-$version-resolve-windows-x64"
+    $product = if ($ResolveOnly) { 'OpenOSV-Remix' } else { 'OpenOSV' }
+    $resolveName = "$product-$version-resolve-windows-x64"
     $vegasName = "OpenOSV-$version-vegas-windows-x64"
     Write-Step "OpenOSV $version, Windows x64"
 
@@ -3027,19 +3161,24 @@ try {
     New-Directory $OutDir
 
     # The Premiere Pro package.
-    $premiere = New-EmptyPackage (Join-Path $OutDir $premiereName)
-    Write-Step "Assembling $premiere"
-    $pluginDlls = Copy-PluginModules -Build $build -Package $premiere
-    $premiereCliDlls = Copy-CommandLineTool -Build $build -Package $premiere
-    Test-PackagedCli -Package $premiere -Version $version
-    New-Directory (Join-Path $premiere 'scripts')
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install_plugins.ps1') -Destination (Join-Path $premiere 'scripts') -Force
+    $premiere = $null
+    $pluginDlls = @()
+    $premiereCliDlls = @()
+    if (-not $ResolveOnly) {
+        $premiere = New-EmptyPackage (Join-Path $OutDir $premiereName)
+        Write-Step "Assembling $premiere"
+        $pluginDlls = Copy-PluginModules -Build $build -Package $premiere
+        $premiereCliDlls = Copy-CommandLineTool -Build $build -Package $premiere
+        Test-PackagedCli -Package $premiere -Version $version
+        New-Directory (Join-Path $premiere 'scripts')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install_plugins.ps1') -Destination (Join-Path $premiere 'scripts') -Force
 
-    Write-Step 'Generating the LUTs with the packaged osvtool'
-    New-PackageLuts -Package $premiere
-    Copy-Presets -Package $premiere
-    Write-Step 'Staging the panel and building its .ccx with the packaged installer'
-    $ccxName = Copy-Panel -Package $premiere
+        Write-Step 'Generating the LUTs with the packaged osvtool'
+        New-PackageLuts -Package $premiere
+        Copy-Presets -Package $premiere
+        Write-Step 'Staging the panel and building its .ccx with the packaged installer'
+        $ccxName = Copy-Panel -Package $premiere
+    }
 
     # The DaVinci Resolve package, whenever the build made the OpenFX bundle.
     $resolve = $null
@@ -3055,8 +3194,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install_ofx.ps1') -Destination (Join-Path $resolve 'scripts') -Force
         # The same tables, generated above by this very build's osvtool,
         # folders and README.txt included.
-        Copy-Item -LiteralPath (Join-Path $premiere 'LUTs') -Destination $resolve -Recurse -Force
-        Write-Info 'LUTs: the set generated for the Premiere Pro package'
+        if ($premiere) {
+            Copy-Item -LiteralPath (Join-Path $premiere 'LUTs') -Destination $resolve -Recurse -Force
+            Write-Info 'LUTs: the set generated for the Premiere Pro package'
+        }
+        else {
+            Write-Step 'Generating the LUTs with the packaged osvtool'
+            New-PackageLuts -Package $resolve
+        }
     }
     else {
         Write-Warn 'The build made no OpenFX bundle (OSV_BUILD_OFX off): there is no DaVinci Resolve package.'
@@ -3092,16 +3237,20 @@ try {
     if ($resolve) {
         $resolveZipName = "$resolveName.zip"
     }
-    Copy-ProjectTexts -Package $premiere
-    Write-InstallCommands -Package $premiere
-    Write-PackageReadme -Package $premiere -Version $version -Commit $commit -CcxName $ccxName -ResolveZip $resolveZipName
-    Write-Licenses -Build $build -Package $premiere -Editor Premiere -PluginDlls $pluginDlls -CliDlls $premiereCliDlls
-    Write-Checksums -Package $premiere
-    $packages = @($premiere)
+    $packages = @()
+    if ($premiere) {
+        Copy-ProjectTexts -Package $premiere
+        Write-InstallCommands -Package $premiere
+        Write-PackageReadme -Package $premiere -Version $version -Commit $commit -CcxName $ccxName -ResolveZip $resolveZipName
+        Write-Licenses -Build $build -Package $premiere -Editor Premiere -PluginDlls $pluginDlls -CliDlls $premiereCliDlls
+        Write-Checksums -Package $premiere
+        $packages += $premiere
+    }
     if ($resolve) {
         Copy-ProjectTexts -Package $resolve
         Write-ResolveCommands -Package $resolve
-        Write-ResolveReadme -Package $resolve -Version $version -Commit $commit -PremiereZip "$premiereName.zip"
+        $premiereZip = if ($premiere) { "$premiereName.zip" } else { '' }
+        Write-ResolveReadme -Package $resolve -Version $version -Commit $commit -PremiereZip $premiereZip
         Write-Licenses -Build $build -Package $resolve -Editor Resolve -CliDlls $resolveCliDlls -OfxDlls $ofxDlls
         Write-Checksums -Package $resolve
         $packages += $resolve
@@ -3161,7 +3310,12 @@ try {
     }
 
     $notes = Join-Path $OutDir 'RELEASE_NOTES.md'
-    Write-ReleaseNotes -Path $notes -Version $version -Commit $commit -Zips $zips -FfmpegVersion $ffmpegVersion
+    if ($ResolveOnly) {
+        Write-ResolveReleaseNotes -Path $notes -Version $version -Commit $commit -Zip $zips[0] -FfmpegVersion $ffmpegVersion
+    }
+    else {
+        Write-ReleaseNotes -Path $notes -Version $version -Commit $commit -Zips $zips -FfmpegVersion $ffmpegVersion
+    }
 
     # The notes are published too, so they pass the same scan.
     Write-Step 'Hygiene scan of the release notes'
