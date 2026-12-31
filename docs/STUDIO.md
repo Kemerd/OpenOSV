@@ -1,6 +1,6 @@
 # OpenOSV Studio (`osvgui`)
 
-A small desktop app in front of [`osvtool`](../README.md#the-command-line-tool):
+A small desktop app in front of [`osvtool`](OSVTOOL.md):
 drop `.OSV` clips or whole folders on it, pick the output, press **Start**.
 It renders the queue one clip at a time with the plug-ins' own engine, so a
 render is the frame Premiere shows.

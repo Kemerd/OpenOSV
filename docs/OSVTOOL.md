@@ -1,8 +1,8 @@
 # osvtool: GPUs, encoding and speed
 
-What [`osvtool render`](../README.md#the-command-line-tool) does with your
+What `osvtool render` does with your
 graphics card, and how to change it. The recipes and everyday options are in
-the README; `osvtool render --help` lists every option. This page covers what
+the [original's README](https://github.com/Kemerd/OpenOSV/blob/v0.6.5/README.md#the-command-line-tool); `osvtool render --help` lists every option. This page covers what
 the OpenOSV Remix fork added: AMD HIP, choosing a GPU, encoding straight from
 video memory, and encoder tuning. [OpenOSV Studio](STUDIO.md) sets all of it
 from its window.
