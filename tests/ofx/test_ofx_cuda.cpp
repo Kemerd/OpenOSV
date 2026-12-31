@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1187,6 +1188,149 @@ TEST_CASE("OpenFX 1.5 CUDA source reframed direct view and sphere fallback match
         (void)Fixture::get().source.destroyInstance(*effect);
     }
     CHECK(MockHost::instance().imagesOut == 0);
+}
+
+// ---------------------------------------------------------------------------
+//  A card that fills up (hidden: it takes almost all of the VRAM, so run it by
+//  its [.vram] tag with no other GPU program open, and OSV_TEST_VERBOSE=1:
+//  which decoder served a frame shows only in the module's log)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// VRAM held by the test, standing in for the host and other programs.
+struct VramFiller {
+    CudaHost host;
+    std::vector<CUdeviceptr> blocks;
+
+    [[nodiscard]] static std::size_t freeMiB() {
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        REQUIRE(cuMemGetInfo(&freeBytes, &totalBytes) == CUDA_SUCCESS);
+        return freeBytes >> 20;
+    }
+    /// Allocate until about `target` MiB are free.
+    void leaveFree(std::size_t target) {
+        constexpr std::size_t kBlockMiB = 64;
+        REQUIRE(cuCtxSetCurrent(host.context) == CUDA_SUCCESS);
+        while (freeMiB() > target + kBlockMiB) {
+            CUdeviceptr p = 0;
+            REQUIRE(cuMemAlloc(&p, kBlockMiB << 20) == CUDA_SUCCESS);
+            blocks.push_back(p);
+        }
+    }
+    void release() {
+        if (!blocks.empty() && cuCtxSetCurrent(host.context) == CUDA_SUCCESS) {
+            for (const CUdeviceptr p : blocks) {
+                cuMemFree(p);
+            }
+        }
+        blocks.clear();
+    }
+    ~VramFiller() { release(); }
+};
+
+/// How often `text` stands in the module's (isolated) log so far.
+int logCount(const std::string& text) {
+    const char* base = std::getenv("LOCALAPPDATA");
+    REQUIRE(base);
+    std::ifstream in(std::filesystem::path(base) / "OpenOSV" / "OpenOSVOfx.log", std::ios::binary);
+    REQUIRE(in.good());
+    int count = 0;
+    for (std::string line; std::getline(in, line);) {
+        count += line.find(text) != std::string::npos ? 1 : 0;
+    }
+    return count;
+}
+
+constexpr const char* kOnGpu = "GPU frames decode on NVDEC into VRAM";
+constexpr const char* kOnHost = "GPU frames decode on the host and upload";
+
+/// Longer than an idle clip keeps its decoder, and than the first retry waits.
+void waitOutTheClocks() { std::this_thread::sleep_for(std::chrono::milliseconds(2300)); }
+
+}  // namespace
+
+TEST_CASE("a full card costs a clip its GPU decoder only while it is full", "[.vram][ofx][source][cuda][ofxgpu]") {
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the module's log");
+    }
+    VramFiller filler;
+    if (!filler.host.context) {
+        SKIP(filler.host.failure);
+    }
+    const GpuSwitch on("1");
+    const int gpuBefore = logCount(kOnGpu);
+    const int hostBefore = logCount(kOnHost);
+
+    // Room for part of a decoder only: the clip decodes on the host.
+    filler.leaveFree(1000);
+    GeneratorRig rig(960, 540);
+    aimAtSample(rig, clip, osv::ofx::source::kOutputReframed);
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    const HostImage onHost = rig.output;
+    REQUIRE(logCount(kOnHost) == hostBefore + 1);
+    REQUIRE(logCount(kOnGpu) == gpuBefore);
+
+    // Still full: no attempt, however long it takes.
+    waitOutTheClocks();
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore);
+
+    // The memory is back, and so is the GPU decoder - with the same picture.
+    filler.release();
+    waitOutTheClocks();
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 1);
+    CHECK(psnr(rig.output, onHost, rig.frame) >= 60.0);
+}
+
+TEST_CASE("a clip nobody looks at makes room for the next one", "[.vram][ofx][source][cuda][ofxgpu]") {
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the module's log");
+    }
+    VramFiller filler;
+    if (!filler.host.context) {
+        SKIP(filler.host.failure);
+    }
+    const GpuSwitch on("1");
+    const int gpuBefore = logCount(kOnGpu);
+    const int hostBefore = logCount(kOnHost);
+
+    // Two generators whose settings differ: two engines, like two clips.
+    GeneratorRig first(960, 540);
+    aimAtSample(first, clip, osv::ofx::source::kOutputReframed);
+    GeneratorRig second(960, 540);
+    aimAtSample(second, clip, osv::ofx::source::kOutputReframed);
+    second.param(osv::ofx::source_params::kExposure).d = 0.5;
+
+    REQUIRE(first.render(5.0, true) == kOfxStatOK);
+    const HostImage firstPicture = first.output;
+    REQUIRE(logCount(kOnGpu) == gpuBefore + 1);
+
+    // Too little for a second decoder beside the first.
+    filler.leaveFree(1000);
+    waitOutTheClocks();
+    REQUIRE(second.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 2);
+    CHECK(logCount(kOnHost) == hostBefore);
+
+    // And back: the first clip opens a decoder again and shows what it did.
+    waitOutTheClocks();
+    REQUIRE(first.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 3);
+    CHECK(logCount(kOnHost) == hostBefore);
+    CHECK(psnr(first.output, firstPicture, first.frame) >= 60.0);
 }
 
 // ---------------------------------------------------------------------------

@@ -193,6 +193,10 @@ private:
 /// and only after the driver is loaded (a CUDA renderer exists).
 [[nodiscard]] Result<std::shared_ptr<void>> retainPrimaryContext(int deviceOrdinal) noexcept;
 
+/// Free memory, in bytes, of the device whose context is current; 0 when the
+/// driver does not say.  Same conditions as retainPrimaryContext().
+[[nodiscard]] std::size_t currentDeviceFreeMemory() noexcept;
+
 // ---------------------------------------------------------------------------
 //  Switches
 // ---------------------------------------------------------------------------

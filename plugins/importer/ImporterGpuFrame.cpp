@@ -465,6 +465,12 @@ Result<std::shared_ptr<void>> retainPrimaryContext(int deviceOrdinal) noexcept {
         return Error{ErrorCode::Internal, "retainPrimaryContext: out of memory"};
     }
 }
+
+std::size_t currentDeviceFreeMemory() noexcept {
+    std::size_t freeBytes = 0;
+    std::size_t totalBytes = 0;
+    return cuMemGetInfo(&freeBytes, &totalBytes) == CUDA_SUCCESS ? freeBytes : 0;
+}
 #endif  // OSV_HAVE_CUDA
 
 // ===========================================================================

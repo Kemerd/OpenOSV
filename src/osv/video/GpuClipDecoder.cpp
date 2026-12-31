@@ -1729,9 +1729,11 @@ Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesyst
             capacity = std::min<std::size_t>(capacity, impl.frameCount);
             if (capacity == 0) {
                 cuMemFree(base);
-                return Error{ErrorCode::InvalidArgument, "VRAM budget of " + std::to_string(budget) +
-                                                             " bytes is smaller than one frame pair (" +
-                                                             std::to_string(s.slotBytes) + " bytes)"};
+                // A caller's budget is a wrong argument; an automatic one says
+                // the device is full right now, which can pass.
+                return Error{s.automaticBudget ? ErrorCode::Gpu : ErrorCode::InvalidArgument,
+                             "VRAM budget of " + std::to_string(budget) + " bytes is smaller than one frame pair (" +
+                                 std::to_string(s.slotBytes) + " bytes)"};
             }
             s.slots.resize(capacity);
             s.usableSlots = static_cast<std::uint32_t>(capacity);

@@ -57,11 +57,13 @@
 #include <cwctype>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace osv::ofx::source {
 
@@ -125,6 +127,43 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     return s;
 }
 
+/// A clip not asked for a frame this long is not on screen: a transition or a
+/// picture-in-picture asks for both of its clips every frame.
+constexpr std::chrono::milliseconds kIdleClip{2000};
+
+/// Free the decoders of clips nobody is looking at, longest idle first, until
+/// `enough()`.  Every generator of every timeline the host has open keeps its
+/// engine alive, so without this each clip visited holds 1 GB or more of VRAM
+/// until the card is full.  An idle clip only pays a decoder open (~100 ms)
+/// when it is shown again.
+///
+/// Called from inside another clip's render, with that clip's lock held:
+/// other clips are only ever try_locked, and one that is busy is not idle.
+void releaseIdleDecoders(const std::function<bool()>& enough) {
+    std::vector<std::shared_ptr<ImporterInstance>> idle;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        for (const auto& entry : g_cache) {
+            if (std::shared_ptr<ImporterInstance> clip = entry.second.lock();
+                clip && now - clip->lastUse() >= kIdleClip) {
+                idle.push_back(std::move(clip));
+            }
+        }
+    }
+    std::sort(idle.begin(), idle.end(), [](const auto& a, const auto& b) { return a->lastUse() < b->lastUse(); });
+    for (const std::shared_ptr<ImporterInstance>& clip : idle) {
+        if (enough()) {
+            return;
+        }
+        std::unique_lock<std::mutex> clipLock(clip->lock(), std::try_to_lock);
+        if (clipLock.owns_lock() && clip->releaseDecodersLocked()) {
+            PluginLog::info("ofx source: '{}' is idle; its GPU decoder made room for another clip",
+                            clip->path().filename().string());
+        }
+    }
+}
+
 /// The engine for `path` with `prefs`, opened and ready to render; null with
 /// `error` set when the file cannot be opened as an Osmo 360 clip.
 [[nodiscard]] std::shared_ptr<ImporterInstance> acquireClip(const std::filesystem::path& path, const PrefsBlob& prefs,
@@ -153,6 +192,8 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     // Not one of Premiere's instances: its settings are not published to the
     // (Premiere-only) direct path registry.
     clip->setEngineOwned(true);
+    clip->setDecoderRoomHook(releaseIdleDecoders);
+    clip->markUsed();
     // Seeded BEFORE open(), because open() builds the lens rig from the
     // calibration in force - exactly how the importer seeds a new clip.
     clip->seedStartingPrefs(prefs, std::string());
@@ -870,6 +911,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     // engine's own GPU renderer does to it.
     cuda::CurrentContextGuard cudaGuard;
     std::lock_guard<std::mutex> clipLock(engine->lock());
+    engine->markUsed();
 
     // ---- OpenFX 1.5 zero-copy CUDA output (NVIDIA DaVinci Resolve) ----------
     if (cudaEnabled) {

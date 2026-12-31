@@ -1506,6 +1506,31 @@ void ImporterInstance::releaseHeavy() noexcept {
     closeClipFile(m_fileHandle);
 }
 
+#if defined(OSV_HAVE_CUDA)
+namespace {
+/// Free VRAM a clip wants before it opens a GPU decoder: ~800 MiB of NVDEC
+/// surfaces, a comfortable frame cache, and room for the host.  Below it,
+/// clips nobody is looking at give theirs back first.
+constexpr std::size_t kDecoderRoomBytes = std::size_t{3} << 30;
+/// Free VRAM below which a clip on the host does not try NVDEC again yet.
+constexpr std::size_t kDecoderRetryBytes = std::size_t{2} << 30;
+}  // namespace
+#endif
+
+bool ImporterInstance::releaseDecodersLocked() noexcept {
+    // The caller holds m_mutex.  The analysis workers may go on: they never
+    // use these decoders (releaseHeavy() stops them for the file handle's
+    // sake, which stays open here).
+    stopDecodePrefetch();
+    m_deviceHostPair = video::FramePair{};
+    m_deviceHostPairIndex = kNoHostPair;
+    const bool held = !m_gpuDecoders.empty();
+    // Destroyed, not parked: the caller wants the memory now.
+    m_gpuDecoders.clear();
+    m_reader.reset();
+    return held;
+}
+
 Result<std::unique_ptr<video::GpuClipDecoder>> ImporterInstance::takeOrOpenGpuDecoder(
     const video::GpuDecoderOptions& options, void* expectedContext, bool& warm) {
     // The caller holds m_mutex.
@@ -6103,17 +6128,54 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
     // ---- decode: NVDEC into VRAM, the importer frame path's decoder ----------
     // One decoder per clip and context, shared with renderFrameToHost() (the
     // same key, the same state machine): a clip NVDEC cannot serve is marked
-    // once and decodes on the host from then on.
-    const auto keepHostDecode = [this](const std::string& reason) {
+    // once and decodes on the host from then on -
+    // unless the reason can pass (a card that was full for a moment): then
+    // NVDEC is tried again, on DecodeRetry's clock and once there is memory.
+    bool retrying = false;
+    const auto keepHostDecode = [this, &retrying](const std::string& reason, bool mayPass) {
         m_gpuFrameState = GpuFrameState::Disabled;
-        PluginLog::info("video: '{}' GPU frames decode on the host and upload ({})", m_path.filename().string(),
-                        reason);
+        if (mayPass) {
+            m_gpuDecodeRetry.failed(std::chrono::steady_clock::now());
+        } else {
+            m_gpuDecodeRetry.giveUp();
+        }
+        // The first refusal and the last word are news; a retry in between
+        // that changed nothing is not.
+        const bool pending = m_gpuDecodeRetry.pending();
+        PluginLog::logf(retrying && pending ? PluginLog::Level::Debug : PluginLog::Level::Info,
+                        "video: '{}' GPU frames decode on the host and upload ({}){}", m_path.filename().string(),
+                        reason, pending ? "; NVDEC will be tried again" : "");
     };
+    // The renderer's context is current here, so the driver answers for the
+    // device the decoder would open on.  0 when it does not answer.
+    const auto freeVram = []() { return currentDeviceFreeMemory(); };
+    // Ask for the memory of clips nobody is looking at.
+    const auto makeRoom = [this, &freeVram]() {
+        if (freeVram() >= kDecoderRoomBytes) {
+            return;
+        }
+        video::GpuDecoderPool::instance().trim();
+        if (m_decoderRoomHook) {
+            m_decoderRoomHook([&freeVram] { return freeVram() >= kDecoderRoomBytes; });
+        }
+    };
+    if (m_gpuFrameState == GpuFrameState::Disabled) {
+        const auto now = std::chrono::steady_clock::now();
+        if (m_gpuDecodeRetry.due(now)) {
+            makeRoom();
+            if (freeVram() >= kDecoderRetryBytes) {
+                m_gpuFrameState = GpuFrameState::Untried;
+                retrying = true;
+            } else {
+                m_gpuDecodeRetry.postpone(now);
+            }
+        }
+    }
     if (m_gpuFrameState == GpuFrameState::Untried) {
         if (importerGpuDecodeDisabledByEnvironment()) {
-            keepHostDecode("OPENOSV_IMPORTER_NO_GPU_DECODE is set");
-        } else if (m_hwDecodeFailed) {
-            keepHostDecode("hardware decoding already failed on this clip");
+            keepHostDecode("OPENOSV_IMPORTER_NO_GPU_DECODE is set", false);
+        } else if (m_hwDecodeFailed && !retrying) {
+            keepHostDecode("hardware decoding already failed on this clip", true);
         }
     }
     video::GpuFrameLease frame;
@@ -6127,6 +6189,8 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
             // stitch kernel in place.
             options.cuContext = nullptr;
             options.cudaDevice = cuda->deviceIndex();
+            makeRoom();
+            const bool cardFull = freeVram() < kDecoderRetryBytes;
             bool warm = false;
             const auto t0 = std::chrono::steady_clock::now();
             auto opened = takeOrOpenGpuDecoder(options, context, warm);
@@ -6134,12 +6198,27 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
             if (!opened.ok()) {
                 // A stream NVDEC does not take (the LRF proxy, 8-bit), no
                 // NVIDIA decoder: one attempt per clip, as renderFrameToHost.
-                keepHostDecode("NVDEC decoder unavailable: " + opened.error().message);
+                // Anything else is the moment's, and may pass - as may any
+                // verdict from a full card, where libavcodec reports a
+                // decoder it could not allocate as one it does not have.
+                const ErrorCode code = opened.error().code;
+                const bool clipsFault = code == ErrorCode::Unsupported || code == ErrorCode::InvalidArgument ||
+                                        code == ErrorCode::Malformed;
+                keepHostDecode("NVDEC decoder unavailable: " + opened.error().message, cardFull || !clipsFault);
             } else if (!opened.value() || opened.value()->cuContext() != context) {
-                keepHostDecode("the NVDEC decoder did not open in the renderer's context");
+                keepHostDecode("the NVDEC decoder did not open in the renderer's context", false);
             } else {
-                PluginLog::info("video: '{}' GPU frames decode on NVDEC into VRAM ({} decoder in {:.0f} ms)",
-                                m_path.filename().string(), warm ? "warm" : "new", ms);
+                PluginLog::info("video: '{}' GPU frames decode on NVDEC into VRAM{} ({} decoder in {:.0f} ms)",
+                                m_path.filename().string(), retrying ? " again" : "", warm ? "warm" : "new", ms);
+                if (retrying) {
+                    // The host decoder that stood in goes, and its verdict on
+                    // the hardware with it.  One more failure - not three -
+                    // sends the clip back to the host.
+                    (void)releaseDecodersLocked();
+                    m_hwDecodeFailed = false;
+                    m_gpuFrameFailures = 2;
+                    m_gpuDecodeRetry.recovered(std::chrono::steady_clock::now());
+                }
                 m_gpuFrameContext = context;
                 decoder = m_gpuDecoders.insert_or_assign(context, std::move(opened).value()).first;
             }
@@ -6294,8 +6373,8 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
 Result<bool> ImporterInstance::countDeviceFrameFailure(const Error& error) {
     // A failure of the NVDEC path on a clip it had accepted: a driver hiccup,
     // a lost device, VRAM pressure.  This frame fails (the caller renders it
-    // its own way); three in a row move the clip to host decoding for good,
-    // and its VRAM goes back - exactly renderFrameToHost()'s rule.
+    // its own way); three in a row move the clip to host decoding, and its
+    // VRAM goes back.  renderFrameToDevice() tries NVDEC again later.
     //
     // A Timing error is not NVDEC's: the host decoder reads the same stream
     // to the same failure.  The frame still fails, but it is no strike.
@@ -6306,9 +6385,10 @@ Result<bool> ImporterInstance::countDeviceFrameFailure(const Error& error) {
     }
     ++m_gpuFrameFailures;
     PluginLog::warn("video: NVDEC frame failed on '{}' ({}){}", m_path.filename().string(), error.message,
-                    m_gpuFrameFailures >= 3 ? " - three in a row, so this clip decodes on the host from now on" : "");
+                    m_gpuFrameFailures >= 3 ? " - this clip decodes on the host for now" : "");
     if (m_gpuFrameFailures >= 3) {
         m_gpuFrameState = GpuFrameState::Disabled;
+        m_gpuDecodeRetry.failed(std::chrono::steady_clock::now());
         if (m_gpuFrameContext) {
             m_gpuDecoders.erase(m_gpuFrameContext);
         }
