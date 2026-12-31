@@ -109,16 +109,62 @@ It never changes the picture. Frames are bit-identical with and without it.
 
 ## Speed
 
-8K (7680 x 3840) equirect, 10-bit, from 8K clips:
+All figures are 8K (7680 x 3840) equirect, 10-bit. Each comes from one machine;
+yours will differ.
 
-| GPU | Settings | Result |
+### RTX 4070 Ti, against the original
+
+**Without start-up:** frames 31 to 300 of each export, median of two or three runs.
+
+| Version | D1_V8 (50 fps) | D4_V11 (30 fps) |
 |---|---|---|
-| RTX 4070 Ti | defaults (p7, two-pass) | about 100 ms per frame; the encoder is the limit |
-| RTX 4070 Ti | p7, split-frame encode forced | 16.9 fps |
-| RTX 4070 Ti | p5, quarter-res two-pass, split-frame forced | 26.8 fps |
-| RX 6700S | HIP, D3D11VA, `hevc_amf` | 75-81 ms per frame (93-97 before the look-ahead) |
+| OpenOSV 0.6.5 | 3.5 fps, 286 ms | 3.2 fps, 309 ms |
+| Remix, defaults | 11.5 fps, 87 ms | 10.4 fps, 96 ms |
+| Remix, like the original | 30.9 fps, 32 ms | 12.8 fps, 78 ms |
+| Remix, fast | 47.4 fps, 21 ms | 12.5 fps, 80 ms |
 
-Each was measured on one machine, on short clips; yours will differ.
+**The whole export:** 300 frames from start to finish, median of four to six runs.
+Opening the clip, measuring it and finishing the file take a few seconds, which
+matters less the longer the export.
+
+| Version | D1_V8 (50 fps) | D4_V11 (30 fps) |
+|---|---|---|
+| OpenOSV 0.6.5 | 3.2 fps, 313 ms | 3.0 fps, 328 ms |
+| Remix, defaults | 8.8 fps, 114 ms | 8.2 fps, 122 ms |
+| Remix, like the original | 19.3 fps, 52 ms | 10.8 fps, 93 ms |
+| Remix, fast | 22.6 fps, 44 ms | 10.1 fps, 99 ms |
+
+| Version | `OPENOSV_NVENC_EXTRA` |
+|---|---|
+| OpenOSV 0.6.5 | (doesn't have it) |
+| Remix, defaults | not set |
+| Remix, like the original | `-preset p5 -multipass disabled -rc-lookahead 0 -spatial-aq 0 -bf 3` |
+| Remix, fast | `-preset p5 -multipass qres -split_encode_mode forced` |
+
+* **The command:** `osvtool render <clip> --range 0-299 --mode equirect --size
+  7680x3840 --device cuda --codec hevc_nvenc --crf 18`, driver 610.88. Renders
+  ran one at a time, alternating between versions.
+* **The original encodes with preset p5** in one pass; the remix defaults to p7
+  in two passes with lookahead. Bitrates came out within 3% of each other: about
+  100 Mbps for D1_V8 and 49 for D4_V11.
+* **The original decoded through D3D11VA** and piped 16-bit RGB to `ffmpeg.exe`.
+  The remix decoded with NVDEC and encoded straight from video memory.
+* **The footage matters.** With the fast settings, the start of D4_V11 takes about
+  80 ms per frame to stitch, against 21 for D1_V8. It varies within a clip too:
+  300 frames from the middle of D4_V11 rendered more than twice as fast as its
+  start.
+* **The log's own figure is lower.** `render timing` counts the clip's first
+  measurements, about 3 seconds, so on a short export it reads well below the
+  speed you'll see on a long one.
+
+### RX 6700S, before and after the look-ahead
+
+| Clip | Before | After |
+|---|---|---|
+| 1 | 93 ms per frame | 75 ms |
+| 2 | 97 ms per frame | 81 ms |
+
+With HIP, D3D11VA and `hevc_amf`. Both columns are the remix.
 
 ## Switches for troubleshooting
 

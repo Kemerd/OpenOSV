@@ -25,7 +25,30 @@ control, read the
 
 The [changelog](CHANGELOG.md) has the full list, fixes included.
 
-## Speed on AMD
+## Speed
+
+### NVIDIA: original against remix
+
+GeForce RTX 4070 Ti, Osmo 360 clips exported to 8K (7680 x 3840) 10-bit HDR with
+`hevc_nvenc`. This is the speed once an export is under way, without start-up:
+
+| Export | Clip 1 (50 fps) | Clip 2 (30 fps) |
+|---|---|---|
+| OpenOSV 0.6.5 | 3.5 fps | 3.2 fps |
+| **Remix, default settings** | **11.5 fps** (3.3x) | **10.4 fps** (3.2x) |
+| Remix, encoder set like the original's | 30.9 fps (8.8x) | 12.8 fps (4.0x) |
+| Remix, fast encoder settings | 47.4 fps (13.6x) | 12.5 fps (3.9x) |
+
+* **Like for like is the third row.** The remix's defaults use a slower NVENC
+  preset than the original's.
+* **Start-up** adds a few seconds to every export. A 300-frame one, start to
+  finish, is 2.8x and 2.7x as fast as the original at default settings.
+* **It depends on the footage.** Some shots, like clip 2's, take longer to
+  stitch, and there a faster encoder doesn't help.
+
+[Settings, method and whole-export times](docs/OSVTOOL.md#speed).
+
+### AMD: remix before and after
 
 Radeon RX 6700S, 8K clips, HIP with hardware decoding and `hevc_amf`:
 
@@ -36,7 +59,7 @@ Radeon RX 6700S, 8K clips, HIP with hardware decoding and `hevc_amf`:
 
 Both columns are the remix, before and after it began measuring seams ahead. The
 picture is bit-identical. The fps figures are worked out from the time per frame.
-NVIDIA figures are in [`docs/OSVTOOL.md`](docs/OSVTOOL.md#speed).
+The original hasn't been timed on AMD yet.
 
 ## Get it
 

@@ -22,7 +22,7 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ### Changed
 
-* **Direct NVENC.** With CUDA and `hevc_nvenc` on one GPU, frames are encoded from video memory in-process, with no read-back and no `ffmpeg.exe` pipe for the video. `OPENOSV_DIRECT_NVENC=0` goes back to the pipe.
+* **Direct NVENC.** With CUDA and `hevc_nvenc` on one GPU, frames are encoded from video memory in-process, with no read-back and no `ffmpeg.exe` pipe for the video. 8K exports on an RTX 4070 Ti ran 3.2-3.3 times as fast as 0.6.5 at default settings, and 4-9 times with its encoder settings, start-up aside. `OPENOSV_DIRECT_NVENC=0` goes back to the pipe.
 * **10-bit frames are packed on the GPU** (`p010le`) by CUDA and HIP before they go to FFmpeg, in place of 16-bit RGB. `OPENOSV_P010=0` goes back.
 * **The next bucket is measured while this one renders,** so every 8th frame no longer stalls: on CUDA with NVDEC, and on HIP with hardware decoding (about 93 to 75 and 97 to 81 ms per frame on two 8K clips on an RX 6700S, for 0.35-0.5 GB more RAM). Other combinations gained nothing and decode one frame ahead. Output is bit-identical.
 * **OpenOSV Source frames its view straight from the fisheyes on AMD, Intel and the CPU** in Resolve and VEGAS, as it already did with CUDA, instead of stitching the whole sphere first.
