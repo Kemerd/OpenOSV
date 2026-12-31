@@ -511,6 +511,21 @@ public:
                                                 int outputTransfer = -1,
                                                 std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
 
+    /// True when the active renderer for this clip supports GPU-side 10-bit
+    /// 4:2:0 P010LE packing (renderFrameP010).  Caller MUST hold lock().
+    [[nodiscard]] bool rendererSupportsP010();
+
+    /// Render one frame directly into tightly-packed 10-bit 4:2:0 P010LE
+    /// (`width * height * 3` bytes, even width and height, limited/TV range)
+    /// when the active renderer supports GPU-side P010 packing (e.g. AMD HIP).
+    /// Returns `true` when `outP010` was written, or `false` when unsupported.
+    ///
+    /// The caller MUST hold lock() for the whole call.
+    [[nodiscard]] Result<bool> renderFrameP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                               RenderPurpose purpose, render::Rgb48Buffer& outP010,
+                                               int outputTransfer = -1,
+                                               std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
+
     /// Backend that served the last renderFrame() ("cpu", "cuda", "opencl";
     /// empty before the first frame).
     [[nodiscard]] std::string rendererName() const;

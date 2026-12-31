@@ -4733,6 +4733,16 @@ Result<const render::ImageRGBAf*> ImporterInstance::renderFrame(std::uint32_t in
     return &m_lastFrame.image;
 }
 
+bool ImporterInstance::rendererSupportsP010() {
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
+    if (!lease.ok() || !lease.value().renderer) {
+        return false;
+    }
+    return lease.value().renderer->supportsP010();
+}
+
 Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const OutputGeometry& geometry, bool draft,
                                                 RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
                                                 int outputTransfer, std::optional<std::uint32_t> prefetchNextSample) {
@@ -4824,6 +4834,100 @@ Result<bool> ImporterInstance::renderFrameRgb48(std::uint32_t index, const Outpu
     const StageClock::time_point tEnd = StageClock::now();
     m_lastRenderExact = analyses.exact;
     PluginLog::debug("frame-cost path={}-rgb48 frame={} size={}x{} total={:.2f} decode={:.2f} job={:.2f} render={:.2f}",
+                     renderer.backend, index, geometry.width, geometry.height, stageMs(tDecode, tEnd),
+                     stageMs(tDecode, tJob), stageMs(tJob, tRender), stageMs(tRender, tEnd));
+    return true;
+}
+
+Result<bool> ImporterInstance::renderFrameP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                               RenderPurpose purpose, render::Rgb48Buffer& outP010, int outputTransfer,
+                                               std::optional<std::uint32_t> prefetchNextSample) {
+    if (!m_parsed) {
+        return Error{ErrorCode::InvalidArgument, "renderFrameP010 before the clip was opened"};
+    }
+    if (!geometry.valid()) {
+        return Error{ErrorCode::InvalidArgument, "renderFrameP010 with an empty output geometry"};
+    }
+    if ((geometry.width & 1) != 0 || (geometry.height & 1) != 0) {
+        return false;
+    }
+    if (index >= m_frameCount) {
+        return Error{ErrorCode::InvalidArgument, "frame index " + std::to_string(index) + " beyond the clip"};
+    }
+    if (outputTransfer > OSV_TRANSFER_PASSTHROUGH) {
+        return Error{ErrorCode::InvalidArgument,
+                     "renderFrameP010: unknown output transfer " + std::to_string(outputTransfer)};
+    }
+    if (!m_colorBuilt) {
+        rebuildColor();
+    }
+    const int transfer = (outputTransfer >= 0 && outputTransfer != m_color.transfer) ? outputTransfer : -1;
+    if (!m_stabBuilt) {
+        rebuildStabilization();
+    }
+
+    auto lease = m_renderDeviceOverride.empty()
+                     ? HostContext::instance().acquireRenderer(toDevicePreference(m_prefs.device()))
+                     : HostContext::instance().acquireRenderer(m_renderDeviceOverride);
+    if (!lease.ok()) {
+        return lease.error();
+    }
+    HostContext::RendererLease renderer = std::move(lease).value();
+    if (!renderer.renderer || !renderer.pool) {
+        return Error{ErrorCode::Internal, "HostContext returned an empty renderer lease"};
+    }
+    if (!renderer.renderer->supportsP010()) {
+        return false;
+    }
+
+    Status readerStatus = ensureReader();
+    if (!readerStatus.ok()) {
+        return readerStatus.error();
+    }
+    m_rendererName = renderer.backend;
+    if (renderer.backend == "cuda") {
+        ensureCudaAnalyses();
+    } else if (renderer.backend == "hip") {
+        ensureHipAnalyses();
+    }
+
+    using StageClock = std::chrono::steady_clock;
+    const auto stageMs = [](StageClock::time_point a, StageClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const StageClock::time_point tDecode = StageClock::now();
+
+    auto pair = readPair(index);
+    if (!pair.ok()) {
+        return pair.error();
+    }
+    const StageClock::time_point tJob = StageClock::now();
+
+    AnalysisOutcome analyses;
+    auto job = buildEquirectJob(index, pair.value(), geometry, draft, purpose, *renderer.pool, analyses, transfer);
+    if (!job.ok()) {
+        return job.error();
+    }
+    const StageClock::time_point tRender = StageClock::now();
+
+    if (prefetchNextSample.has_value() && *prefetchNextSample != index) {
+        startDecodePrefetchLocked(*prefetchNextSample);
+    }
+
+    m_lastFrame.frameIndex = RenderedFrame::kNoFrame;
+    Status rendered = okStatus();
+    if (renderer.backend == "cuda") {
+        std::lock_guard<std::mutex> outputLock(cudaRendererOutputMutex());
+        rendered = renderer.renderer->renderIntoP010(job.value(), outP010);
+    } else {
+        rendered = renderer.renderer->renderIntoP010(job.value(), outP010);
+    }
+    if (!rendered.ok()) {
+        return rendered.error();
+    }
+    const StageClock::time_point tEnd = StageClock::now();
+    m_lastRenderExact = analyses.exact;
+    PluginLog::debug("frame-cost path={}-p010 frame={} size={}x{} total={:.2f} decode={:.2f} job={:.2f} render={:.2f}",
                      renderer.backend, index, geometry.width, geometry.height, stageMs(tDecode, tEnd),
                      stageMs(tDecode, tJob), stageMs(tJob, tRender), stageMs(tRender, tEnd));
     return true;

@@ -63,6 +63,8 @@ public:
     Status renderInto(const RenderJob& job, ImageRGBAf& out) override;
     [[nodiscard]] bool supportsRgb48() const noexcept override { return true; }
     Status renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) override;
+    [[nodiscard]] bool supportsP010() const noexcept override { return true; }
+    Status renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) override;
     [[nodiscard]] const char* name() const noexcept override { return "hip"; }
 
     /// Render and leave the result on the device.  Returns the float4 buffer

@@ -50,6 +50,16 @@ hipError_t osvHipLaunchReframeRgb48(const osv::render::hip::OsvHipFrameArgs* dev
                                     const float* seam, const float* warp, const float* blendSeam, const float* photo,
                                     const float* seamLow, std::uint16_t* outRgb48, hipStream_t stream);
 
+/// Launch the reframe/stitch kernel directly into tightly-packed 10-bit 4:2:0
+/// P010LE (Y plane `outW * outH` uint16 + interleaved CbCr plane
+/// `outW * (outH / 2)` uint16, limited/TV range, 10-bit values in bits [15:6])
+/// on `stream`.  `outW` and `outH` must be positive even integers.
+/// `bt2020 != 0` selects ITU-R BT.2020 NCL coefficients (HLG / PQ);
+/// `bt2020 == 0` selects ITU-R BT.709 coefficients (Rec.709).
+hipError_t osvHipLaunchReframeP010(const osv::render::hip::OsvHipFrameArgs* devArgs, int outW, int outH, int bt2020,
+                                   const float* seam, const float* warp, const float* blendSeam, const float* photo,
+                                   const float* seamLow, std::uint16_t* outP010, hipStream_t stream);
+
 /// Build the seam smoothing's two-lens low band from DEVICE planes on `stream`.
 hipError_t osvHipBuildSeamLow(const OsvRenderParams* params, const osv::render::hip::OsvHipPlanePair* planes,
                               float* dst, float* scratch, hipStream_t stream);

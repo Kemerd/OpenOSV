@@ -460,10 +460,12 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     (void)isQsv;
 #endif
     // Input 0: raw frames on stdin.
+    const std::string inputFmt = o.inputPixFmt.empty() ? std::string("rgb48le") : o.inputPixFmt;
+    const bool isP010Input = (inputFmt == "p010le");
     a.push_back("-f");
     a.push_back("rawvideo");
     a.push_back("-pix_fmt");
-    a.push_back("rgb48le");
+    a.push_back(inputFmt);
     a.push_back("-s");
     a.push_back(std::to_string(o.width) + "x" + std::to_string(o.height));
     a.push_back("-r");
@@ -504,7 +506,9 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     a.push_back("-c:v");
     a.push_back(codec);
     a.push_back("-pix_fmt");
-    a.push_back(o.pixFmt);
+    // Hardware HEVC encoders (AMF / NVENC / QSV) ingest p010le natively with
+    // zero CPU swscale conversion; software libx265 expects yuv420p10le.
+    a.push_back((isP010Input && (isAmf || isNvenc || isQsv)) ? std::string("p010le") : o.pixFmt);
     // Quality knobs differ per encoder family.
     if (isNvenc) {
         a.push_back("-preset");
@@ -575,12 +579,13 @@ std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const s
     // Colour signalling.  Some ffmpeg builds ignore -color_primaries /
     // -color_trc as plain output options, so the setparams filter stamps the
     // frames as well; both together give a correct VUI and colr box.
+    const std::string rangePrefix = isP010Input ? "range=tv:" : "";
     if (o.transfer == PipeTransfer::Rec709) {
         a.push_back("-vf");
-        a.push_back("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+        a.push_back("setparams=" + rangePrefix + "color_primaries=bt709:color_trc=bt709:colorspace=bt709");
     } else {
         a.push_back("-vf");
-        a.push_back(std::string("setparams=color_primaries=bt2020:color_trc=") +
+        a.push_back("setparams=" + rangePrefix + "color_primaries=bt2020:color_trc=" +
                     (o.transfer == PipeTransfer::HLG ? "arib-std-b67" : "smpte2084") + ":colorspace=bt2020nc");
     }
     if (o.transfer == PipeTransfer::Rec709) {
@@ -1063,6 +1068,25 @@ Status FfmpegPipeWriter::writeFrameRgb48(const std::uint8_t* data, std::size_t b
     const std::size_t expected = static_cast<std::size_t>(impl.width) * static_cast<std::size_t>(impl.height) * 6u;
     if (!data || bytes != expected) {
         return failStatus(ErrorCode::InvalidArgument, "writeFrameRgb48: buffer size mismatch");
+    }
+    if (!impl.writeAll(data, bytes)) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
+    }
+    ++impl.frames;
+    return okStatus();
+}
+
+Status FfmpegPipeWriter::writeFrameP010(const std::uint8_t* data, std::size_t bytes) {
+    Impl& impl = *m_impl;
+    if (!impl.pipeOpen()) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe is not open");
+    }
+    if ((impl.width & 1u) != 0u || (impl.height & 1u) != 0u) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameP010: p010le requires even width and height");
+    }
+    const std::size_t expected = static_cast<std::size_t>(impl.width) * static_cast<std::size_t>(impl.height) * 3u;
+    if (!data || bytes != expected) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameP010: buffer size mismatch");
     }
     if (!impl.writeAll(data, bytes)) {
         return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");

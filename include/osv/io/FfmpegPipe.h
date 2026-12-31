@@ -31,6 +31,7 @@ struct FfmpegPipeOptions {
     std::string codec = "hevc_nvenc";      ///< First choice encoder.
     std::string fallbackCodec = "libx265"; ///< Used when the first one fails to start.
     std::string encoderGpu;                ///< Optional encoder GPU/adapter index ("0", "1", ...; empty/"auto" = automatic discrete GPU).
+    std::string inputPixFmt = "rgb48le";   ///< Raw stdin pixel format ("rgb48le" or "p010le").
     std::string pixFmt = "yuv420p10le";
     PipeTransfer transfer = PipeTransfer::PQ;
     int crf = 18;                          ///< Quality for software (-crf), nvenc (-cq), or amf (-rc cqp -qp_i/-qp_p).
@@ -95,6 +96,10 @@ public:
     /// Push a pre-packed rgb48le frame (`width * height * 6` bytes, 3 x uint16
     /// little-endian per pixel) straight into the pipe with no CPU conversion.
     Status writeFrameRgb48(const std::uint8_t* data, std::size_t bytes);
+
+    /// Push a pre-packed 10-bit 4:2:0 P010LE frame (`width * height * 3` bytes,
+    /// even width and height) straight into the pipe with no CPU conversion.
+    Status writeFrameP010(const std::uint8_t* data, std::size_t bytes);
 
     /// Close stdin, wait for ffmpeg and report a non-zero exit code as Io.
     Status close();

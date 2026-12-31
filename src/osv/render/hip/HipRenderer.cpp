@@ -492,6 +492,67 @@ struct HipRenderer::Impl {
         }
         return okStatus();
     }
+
+    Status launchP010(const RenderJob& job) {
+        if ((job.params.outW & 1) != 0 || (job.params.outH & 1) != 0) {
+            return failStatus(ErrorCode::InvalidArgument, "p010 output requires even width and height");
+        }
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const std::size_t totalBytes =
+            static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 3u;
+        OSV_TRY(outRgb48.ensure(totalBytes));
+
+        const int bt2020 = (job.params.color.transfer == OSV_TRANSFER_REC709) ? 0 : 1;
+        const hipError_t err = osvHipLaunchReframeP010(prep.devArgs, job.params.outW, job.params.outH, bt2020,
+                                                       prep.seamPtr, prep.warpPtr, prep.blendSeamPtr, prep.photoPtr,
+                                                       prep.seamLowPtr, static_cast<std::uint16_t*>(outRgb48.ptr),
+                                                       stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage("p010 kernel launch", err));
+        }
+        return okStatus();
+    }
+
+    Status readbackPacked(std::size_t totalBytes, Rgb48Buffer& outBuf, const char* label) {
+        if (!outBuf.isPinned() || outBuf.capacity() < totalBytes) {
+            void* pinnedPtr = nullptr;
+            const hipError_t allocErr = hipHostMalloc(&pinnedPtr, totalBytes, hipHostMallocDefault);
+            if (allocErr == hipSuccess && pinnedPtr != nullptr) {
+                outBuf.assignOwned(static_cast<std::uint8_t*>(pinnedPtr), totalBytes, &freeHipPinnedBuffer, true);
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+
+        if (outBuf.isPinned() && outBuf.capacity() >= totalBytes) {
+            outBuf.sizeBytes = totalBytes;
+            hipError_t err = hipMemcpyAsync(outBuf.data(), outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost, stream);
+            if (err != hipSuccess) {
+                return failStatus(ErrorCode::Gpu, hipErrMessage((std::string(label) + " readback").c_str(), err));
+            }
+            err = hipStreamSynchronize(stream);
+            if (err != hipSuccess) {
+                return failStatus(ErrorCode::Gpu,
+                                  hipErrMessage((std::string(label) + " kernel execution").c_str(), err));
+            }
+            return okStatus();
+        }
+
+        OSV_TRY(staging.ensure(totalBytes));
+        hipError_t err = hipMemcpyAsync(staging.ptr, outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost, stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage((std::string(label) + " readback").c_str(), err));
+        }
+        err = hipStreamSynchronize(stream);
+        if (err != hipSuccess) {
+            return failStatus(ErrorCode::Gpu, hipErrMessage((std::string(label) + " kernel execution").c_str(), err));
+        }
+        outBuf.resizeHost(totalBytes);
+        std::memcpy(outBuf.data(), staging.ptr, totalBytes);
+        return okStatus();
+    }
 };
 
 HipRenderer::HipRenderer() : m_impl(std::make_unique<Impl>()) {}
@@ -687,52 +748,17 @@ Status HipRenderer::renderInto(const RenderJob& job, ImageRGBAf& image) {
 Status HipRenderer::renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     OSV_TRY(m_impl->launchRgb48(job));
-
     const std::size_t totalBytes =
         static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 6u;
+    return m_impl->readbackPacked(totalBytes, outRgb48, "rgb48");
+}
 
-    // Zero-copy pinned DMA path: allocate a page-locked host buffer once per
-    // recycled FrameSink slot and DMA straight into it, eliminating the
-    // 177 MB/frame single-threaded CPU memcpy at 8K.
-    if (!outRgb48.isPinned() || outRgb48.capacity() < totalBytes) {
-        void* pinnedPtr = nullptr;
-        const hipError_t allocErr = hipHostMalloc(&pinnedPtr, totalBytes, hipHostMallocDefault);
-        if (allocErr == hipSuccess && pinnedPtr != nullptr) {
-            outRgb48.assignOwned(static_cast<std::uint8_t*>(pinnedPtr), totalBytes, &freeHipPinnedBuffer, true);
-        } else {
-            (void)hipGetLastError();
-        }
-    }
-
-    if (outRgb48.isPinned() && outRgb48.capacity() >= totalBytes) {
-        outRgb48.sizeBytes = totalBytes;
-        hipError_t err = hipMemcpyAsync(outRgb48.data(), m_impl->outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost,
-                                        m_impl->stream);
-        if (err != hipSuccess) {
-            return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 readback", err));
-        }
-        err = hipStreamSynchronize(m_impl->stream);
-        if (err != hipSuccess) {
-            return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 kernel execution", err));
-        }
-        return okStatus();
-    }
-
-    // Fallback when pinned host memory cannot be allocated (low-RAM machine):
-    // reuse the renderer's single pinned staging buffer and copy out.
-    OSV_TRY(m_impl->staging.ensure(totalBytes));
-    hipError_t err = hipMemcpyAsync(m_impl->staging.ptr, m_impl->outRgb48.ptr, totalBytes, hipMemcpyDeviceToHost,
-                                    m_impl->stream);
-    if (err != hipSuccess) {
-        return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 readback", err));
-    }
-    err = hipStreamSynchronize(m_impl->stream);
-    if (err != hipSuccess) {
-        return failStatus(ErrorCode::Gpu, hipErrMessage("rgb48 kernel execution", err));
-    }
-    outRgb48.resizeHost(totalBytes);
-    std::memcpy(outRgb48.data(), m_impl->staging.ptr, totalBytes);
-    return okStatus();
+Status HipRenderer::renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    OSV_TRY(m_impl->launchP010(job));
+    const std::size_t totalBytes =
+        static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 3u;
+    return m_impl->readbackPacked(totalBytes, outP010, "p010");
 }
 
 Result<ImageRGBAf> hipReframeEquirect(int deviceIndex, const OsvReframeParams& params, const OsvRgbaSource& src,

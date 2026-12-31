@@ -399,12 +399,27 @@ std::filesystem::path outputPathFor(const std::string& pattern, std::uint32_t fr
 
 /// One frame queued for the writer thread: either a float RGBA image or
 /// GPU-packed rgb48le bytes (for video output when the renderer supports it).
+enum class FramePacketKind : std::uint8_t {
+    FloatRgba = 0,
+    Rgb48 = 1,
+    P010 = 2,
+};
+
 struct FramePacket {
     std::uint32_t index = 0;
-    bool isRgb48 = false;
+    FramePacketKind kind = FramePacketKind::FloatRgba;
     render::ImageRGBAf image;
     render::Rgb48Buffer rgb48;
 };
+
+[[nodiscard]] bool p010DisabledByEnv() noexcept {
+    const char* env = std::getenv("OPENOSV_P010");
+    if (!env || !*env) {
+        return false;
+    }
+    return env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+           ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F'));
+}
 
 /// Bounded queue of rendered frames feeding the writer thread.
 class FrameQueue {
@@ -616,9 +631,10 @@ public:
     /// Starts the writer thread.  kExitOk, or the exit code after the
     /// message was printed.
     int open(const RenderOptions& o, int w, int h, double fps, color::OutputTransfer transfer, float pqPeakNits,
-             bool multi, double audioStartSeconds) {
+             bool multi, double audioStartSeconds, bool preferP010 = false) {
         m_out = o.out;
         m_multi = multi;
+        m_p010Pipe = false;
         const std::filesystem::path outPath = pathFromUtf8(o.out);
         const bool toVideo = outPath.extension() == ".mp4" || outPath.extension() == ".mov";
         m_tag.rec2020 = transfer != color::OutputTransfer::Rec709;
@@ -647,6 +663,10 @@ public:
             fo.codec = o.codec;
             fo.encoderGpu = o.encoderGpu;
             fo.crf = o.crf;
+            if (preferP010 && (w & 1) == 0 && (h & 1) == 0 && !p010DisabledByEnv()) {
+                fo.inputPixFmt = "p010le";
+                m_p010Pipe = true;
+            }
             fo.transfer = transfer == color::OutputTransfer::HLG      ? io::PipeTransfer::HLG
                           : transfer == color::OutputTransfer::Rec709 ? io::PipeTransfer::Rec709
                                                                       : io::PipeTransfer::PQ;
@@ -708,6 +728,9 @@ public:
     /// True when writing to an ffmpeg video pipe (rather than image stills).
     [[nodiscard]] bool isVideo() const noexcept { return m_pipe.has_value(); }
 
+    /// True when the video pipe was opened expecting GPU-packed 10-bit p010le frames.
+    [[nodiscard]] bool isP010() const noexcept { return m_pipe.has_value() && m_p010Pipe; }
+
     /// Take a recycled float RGBA image buffer (zero allocation after warm-up).
     [[nodiscard]] render::ImageRGBAf acquireImage() {
         std::lock_guard<std::mutex> lock(m_poolMutex);
@@ -756,7 +779,7 @@ public:
     void push(std::uint32_t index, render::ImageRGBAf image) {
         FramePacket pkt;
         pkt.index = index;
-        pkt.isRgb48 = false;
+        pkt.kind = FramePacketKind::FloatRgba;
         pkt.image = std::move(image);
         m_queue.push(std::move(pkt));
     }
@@ -765,8 +788,17 @@ public:
     void pushRgb48(std::uint32_t index, render::Rgb48Buffer rgb48) {
         FramePacket pkt;
         pkt.index = index;
-        pkt.isRgb48 = true;
+        pkt.kind = FramePacketKind::Rgb48;
         pkt.rgb48 = std::move(rgb48);
+        m_queue.push(std::move(pkt));
+    }
+
+    /// Queue one pre-packed 10-bit p010le video frame (blocks while the queue is full).
+    void pushP010(std::uint32_t index, render::Rgb48Buffer p010) {
+        FramePacket pkt;
+        pkt.index = index;
+        pkt.kind = FramePacketKind::P010;
+        pkt.rgb48 = std::move(p010);
         m_queue.push(std::move(pkt));
     }
 
@@ -816,7 +848,9 @@ private:
         while (m_queue.pop(pkt)) {
             Status st = okStatus();
             if (m_pipe) {
-                if (pkt.isRgb48) {
+                if (pkt.kind == FramePacketKind::P010) {
+                    st = m_pipe->writeFrameP010(pkt.rgb48.data(), pkt.rgb48.size());
+                } else if (pkt.kind == FramePacketKind::Rgb48) {
                     st = m_pipe->writeFrameRgb48(pkt.rgb48.data(), pkt.rgb48.size());
                 } else {
                     st = m_pipe->writeFrame(pkt.image);
@@ -824,7 +858,7 @@ private:
             } else {
                 st = io::writeImage(outputPathFor(m_out, pkt.index, m_multi), pkt.image, m_imageFormat, m_tag);
             }
-            if (pkt.isRgb48) {
+            if (pkt.kind == FramePacketKind::P010 || pkt.kind == FramePacketKind::Rgb48) {
                 recycleRgb48(std::move(pkt.rgb48));
             } else {
                 recycleImage(std::move(pkt.image));
@@ -855,6 +889,7 @@ private:
     std::string m_out;
     bool m_multi = false;
     bool m_spherical = false;  ///< Tag the finished video as 360 video (see open()).
+    bool m_p010Pipe = false;   ///< Video pipe opened with `-pix_fmt p010le`.
     io::ImageTag m_tag;
     io::ImageFormat m_imageFormat = io::ImageFormat::Png16;
     std::optional<io::FfmpegPipeWriter> m_pipe;
@@ -1062,8 +1097,8 @@ int runRender(const RenderOptions& o) {
     // timeline's exact rational rate (timescale / nominal ticks; both 0 when
     // the track has no usable table, and then the rate the video is written at).
     const double audioStart = audioStartSecondsFor(first, timeline.timescale, timeline.nominalTicks, sinkFps);
-    if (const int opened =
-            sink.open(o, w, h, sinkFps, P.outputTransfer, color::hdrPeakNitsOf(P.color), multi, audioStart);
+    if (const int opened = sink.open(o, w, h, sinkFps, P.outputTransfer, color::hdrPeakNitsOf(P.color), multi,
+                                     audioStart, P.renderer && P.renderer->supportsP010());
         opened != kExitOk) {
         return opened;
     }
@@ -1201,7 +1236,9 @@ int runRender(const RenderOptions& o) {
     // [VFR] The picture a held timeline frame repeats: kept only while the
     // NEXT timeline frame shows the same sample, so a constant-rate clip
     // never copies a frame.
-    const bool useRgb48 = sink.isVideo() && P.renderer->supportsRgb48();
+    const bool useP010 = sink.isP010() && P.renderer->supportsP010();
+    const bool useRgb48 = !useP010 && sink.isVideo() && P.renderer->supportsRgb48();
+    const bool usePacked = useP010 || useRgb48;
     std::optional<render::ImageRGBAf> held;
     std::optional<std::vector<std::uint8_t>> heldRgb48;
     std::uint32_t heldSample = 0;
@@ -1218,11 +1255,15 @@ int runRender(const RenderOptions& o) {
         // on a constant-rate clip); everything below works on the sample.
         const std::uint32_t f = timeline.identity() ? tf : timeline.sampleFor(tf);
         const bool nextHolds = !timeline.identity() && tf < last && timeline.sampleFor(tf + 1u) == f;
-        if (useRgb48 && heldRgb48 && heldSample == f) {
+        if (usePacked && heldRgb48 && heldSample == f) {
             render::Rgb48Buffer copy = sink.acquireRgb48();
             copy.resizeHost(heldRgb48->size());
             std::memcpy(copy.data(), heldRgb48->data(), heldRgb48->size());
-            sink.pushRgb48(tf, std::move(copy));
+            if (useP010) {
+                sink.pushP010(tf, std::move(copy));
+            } else {
+                sink.pushRgb48(tf, std::move(copy));
+            }
             if (!nextHolds) {
                 heldRgb48.reset();
             }
@@ -1461,9 +1502,10 @@ int runRender(const RenderOptions& o) {
             exitCode = kExitRuntime;
             break;
         }
-        if (useRgb48) {
+        if (usePacked) {
             render::Rgb48Buffer rgb48 = sink.acquireRgb48();
-            const Status st = P.renderer->renderIntoRgb48(job.value(), rgb48);
+            const Status st = useP010 ? P.renderer->renderIntoP010(job.value(), rgb48)
+                                      : P.renderer->renderIntoRgb48(job.value(), rgb48);
             if (!st.ok()) {
                 sink.recycleRgb48(std::move(rgb48));
                 std::fprintf(stderr, "error: frame %u: %s\n", tf, log::safe(st.error().toString()).c_str());
@@ -1474,7 +1516,11 @@ int runRender(const RenderOptions& o) {
                 heldRgb48.emplace(rgb48.data(), rgb48.data() + rgb48.size());
                 heldSample = f;
             }
-            sink.pushRgb48(tf, std::move(rgb48));
+            if (useP010) {
+                sink.pushP010(tf, std::move(rgb48));
+            } else {
+                sink.pushRgb48(tf, std::move(rgb48));
+            }
         } else {
             render::ImageRGBAf img = sink.acquireImage();
             const Status st = P.renderer->renderInto(job.value(), img);
@@ -2085,8 +2131,13 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
     // divides out, which on a clip that dropped frames is its nominal rate.
     const double audioStart =
         audioStartSecondsFor(first, clip->rateNumerator(), clip->rateDenominator(), clip->fps());
+    bool preferP010 = false;
+    {
+        std::lock_guard<std::mutex> lock(clip->lock());
+        preferP010 = clip->rendererSupportsP010();
+    }
     if (const int sinkOpened = sink.open(o, geometry.width, geometry.height, clip->fps(), transfer,
-                                         color::hdrPeakNitsOf(frameColor), multi, audioStart);
+                                         color::hdrPeakNitsOf(frameColor), multi, audioStart, preferP010);
         sinkOpened != kExitOk) {
         return sinkOpened;
     }
@@ -2164,17 +2215,20 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                   parkedFinal ? "final" : "NOT final", pass1Final, last - first + 1);
     }
 
-    // Fast video path: render directly to GPU-packed rgb48le when the active
-    // renderer supports it (e.g. AMD HIP), bypassing 472 MB float32 RGBA
-    // readback, per-frame host copies, and single-threaded CPU rgb48 packing.
-    bool useRgb48Path = sink.isVideo();
-    const auto renderOneRgb48 = [&](std::uint32_t f, pr::RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
-                                    bool& final, bool& supported,
-                                    std::optional<std::uint32_t> prefetchNextSample) -> bool {
+    // Fast video path: render directly to GPU-packed 10-bit p010le (halving
+    // DMA/pipe traffic and bypassing ffmpeg CPU swscale) or rgb48le when the
+    // active renderer supports it (e.g. AMD HIP).
+    const bool useP010Path = sink.isP010();
+    bool usePackedPath = sink.isVideo();
+    const auto renderOnePacked = [&](std::uint32_t f, pr::RenderPurpose purpose, render::Rgb48Buffer& outPacked,
+                                     bool& final, bool& supported,
+                                     std::optional<std::uint32_t> prefetchNextSample) -> bool {
         const std::uint32_t sample = clip->ownSourceFrameFor(f);
         std::lock_guard<std::mutex> lock(clip->lock());
         auto rendered =
-            clip->renderFrameRgb48(sample, geometry, false, purpose, outRgb48, -1, prefetchNextSample);
+            useP010Path
+                ? clip->renderFrameP010(sample, geometry, false, purpose, outPacked, -1, prefetchNextSample)
+                : clip->renderFrameRgb48(sample, geometry, false, purpose, outPacked, -1, prefetchNextSample);
         if (!rendered.ok()) {
             if (sample == f) {
                 std::fprintf(stderr, "error: frame %u: %s\n", f, log::safe(rendered.error().toString()).c_str());
@@ -2219,7 +2273,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         render::Rgb48Buffer rgb48;
         render::ImageRGBAf frame;
 
-        if (useRgb48Path) {
+        if (usePackedPath) {
             if (heldRgb48 && heldRgb48Sample == sample && !playbackCheck) {
                 rgb48 = sink.acquireRgb48();
                 rgb48.resizeHost(heldRgb48->size());
@@ -2241,7 +2295,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                     }
                 }
                 bool supported = false;
-                if (!renderOneRgb48(f, framePurpose, rgb48, final, supported, nextPrefetch)) {
+                if (!renderOnePacked(f, framePurpose, rgb48, final, supported, nextPrefetch)) {
                     sink.recycleRgb48(std::move(rgb48));
                     exitCode = kExitRuntime;
                     break;
@@ -2252,7 +2306,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                         const auto deadline = std::chrono::steady_clock::now() + kFinalWait;
                         while (!final && std::chrono::steady_clock::now() < deadline) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                            if (!renderOneRgb48(f, purpose, rgb48, final, supported, std::nullopt)) {
+                            if (!renderOnePacked(f, purpose, rgb48, final, supported, std::nullopt)) {
                                 sink.recycleRgb48(std::move(rgb48));
                                 exitCode = kExitRuntime;
                                 break;
@@ -2276,7 +2330,7 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
                     }
                 } else {
                     sink.recycleRgb48(std::move(rgb48));
-                    useRgb48Path = false;
+                    usePackedPath = false;
                 }
             }
         }
@@ -2316,7 +2370,11 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
 
         const auto tPushStart = std::chrono::steady_clock::now();
         if (wroteRgb48) {
-            sink.pushRgb48(f, std::move(rgb48));
+            if (useP010Path) {
+                sink.pushP010(f, std::move(rgb48));
+            } else {
+                sink.pushRgb48(f, std::move(rgb48));
+            }
         } else {
             sink.push(f, std::move(frame));
         }
@@ -2337,7 +2395,8 @@ int runEngineRender(const RenderOptions& o, const CLI::App& sub) {
         log::info("render timing: {} frames in {:.2f} s ({:.2f} fps) | avg render {:.1f} ms, sink-wait {:.1f} ms ({}{})",
                   renderedCount, wallSec, wallSec > 0.0 ? static_cast<double>(renderedCount) / wallSec : 0.0,
                   totalRenderMs / static_cast<double>(renderedCount), totalPushMs / static_cast<double>(renderedCount),
-                  clip->rendererName(), useRgb48Path ? " rgb48le GPU path" : "");
+                  clip->rendererName(),
+                  usePackedPath ? (useP010Path ? " p010le GPU path" : " rgb48le GPU path") : "");
     }
     if (playbackCheck || interactivePass || playOnce) {
         log::info("{}: {} of {} frames final at once, {} after waiting for the background measurements, {} not "

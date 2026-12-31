@@ -133,6 +133,20 @@ public:
         return failStatus(ErrorCode::Unsupported, "renderIntoRgb48 is not supported by this renderer");
     }
 
+    /// True when this backend can pack tightly-interleaved 10-bit 4:2:0 P010LE
+    /// directly on the device (renderIntoP010), halving DMA/pipe traffic vs
+    /// rgb48le and bypassing CPU swscale RGB->YUV conversion in ffmpeg.
+    [[nodiscard]] virtual bool supportsP010() const noexcept { return false; }
+
+    /// Render one frame directly into tightly-packed 10-bit 4:2:0 P010LE
+    /// (`outW * outH * 3` bytes, even `outW` and `outH`, TV range), reusing
+    /// `outP010`'s existing pinned/host capacity across frames.
+    virtual Status renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) {
+        (void)job;
+        (void)outP010;
+        return failStatus(ErrorCode::Unsupported, "renderIntoP010 is not supported by this renderer");
+    }
+
     /// Backend name for logs and --version ("cpu", "cuda", "opencl").
     [[nodiscard]] virtual const char* name() const noexcept = 0;
 };
