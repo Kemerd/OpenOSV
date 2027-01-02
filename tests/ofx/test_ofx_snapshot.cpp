@@ -37,6 +37,11 @@
 //
 //     set OSV_MOCK_OFX_PROFILE=vegas
 //     osv_ofx_tests.exe "VEGAS: the descriptors are exactly the VEGAS golden snapshot"
+//
+// Both files are written on Windows.  A Mac's Render Device lists Metal where
+// Windows lists CUDA, and its hint says so; those two lines, and nothing
+// else, are swapped before a Mac compares (asOnMac() below).  Regenerating
+// on a Mac is refused, so the shared files cannot pick up Mac text.
 
 #include "OfxTestSupport.h"
 
@@ -50,6 +55,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef OSV_OFX_GOLDEN_DIR
@@ -274,12 +280,56 @@ std::string readFile(const std::filesystem::path& path) {
     return buffer.str();
 }
 
+#if defined(__APPLE__)
+constexpr bool kOnMac = true;
+#else
+constexpr bool kOnMac = false;
+#endif
+
+/**
+ * @brief The golden lines as a Mac's module says them.
+ *
+ * Whole lines are matched, never the word CUDA on its own, so a new mention
+ * of CUDA anywhere else still fails the comparison on a Mac.
+ *
+ * @param golden   The golden file's lines, as written on Windows.
+ * @param swapped  Receives how many lines were replaced; 2 is the only right
+ *                 answer (the choice list and the hint of one parameter).
+ * @return         The same lines with those two in their Mac spelling.
+ */
+std::vector<std::string> asOnMac(std::vector<std::string> golden, std::size_t& swapped) {
+    struct Swap {
+        const char* windows;
+        const char* mac;
+    };
+    static constexpr Swap kSwaps[] = {
+        {"      OfxParamPropChoiceOption : string = [\"Auto\", \"CPU\", \"CUDA\", \"OpenCL\"]",
+         "      OfxParamPropChoiceOption : string = [\"Auto\", \"CPU\", \"Metal\", \"OpenCL\"]"},
+        {"      OfxParamPropHint : string = [\"Where the stitch runs. Auto picks CUDA, then OpenCL, then the CPU.\"]",
+         "      OfxParamPropHint : string = [\"Where the stitch runs. Auto picks Metal, then OpenCL, then the CPU.\"]"},
+    };
+    swapped = 0;
+    for (std::string& line : golden) {
+        for (const Swap& s : kSwaps) {
+            if (line == s.windows) {
+                line = s.mac;
+                ++swapped;
+                break;
+            }
+        }
+    }
+    return golden;
+}
+
 /// Compare `actual` with the golden file `name`, or rewrite the golden file
 /// when OSV_OFX_UPDATE_GOLDEN is set.
 void checkGolden(const std::string& actual, const std::string& name) {
     const std::filesystem::path golden = std::filesystem::path(OSV_OFX_GOLDEN_DIR) / name;
     const char* update = std::getenv("OSV_OFX_UPDATE_GOLDEN");
     if (update && *update && std::string(update) != "0") {
+        if constexpr (kOnMac) {
+            FAIL("the golden files are written on Windows: a Mac would store its own Render Device text in them");
+        }
         std::error_code ec;
         std::filesystem::create_directories(golden.parent_path(), ec);
         std::ofstream out(golden, std::ios::binary | std::ios::trunc);
@@ -292,8 +342,17 @@ void checkGolden(const std::string& actual, const std::string& name) {
     const std::string expectedText = readFile(golden);
     INFO("golden file: " << golden.string());
     REQUIRE_FALSE(expectedText.empty());
-    const std::vector<std::string> expected = lines(expectedText);
+    std::vector<std::string> expected = lines(expectedText);
     const std::vector<std::string> got = lines(actual);
+
+    // Counted on every platform, so a changed device list or hint is caught
+    // where the golden file is edited and not by the next Mac build.
+    std::size_t swapped = 0;
+    std::vector<std::string> mac = asOnMac(expected, swapped);
+    CHECK(swapped == 2u);
+    if constexpr (kOnMac) {
+        expected = std::move(mac);
+    }
 
     // The first differing line says what changed; the whole text is left
     // beside the test executable for a real diff.

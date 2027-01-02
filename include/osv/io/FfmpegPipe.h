@@ -31,7 +31,11 @@ struct FfmpegPipeOptions {
     std::string fallbackCodec = "libx265"; ///< Used when the first one fails to start.
     std::string pixFmt = "yuv420p10le";
     PipeTransfer transfer = PipeTransfer::PQ;
-    int crf = 18;                          ///< Quality for software (-crf), nvenc (-cq), or amf (-rc cqp -qp_i/-qp_p).
+    /// Quality on the CRF scale, 0..51, lower is better.  Each encoder family
+    /// gets it through the option it really has: software -crf, nvenc -cq, amf
+    /// -rc cqp -qp_i/-qp_p, qsv -global_quality, videotoolbox -q:v (converted
+    /// to its 1..100 scale, where higher is better; Apple Silicon only).
+    int crf = 18;
     std::filesystem::path audioSource;     ///< Optional: copy the first audio stream of this file.
     /// Where in `audioSource` the copied audio starts, in seconds (>= 0).
     ///

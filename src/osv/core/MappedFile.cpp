@@ -3,6 +3,7 @@
 
 #include "osv/core/MappedFile.h"
 #include "osv/core/Log.h"
+#include "osv/core/PathText.h"
 
 #include <fstream>
 #include <utility>
@@ -33,16 +34,16 @@ namespace {
 Result<std::vector<std::uint8_t>> readWholeFile(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
-        return Error{ErrorCode::Io, "cannot open file: " + path.string()};
+        return Error{ErrorCode::Io, "cannot open file: " + pathText(path)};
     }
     const std::streamoff length = in.tellg();
     if (length <= 0) {
-        return Error{ErrorCode::Io, "file is empty: " + path.string()};
+        return Error{ErrorCode::Io, "file is empty: " + pathText(path)};
     }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
     in.seekg(0);
     if (!in.read(reinterpret_cast<char*>(bytes.data()), length)) {
-        return Error{ErrorCode::Io, "short read: " + path.string()};
+        return Error{ErrorCode::Io, "short read: " + pathText(path)};
     }
     return bytes;
 }
@@ -114,10 +115,10 @@ MappedFile MappedFile::fromBuffer(std::vector<std::uint8_t> bytes) {
 Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) {
-        return Error{ErrorCode::Io, "file not found: " + path.string()};
+        return Error{ErrorCode::Io, "file not found: " + pathText(path)};
     }
     if (std::filesystem::is_directory(path, ec)) {
-        return Error{ErrorCode::Io, "path is a directory: " + path.string()};
+        return Error{ErrorCode::Io, "path is a directory: " + pathText(path)};
     }
 
     MappedFile f;
@@ -145,7 +146,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
             }
         }
         CloseHandle(file);
-        log::debug("MappedFile: mapping failed for {}, falling back to a heap copy", path.string());
+        log::debug("MappedFile: mapping failed for {}, falling back to a heap copy", pathText(path));
     }
 #else
     // open + mmap: a MAP_PRIVATE read-only view of the whole file.  The
@@ -171,7 +172,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
             }
         }
         ::close(fd);
-        log::debug("MappedFile: mapping failed for {}, falling back to a heap copy", path.string());
+        log::debug("MappedFile: mapping failed for {}, falling back to a heap copy", pathText(path));
     }
 #endif
 

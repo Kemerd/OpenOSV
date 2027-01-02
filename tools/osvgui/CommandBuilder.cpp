@@ -568,6 +568,20 @@ std::vector<std::string> testEncodeArgs(const std::string& codec, int crf) {
         a.push_back(quality);
         a.emplace_back("-qp_p");
         a.push_back(quality);
+    } else if (codec.find("qsv") != std::string::npos) {
+        // Intel Quick Sync: constant quality is -global_quality, 1..51 (it
+        // ignores -crf without a word).
+        a.emplace_back("-global_quality");
+        a.push_back(std::to_string(std::clamp(crf, 1, 51)));
+    } else if (codec.find("videotoolbox") != std::string::npos && codec.find("prores") == std::string::npos) {
+        // Apple VideoToolbox: -q:v, 1..100 and higher is better.  The same
+        // line as videoToolboxQuality() in the pipe writer.  An Intel build
+        // of ffmpeg refuses -q:v, and refusing it here, in the test encode,
+        // is what moves Auto on to the next encoder before a render starts.
+        const double c = static_cast<double>(std::clamp(crf, 0, 51));
+        const long q = std::clamp(std::lround(65.0 + (20.0 - c) * 5.0 / 3.0), 1L, 100L);
+        a.emplace_back("-q:v");
+        a.push_back(std::to_string(q));
     } else if (codec == "libx265") {
         a.emplace_back("-crf");
         a.push_back(quality);

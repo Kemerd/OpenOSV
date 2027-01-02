@@ -127,15 +127,29 @@ struct WindowState {
     bool operator==(const WindowState&) const = default;
 };
 
+/// Which set of options the encoder test ran with (testEncodeArgs() in
+/// CommandBuilder.h).  Raise it whenever those options change: an encoder that
+/// took the old ones may refuse the new ones, so an answer found with the old
+/// ones says nothing about a render any more.
+///   1: Quick Sync by -global_quality, VideoToolbox by -q:v (both had -crf).
+inline constexpr int kEncoderTestVersion = 1;
+
 /// The encoder the probe picked, and the ffmpeg it was picked for, so the
-/// probe (a few test encodes) runs again only when ffmpeg changes.
+/// probe (a few test encodes) runs again only when ffmpeg or the test changes.
 struct EncoderCache {
     std::string ffmpegPath;        ///< UTF-8 path of the ffmpeg that was probed.
     std::uint64_t ffmpegSize = 0;  ///< Its size in bytes then.
     std::int64_t ffmpegTime = 0;   ///< Its last-write time then (file clock ticks).
     std::string codec;             ///< What it chose ("" = none worked).
+    int testVersion = 0;           ///< kEncoderTestVersion then (0 = saved before there was one).
 
     bool operator==(const EncoderCache&) const = default;
+
+    /// True when this answer still stands: the same ffmpeg file, tested with
+    /// the options a render uses today.
+    [[nodiscard]] bool answersFor(std::string_view path, std::uint64_t size, std::int64_t time) const noexcept {
+        return testVersion == kEncoderTestVersion && ffmpegPath == path && ffmpegSize == size && ffmpegTime == time;
+    }
 };
 
 /// Every setting.  Defaults are the first-run state.
@@ -162,7 +176,7 @@ struct GuiSettings {
 
     // ---- encoding -----------------------------------------------------------------------
     std::string codec = "auto";     ///< kCodecs
-    int crf = 18;                   ///< Quality (-crf / -cq), 0..51, lower is better.
+    int crf = 18;                   ///< Quality (osvtool --crf), 0..51, lower is better.
     bool audio = true;              ///< Copy the clip's audio into the video.
     bool sphericalMetadata = true;  ///< Tag equirect video as 360 (when osvtool supports it).
 

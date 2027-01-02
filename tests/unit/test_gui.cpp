@@ -19,10 +19,13 @@
 #include "Queue.h"
 #include "Settings.h"
 
+#include "osv/io/FfmpegPipe.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace osvgui;
@@ -427,7 +430,26 @@ TEST_CASE("gui: probe helpers", "[gui]") {
     REQUIRE(valueOf(amfTest, "-rc") == "cqp");
     REQUIRE(valueOf(amfTest, "-qp_i") == "19");
     REQUIRE(valueOf(amfTest, "-qp_p") == "19");
-    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-crf") == "20");
+    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-global_quality") == "20");
+    REQUIRE(valueOf(testEncodeArgs("hevc_videotoolbox", 20), "-q:v") == "65");
+
+    // The test encode only proves something when it carries the options a
+    // render will carry.  Quick Sync's and VideoToolbox's are computed on both
+    // sides of the process boundary, so hold them together over the slider.
+    for (const auto& [codec, option] : {std::pair<const char*, const char*>{"hevc_qsv", "-global_quality"},
+                                        {"hevc_videotoolbox", "-q:v"}}) {
+        for (int crf = 0; crf <= 51; ++crf) {
+            osv::io::FfmpegPipeOptions pipe;
+            pipe.width = 320;
+            pipe.height = 240;
+            pipe.crf = crf;
+            const Args render = osv::io::buildFfmpegArgs(pipe, codec, "out.mp4");
+            const Args probe = testEncodeArgs(codec, crf);
+            INFO(codec << " crf " << crf);
+            REQUIRE(valueOf(probe, option) == valueOf(render, option));
+            REQUIRE(std::find(probe.begin(), probe.end(), "-crf") == probe.end());
+        }
+    }
 }
 
 // ===========================================================================
@@ -555,7 +577,7 @@ TEST_CASE("gui: settings survive a JSON round trip", "[gui]") {
     s.batchPreview = true;
     s.advancedOpen = true;
     s.window = WindowState{100, -20, 1500, 900, true};
-    s.encoderCache = EncoderCache{"C:\\ffmpeg\\bin\\ffmpeg.exe", 123456789ull, -42, "hevc_nvenc"};
+    s.encoderCache = EncoderCache{"C:\\ffmpeg\\bin\\ffmpeg.exe", 123456789ull, -42, "hevc_nvenc", kEncoderTestVersion};
     s.lastCommandLine = "osvtool render \"a b.OSV\" --all --out x.mp4";
 
     const std::string text = settingsToJsonText(s);
@@ -564,6 +586,23 @@ TEST_CASE("gui: settings survive a JSON round trip", "[gui]") {
     std::string error;
     REQUIRE(settingsFromJsonText(text, back, &error));
     REQUIRE(back == s);
+}
+
+TEST_CASE("gui: a remembered encoder is tested again when the test itself has changed", "[gui]") {
+    const EncoderCache now{"ffmpeg.exe", 10, 20, "hevc_qsv", kEncoderTestVersion};
+    REQUIRE(now.answersFor("ffmpeg.exe", 10, 20));
+    // Another ffmpeg, or the same one updated.
+    REQUIRE_FALSE(now.answersFor("other.exe", 10, 20));
+    REQUIRE_FALSE(now.answersFor("ffmpeg.exe", 11, 20));
+    REQUIRE_FALSE(now.answersFor("ffmpeg.exe", 10, 21));
+
+    // A file written before the test had a version: its Quick Sync passed with
+    // an option Quick Sync ignores, which proves nothing about today's.
+    GuiSettings old;
+    REQUIRE(settingsFromJsonText(
+        R"({"encoderCache": {"ffmpeg": "ffmpeg.exe", "size": 10, "time": 20, "codec": "hevc_qsv"}})", old, nullptr));
+    REQUIRE(old.encoderCache.codec == "hevc_qsv");
+    REQUIRE_FALSE(old.encoderCache.answersFor("ffmpeg.exe", 10, 20));
 }
 
 TEST_CASE("gui: a hand-edited settings file is made safe", "[gui]") {

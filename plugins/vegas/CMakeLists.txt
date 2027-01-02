@@ -95,7 +95,13 @@ file(GLOB_RECURSE _osv_vegas_ext_sources CONFIGURE_DEPENDS
      "${CMAKE_CURRENT_SOURCE_DIR}/OpenOSV.Vegas/*.cs"
      "${CMAKE_CURRENT_SOURCE_DIR}/OpenOSV.Vegas/*.csproj")
 set(_osv_vegas_props "${CMAKE_CURRENT_SOURCE_DIR}/Directory.Build.props")
-set(_osv_vegas_common_args -c Release -nologo -v minimal "-p:OsvVegasOut=${OSV_VEGAS_DOTNET_DIR}" "-p:Version=${PROJECT_VERSION}")
+# Platform is pinned because MSBuild also reads it from the environment: a
+# Visual Studio prompt (and CI's MSVC setup) exports Platform=x64, which moves
+# the output to bin/<project>/x64/Release, past the test and the staging step
+# below.  A property on the command line wins over the environment.  It names
+# the folder only; each project sets its own PlatformTarget.
+set(_osv_vegas_common_args -c Release -nologo -v minimal "-p:Platform=AnyCPU"
+    "-p:OsvVegasOut=${OSV_VEGAS_DOTNET_DIR}" "-p:Version=${PROJECT_VERSION}")
 # The version the assemblies are stamped with, as a file the builds depend
 # on: file(CONFIGURE) rewrites it only when the version changes, so a version
 # bump rebuilds both assemblies and nothing else does.

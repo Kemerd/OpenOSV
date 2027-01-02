@@ -319,6 +319,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         cache["size"] = s.encoderCache.ffmpegSize;
         cache["time"] = s.encoderCache.ffmpegTime;
         cache["codec"] = s.encoderCache.codec;
+        cache["test"] = s.encoderCache.testVersion;
 
         root["lastCommandLine"] = s.lastCommandLine;
 
@@ -397,6 +398,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readUint64(*cache, "size", out.encoderCache.ffmpegSize);
             readInt64(*cache, "time", out.encoderCache.ffmpegTime);
             readString(*cache, "codec", out.encoderCache.codec);
+            readInt(*cache, "test", out.encoderCache.testVersion);
         }
         readString(root, "lastCommandLine", out.lastCommandLine);
 

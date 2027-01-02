@@ -360,6 +360,35 @@ TEST_CASE("the sample clip opens and closes without leaking", "[importer][open][
     REQUIRE(harness.host().liveMemoryBlocks() == before);
 }
 
+TEST_CASE("the sample clip opens whatever its folder is called", "[importer][open][path][sample]") {
+    REQUIRE_SAMPLE_CLIP();
+    ImporterHarness harness;
+    REQUIRE(harness.loaded());
+
+    // Accents, which a Western Windows code page holds, and Japanese, which
+    // it does not: the whole open - container, metadata, calibration, sound -
+    // the way a host asks for it.
+    const std::filesystem::path root = std::filesystem::path(OSV_TEST_OUTPUT_DIR) / "importer-folder-names";
+    std::error_code ec;
+    for (const std::filesystem::path& folder :
+         {root / u8"P\u00e4\u00e4kanava \u00e9t\u00e9", root / u8"\u65c5\u884c\u306e\u52d5\u753b"}) {
+        std::filesystem::create_directories(folder, ec);
+        REQUIRE(std::filesystem::is_directory(folder, ec));
+        const std::filesystem::path path = folder / "clip.OSV";
+        std::filesystem::copy_file(sampleClipPath(), path, std::filesystem::copy_options::overwrite_existing);
+
+        auto clip = harness.openClip(path);
+        INFO("open result " << clip.openResult());
+        REQUIRE(clip.open());
+        imFileInfoRec8 info{};
+        REQUIRE(harness.getInfo8(clip, info) == imNoErr);
+        CHECK(info.hasVideo != 0);
+        CHECK(info.hasAudio != 0);  // the decoder opened the same path
+        REQUIRE(clip.close() == imNoErr);
+    }
+    std::filesystem::remove_all(root, ec);
+}
+
 TEST_CASE("imQuietFile releases the handle and a later frame request still works",
           "[importer][open][sample]") {
     REQUIRE_SAMPLE_CLIP();
