@@ -94,12 +94,12 @@ void addConventionNote(std::vector<std::string>* notes, double digitalFocalLengt
                                digitalFocalLength, kDflPerLensPx, parentW, expected, 100.0 * deviation));
 }
 
-/// The prior: the 3776 px crop, every mode's scale when nothing in the file
-/// tells it (the same assumption Rule 3 makes for an LRF half without
-/// usable focal lengths).  On a sensor narrower than that crop the whole
-/// sensor is the widest view the stream can hold, so it is used instead.
-/// Always flagged unverified, never an error: a clip missing its
-/// digital_focal_length still opens and stitches on the prior.
+/// The prior: the 3776 px crop, every mode's scale when the clip records a
+/// digital_focal_length that leads nowhere (the same assumption Rule 3 makes
+/// for an LRF half with an unusable calibration focal).  On a sensor narrower
+/// than that crop the whole sensor is the widest view the stream can hold, so
+/// it is used instead.  Always flagged unverified, never an error: such a clip
+/// still opens and stitches on the prior.
 [[nodiscard]] StreamScaling priorCrop(StreamScaling s, int streamW, int sensorW, std::vector<std::string>* notes,
                                       const std::string& why) {
     // sensorW was validated positive by the caller; the min keeps the crop
@@ -195,6 +195,24 @@ Result<StreamScaling> StreamScaling::derive(int streamW, int streamH, int sensor
         return s;
     }
 
+    // No digital_focal_length recorded at all: the whole sensor, before any
+    // rule that knows a crop.
+    //
+    // The 3776 px crop of the rules below was measured on the original
+    // Osmo 360, and that camera has written the field into every clip seen.
+    // A clip without it comes from one that does not crop: the Osmo 360 II
+    // records 0 and fits the whole sensor at 6K and in its .LRF, where the
+    // 3776 px crop opened it 1.7 % too large (a doubled seam, 3.6 deg wide),
+    // and the Avata 360 leaves the field out and is 1:1 at 8K.
+    if (!usableFocal(digitalFocalLength)) {
+        s.scale = static_cast<double>(streamW) / static_cast<double>(sensorW);
+        s.verified = false;
+        addNote(notes, std::format("stream scale {:.6f}: the clip records no digital_focal_length, so the stream is "
+                                   "taken to show the whole {} px sensor (unverified)",
+                                   s.scale, sensorW));
+        return s;
+    }
+
     // Rule 2: the verified 6K crop (3000 px = central 3776 px of 3840 * 0.794492).
     if (streamW == kStream6KSide && streamH == kStream6KSide && sensorW == kOsmo360SensorSide &&
         sensorH == kOsmo360SensorSide) {
@@ -222,8 +240,7 @@ Result<StreamScaling> StreamScaling::derive(int streamW, int streamH, int sensor
     // Anything else keeps the 6K crop, as before.
     if (streamW == kLrfHalfSide && streamH == kLrfHalfSide && sensorW == kOsmo360SensorSide &&
         sensorH == kOsmo360SensorSide) {
-        const bool haveRatio = std::isfinite(digitalFocalLength) && digitalFocalLength > 0.0 &&
-                               std::isfinite(calFxMean) && calFxMean > 0.0;
+        const bool haveRatio = usableFocal(calFxMean);  // digitalFocalLength is usable here
         const double ratio = haveRatio ? digitalFocalLength / calFxMean : 0.0;
         // Window widths: the two families sit 0.23 apart, the per-camera
         // spread seen so far is 2 %.
@@ -243,7 +260,7 @@ Result<StreamScaling> StreamScaling::derive(int streamW, int streamH, int sensor
                                        s.scale, ratio));
         } else {
             addNote(notes, std::format("stream scale {:.6f}: LRF half assumed to be the 3776 px crop (unverified: "
-                                       "no usable focal lengths to tell the mode)",
+                                       "no usable calibration focal length to tell the mode)",
                                        s.scale));
         }
         return s;
@@ -251,11 +268,11 @@ Result<StreamScaling> StreamScaling::derive(int streamW, int streamH, int sensor
 
     // Rule 4: generic fallback from the focal lengths (4K and unknown modes).
     //
-    // Without both focal lengths there is no ratio to take.  That used to
-    // be an error, and the clip did not open at all; the 3776 px crop prior
-    // is what every other rule assumes when the file says nothing, so the
-    // clip now opens on it, flagged unverified.
-    if (!usableFocal(digitalFocalLength) || !usableFocal(calFxMean)) {
+    // Without the calibration's focal length there is no ratio to take.  That
+    // used to be an error, and the clip did not open at all; it records a
+    // digital_focal_length, as the Osmo 360 does, so it opens on that
+    // camera's 3776 px crop, flagged unverified.
+    if (!usableFocal(calFxMean)) {
         return priorCrop(s, streamW, sensorW, notes,
                          std::format("no rule for {}x{} from {}x{} and no usable focal lengths ({} / {})", streamW,
                                      streamH, sensorW, sensorH, digitalFocalLength, calFxMean));

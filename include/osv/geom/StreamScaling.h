@@ -9,8 +9,15 @@
 //
 // Verified on the 6K clip: the 3000 px stream is the central 3776 px of the
 // 3840 px calibration frame scaled by 0.794492 (== 3000 / 3776).  Other modes
-// are derived from digital_focal_length and flagged as unverified; without
-// it they fall back to the 3776 px crop prior instead of failing.
+// are derived from digital_focal_length and flagged as unverified; when that
+// leads nowhere they fall back to the 3776 px crop prior instead of failing.
+//
+// That crop is the original Osmo 360's own, and every clip of it seen so far
+// records a digital_focal_length.  A camera that records none (the Osmo 360
+// II, the Avata 360) shows the whole sensor in every stream: on a 6K Osmo 360
+// II clip the seam's overlap correlation peaks at 0.7833 and 0.7811 on two
+// frames (3000 / 3840 is 0.78125), and an .LRF half of 960 px correlates at
+// 960 / 3840, not at 960 / 3776.
 #pragma once
 
 #include "osv/core/Math.h"
@@ -51,10 +58,12 @@ struct StreamScaling {
     /// sensor of sensorW x sensorH.  Rules, in order:
     ///   * overrideScale set         -> used verbatim (flagged verified=false).
     ///   * same size                 -> 1.0.
+    ///   * no digitalFocalLength recorded (zero, negative or not finite)
+    ///                               -> the whole sensor, streamW / sensorW; unverified.
     ///   * 3000 from 3840            -> kVerifiedCropScale6K (verified on the sample clip).
     ///   * 1024 from 3840 (LRF half) -> 1024 / 3840 when digitalFocalLength / calFxMean
     ///                                  names an 8K-mode clip, else 1024 / 3776; unverified.
-    ///   * no usable focal lengths   -> the prior, streamW / 3776; unverified.
+    ///   * calFxMean not usable      -> the prior, streamW / 3776; unverified.
     ///   * a proxy (digitalFocalLength names a lens >= 1.4x wider than this
     ///     stream, as an LRF repeats its parent's value)
     ///                               -> the scale that wider parent gets from these
