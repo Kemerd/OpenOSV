@@ -531,12 +531,17 @@ TEST_CASE("Metal renderInto reuses the caller's image and renders what render() 
     };
 
     // ---- the same size again and again: one allocation ---------------------------------
+    // Looked at after EVERY frame.  A renderer that moved a new image in each
+    // time holds the old one until the new one exists, so two frames in a row
+    // can never share an address; over more frames the allocator may hand the
+    // first address out again, and a single look at the end would miss it.
     const render::RenderJob large = equirectJob(1024);
     sameAsRender(large);  // `out` starts empty and is given its size here
     const float* storage = out.data.data();
-    sameAsRender(large);
-    sameAsRender(large);
-    CHECK(out.data.data() == storage);
+    for (int frame = 0; frame < 2; ++frame) {
+        sameAsRender(large);
+        CHECK(out.data.data() == storage);
+    }
 
     // ---- another size, then a job with the seam smoothing's extra passes, then back -------
     sameAsRender(equirectJob(256));
