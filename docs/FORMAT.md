@@ -150,8 +150,8 @@ does. What its recorded clips hold (firmware 01.02.10.30, library 02.01.30,
   -Z), so for this camera, and only for it, the decoder builds the extrinsic
   from them (`DewarpParams::camExtriQFromEuler`) and keeps what was written in
   `camExtriQRecorded`. `osvtool probe` prints both.
-* **No `digital_focal_length`** (it reads 0): every stream shows the whole
-  3840 px sensor (`docs/GEOMETRY.md`).
+* **No `digital_focal_length`** (it reads 0). The streams compared so far show
+  the whole 3840 px sensor, and the others are taken to (`docs/GEOMETRY.md`).
 * **`cam_imu_extri_q` (`DewarpParams` 26) is written**, which the Osmo 360
   leaves out. It may say how the IMU sits against the lenses; no value has
   been looked at yet, and nothing reads it but `osvtool probe`.

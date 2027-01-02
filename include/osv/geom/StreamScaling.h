@@ -14,10 +14,11 @@
 //
 // That crop is the original Osmo 360's own, and every clip of it seen so far
 // records a digital_focal_length.  A camera that records none (the Osmo 360
-// II, the Avata 360) shows the whole sensor in every stream: on a 6K Osmo 360
-// II clip the seam's overlap correlation peaks at 0.7833 and 0.7811 on two
-// frames (3000 / 3840 is 0.78125), and an .LRF half of 960 px correlates at
-// 960 / 3840, not at 960 / 3776.
+// II, the Avata 360) is taken to show the whole sensor.  Measured: on a 6K
+// Osmo 360 II clip the seam's overlap correlation peaks at 0.7833 and 0.7811
+// on two frames (3000 / 3840 is 0.78125), and an .LRF half of 960 px of that
+// camera correlates at 960 / 3840, not at 960 / 3776.  Its 4K, and an .LRF of
+// the Avata 360, follow the same rule without a measurement behind them.
 #pragma once
 
 #include "osv/core/Math.h"

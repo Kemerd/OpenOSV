@@ -58,8 +58,9 @@ taken to show the whole sensor, `scale = streamW / sensorW`, flagged
 unverified. On a 6K clip of the Osmo 360 II the overlap correlation peaks at
 0.7833 and 0.7811 on two frames (3000 / 3840 = 0.78125; the 3776 px crop would
 be 0.7945), its 960 px `.LRF` halves correlate at 960 / 3840 and not at 960 /
-3776, and its 8K streams, like the Avata 360's, are 1:1. With the wrong crop
-each lens was 1.8 degrees off at the seam.
+3776, and its 8K streams, like the Avata 360's, are 1:1. Its 4K and the Avata
+360's `.LRF` have not been measured. With the wrong crop each lens was 1.8
+degrees off at the seam.
 
 ## Field of view and blending
 

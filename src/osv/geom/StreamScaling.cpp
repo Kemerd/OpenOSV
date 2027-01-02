@@ -200,10 +200,11 @@ Result<StreamScaling> StreamScaling::derive(int streamW, int streamH, int sensor
     //
     // The 3776 px crop of the rules below was measured on the original
     // Osmo 360, and that camera has written the field into every clip seen.
-    // A clip without it comes from one that does not crop: the Osmo 360 II
-    // records 0 and fits the whole sensor at 6K and in its .LRF, where the
-    // 3776 px crop opened it 1.7 % too large (a doubled seam, 3.6 deg wide),
-    // and the Avata 360 leaves the field out and is 1:1 at 8K.
+    // The cameras that leave it empty have not shown a crop so far: the Osmo
+    // 360 II records 0 and fits the whole sensor at 6K and in its .LRF, where
+    // the 3776 px crop opened it 1.7 % too large (a doubled seam, 3.6 deg
+    // wide), and the Avata 360 has no such field and is 1:1 at 8K.  For their
+    // other streams this is an assumption, hence `verified = false`.
     if (!usableFocal(digitalFocalLength)) {
         s.scale = static_cast<double>(streamW) / static_cast<double>(sensorW);
         s.verified = false;

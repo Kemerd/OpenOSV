@@ -465,9 +465,10 @@ bool anyNoteHas(const std::vector<std::string>& notes, const char* needle) {
 
 TEST_CASE("StreamScaling: a clip that records no focal length shows the whole sensor", "[geom][scaling]") {
     // The Osmo 360 II writes 0 and the Avata 360 leaves the field out.  Their
-    // streams are the whole 3840 px sensor at every size: 6K measured on the
-    // Osmo 360 II (overlap peaks at 0.7833 and 0.7811), its .LRF half of an
-    // 8K clip likewise (960 / 3840 against 960 / 3776), the Avata 360 at 1:1.
+    // streams are taken to be the whole 3840 px sensor at every size: 6K was
+    // measured on the Osmo 360 II (overlap peaks at 0.7833 and 0.7811), its
+    // .LRF half of an 8K clip likewise (960 / 3840 against 960 / 3776), the
+    // Avata 360 at 1:1; the other sizes follow the same rule.
     struct Mode {
         const char* name;
         int lensW;
