@@ -562,8 +562,10 @@ Result<AudioDecoder> AudioDecoder::open(const std::filesystem::path& path) {
 
     // Its own AVFormatContext (and therefore its own OS handle) so video
     // seeks and audio conforming never disturb each other.
-    const std::string utf8 = path.string();
-    int err = avformat_open_input(&impl->format, utf8.c_str(), nullptr, nullptr);
+    // FFmpeg takes UTF-8 on every platform; string() would be the ANSI code
+    // page on Windows and lose any other character.
+    const std::u8string utf8 = path.u8string();
+    int err = avformat_open_input(&impl->format, reinterpret_cast<const char*>(utf8.c_str()), nullptr, nullptr);
     if (err < 0) {
         return Error{ErrorCode::Io, "avformat_open_input failed: " + ffError(err)};
     }
@@ -576,6 +578,13 @@ Result<AudioDecoder> AudioDecoder::open(const std::filesystem::path& path) {
     impl->streamIndex = av_find_best_stream(impl->format, AVMEDIA_TYPE_AUDIO, -1, -1, &decoder, 0);
     if (impl->streamIndex < 0 || !decoder) {
         return Error{ErrorCode::NotFound, "the clip carries no decodable audio stream"};
+    }
+
+    // Only the audio is ever read: the demuxer skips a discarded track's
+    // samples instead of loading them, and the video is gigabytes of them.
+    for (unsigned i = 0; i < impl->format->nb_streams; ++i) {
+        impl->format->streams[i]->discard =
+            static_cast<int>(i) == impl->streamIndex ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
 
     AVStream* stream = impl->format->streams[impl->streamIndex];
