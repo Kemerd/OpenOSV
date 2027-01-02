@@ -61,6 +61,16 @@
 #include <utility>
 #include <vector>
 
+#if defined(OSV_VIDEO_HAVE_CUDA) && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace osv::video {
 
 // =============================================================================
@@ -99,8 +109,31 @@ std::size_t GpuClipDecoder::automaticBudgetBytes(std::size_t freeBytes, std::siz
 // =============================================================================
 namespace {
 
+/// @brief True when the NVIDIA driver can be called at all.
+///
+/// nvcuda.dll comes with the display driver and is delay-loaded, so on a PC
+/// without one the FIRST cu* call - even the one that only names an error -
+/// does not return a code: the delay loader raises a structured exception
+/// that no catch (...) sees, and the process ends.  So the library is looked
+/// for first, where the driver installs it and nowhere else, and kept loaded:
+/// the delay-load stub then binds to this very module.
+/// @return Always true off Windows, where the driver is linked normally.
+[[nodiscard]] bool driverPresent() noexcept {
+#if defined(_WIN32)
+    static const bool present = ::GetModuleHandleW(L"nvcuda.dll") != nullptr ||
+                                ::LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) != nullptr;
+    return present;
+#else
+    return true;
+#endif
+}
+
 /// "CUDA_ERROR_OUT_OF_MEMORY (out of memory)" for a driver result code.
 std::string cuText(CUresult result) {
+    // The two lookups below are driver calls like any other.
+    if (!driverPresent()) {
+        return "no NVIDIA driver (nvcuda.dll)";
+    }
     const char* name = nullptr;
     const char* text = nullptr;
     // Both lookups fail for codes the driver does not know; keep going.
@@ -121,8 +154,9 @@ Error cuError(const char* call, CUresult result) {
 }
 
 /// cuInit(0) exactly once per process; every later call sees the same result.
+/// Without a driver the answer is CUDA_ERROR_NO_DEVICE, and nothing is called.
 CUresult ensureDriver() noexcept {
-    static const CUresult result = cuInit(0);
+    static const CUresult result = driverPresent() ? cuInit(0) : CUDA_ERROR_NO_DEVICE;
     return result;
 }
 

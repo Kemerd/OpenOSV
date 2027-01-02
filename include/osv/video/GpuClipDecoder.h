@@ -289,7 +289,8 @@ public:
 
     /// Cheap check whether the CUDA driver loads and reports at least one
     /// device (it does not probe NVDEC).  `reason` receives a human readable
-    /// explanation when the answer is no.
+    /// explanation when the answer is no.  Safe on a PC without an NVIDIA
+    /// driver, as is open(): both look for nvcuda.dll before calling into it.
     [[nodiscard]] static bool available(std::string* reason = nullptr) noexcept;
 
     /// Stops the decode-ahead worker (it finishes at most the one frame pair
