@@ -19,10 +19,13 @@
 #include "Queue.h"
 #include "Settings.h"
 
+#include "osv/io/FfmpegPipe.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace osvgui;
@@ -427,7 +430,26 @@ TEST_CASE("gui: probe helpers", "[gui]") {
     REQUIRE(valueOf(amfTest, "-rc") == "cqp");
     REQUIRE(valueOf(amfTest, "-qp_i") == "19");
     REQUIRE(valueOf(amfTest, "-qp_p") == "19");
-    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-crf") == "20");
+    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-global_quality") == "20");
+    REQUIRE(valueOf(testEncodeArgs("hevc_videotoolbox", 20), "-q:v") == "65");
+
+    // The test encode only proves something when it carries the options a
+    // render will carry.  Quick Sync's and VideoToolbox's are computed on both
+    // sides of the process boundary, so hold them together over the slider.
+    for (const auto& [codec, option] : {std::pair<const char*, const char*>{"hevc_qsv", "-global_quality"},
+                                        {"hevc_videotoolbox", "-q:v"}}) {
+        for (int crf = 0; crf <= 51; ++crf) {
+            osv::io::FfmpegPipeOptions pipe;
+            pipe.width = 320;
+            pipe.height = 240;
+            pipe.crf = crf;
+            const Args render = osv::io::buildFfmpegArgs(pipe, codec, "out.mp4");
+            const Args probe = testEncodeArgs(codec, crf);
+            INFO(codec << " crf " << crf);
+            REQUIRE(valueOf(probe, option) == valueOf(render, option));
+            REQUIRE(std::find(probe.begin(), probe.end(), "-crf") == probe.end());
+        }
+    }
 }
 
 // ===========================================================================

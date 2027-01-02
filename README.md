@@ -811,8 +811,8 @@ osvtool lut --fit dji --out-transfer pq --size 65 dlogm_to_pq.cube
 | `--color 709 \| pq \| hlg \| dlogm` | Rec.709 SDR, Rec.2100 PQ or HLG HDR, or the untouched D-Log M to grade yourself |
 | `--stab off \| horizon \| full \| smooth \| smooth-horizon` | Stabilisation. `horizon` levels it, `full` is DJI Studio's direction lock (the view keeps the first frame's heading) |
 | `--yaw`, `--pitch`, `--roll`, `--fov` | Aim and zoom a reframe, in degrees |
-| `--codec` | The encoder for your GPU: `hevc_nvenc` (NVIDIA, the default), `hevc_amf` (AMD), `hevc_qsv` (Intel), `libx265` (any CPU) |
-| `--crf N` | Quality; lower is better and bigger (default 18) |
+| `--codec` | The encoder for your GPU: `hevc_nvenc` (NVIDIA, the default), `hevc_amf` (AMD), `hevc_qsv` (Intel), `hevc_videotoolbox` (Apple Silicon), `libx265` (any CPU) |
+| `--crf N` | Quality; lower is better and bigger (default 18). Translated to whatever scale the encoder actually uses |
 | `--exposure N` | Exposure offset in stops |
 | `--fit avata360` | Colour for DJI Avata 360 clips |
 | `--no-audio` | Leave the audio out |

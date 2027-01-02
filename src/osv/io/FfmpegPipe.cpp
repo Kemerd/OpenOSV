@@ -249,6 +249,27 @@ constexpr double kMaxAudioSeekUs = 9.0e18;
     return std::format("{}.{:06}", us / 1000000, us % 1000000);
 }
 
+/**
+ * @brief The `-q:v` value Apple's VideoToolbox encoders get for a CRF.
+ *
+ * VideoToolbox has its own scale: 1..100, and higher is better, the other
+ * way round from CRF.  The line below is steered through two points a third
+ * party measured against libx265 (ffmpeg 8.1.1 on Apple Silicon, VMAF within
+ * 0.5): CRF 20 looks like q 65, CRF 17 like q 70.  Everything else follows
+ * from the slope, e.g. CRF 10 -> 82, 18 -> 68, 28 -> 52, 35 -> 40.
+ *
+ * tools/osvgui/CommandBuilder.cpp repeats this formula for its test encode
+ * (the app does not link this library); test_gui.cpp holds the two together.
+ *
+ * @param crf  The CRF as the caller set it; anything outside 0..51 is clamped.
+ * @return     1..100, never rising as `crf` rises.
+ */
+[[nodiscard]] int videoToolboxQuality(int crf) noexcept {
+    // Clamped first, so no input can overflow the subtraction.
+    const double c = static_cast<double>(std::clamp(crf, 0, 51));
+    return static_cast<int>(std::clamp(std::lround(65.0 + (20.0 - c) * 5.0 / 3.0), 1L, 100L));
+}
+
 }  // namespace
 
 /// Build the ffmpeg argument vector for the given codec (see the header).
@@ -328,6 +349,20 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
         a.push_back(qp);
         a.push_back("-qp_p");
         a.push_back(qp);
+    } else if (codec.find("qsv") != std::string::npos) {
+        // Intel Quick Sync has no -crf either: ffmpeg drops the option with a
+        // warning our log level hides and encodes at a fixed QP of 26.  Its
+        // constant-quality mode is -global_quality, on CRF's own 1..51 scale
+        // (0 would mean "not set", so it starts at 1).
+        a.push_back("-global_quality");
+        a.push_back(std::to_string(std::clamp(o.crf, 1, 51)));
+    } else if (codec.find("videotoolbox") != std::string::npos && codec.find("prores") == std::string::npos) {
+        // Apple VideoToolbox: the same silent miss, at Apple's default bitrate.
+        // -q:v is its constant-quality switch; ffmpeg offers it on Apple
+        // Silicon only, which is the only Mac we build for.  ProRes has no
+        // such quality scale, so it is left alone.
+        a.push_back("-q:v");
+        a.push_back(std::to_string(videoToolboxQuality(o.crf)));
     } else if (codec == "libx265") {
         a.push_back("-crf");
         a.push_back(std::to_string(o.crf));

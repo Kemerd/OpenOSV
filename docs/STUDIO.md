@@ -62,7 +62,7 @@ double-click opens a finished render (or shows the clip), right-click has
 | Remove sun ghosts | `--flare` / `--no-flare` |
 | Use my Premiere defaults | `--use-user-defaults`, and colour, stabilisation and sun ghosts are left to the saved defaults |
 | Encoder | `--codec`; Auto is the encoder the start-up test found working |
-| Quality | `--crf` (18 looks like the source) |
+| Quality | `--crf` (18 looks like the source). One scale for every encoder; see [below](#ffmpeg-and-the-encoder) |
 | Keep audio | off: `--no-audio` |
 | Tag as 360 video | off: `--no-spherical-metadata` (shown when osvtool has the option; equirect only) |
 | FFmpeg (Advanced) | `--ffmpeg` |
@@ -90,6 +90,13 @@ a **Locate** button.
 with `hevc_nvenc`, `hevc_amf`, `hevc_qsv`, `hevc_videotoolbox`, then
 `libx265`, with the options osvtool uses, and the first that works wins.
 The answer is remembered until the ffmpeg file changes.
+
+**Quality** is one slider whatever the encoder. NVIDIA gets it as `-cq`, AMD
+as a constant QP, Intel as `-global_quality` and x265 as `-crf`. Apple counts
+the other way, 1 to 100 with higher better, so for `hevc_videotoolbox` it is
+converted to `-q:v`: 18 becomes 68, 28 becomes 52. That needs Apple Silicon
+and an FFmpeg built for it; an Intel FFmpeg refuses the option, and Auto moves
+on to `libx265`.
 
 ## Where things are kept
 

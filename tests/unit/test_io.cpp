@@ -19,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace osv;
@@ -259,6 +260,57 @@ TEST_CASE("ffmpeg pipe arguments: the audio input is seeked to the first rendere
         const std::size_t qpp = indexOf(args, "-qp_p");
         REQUIRE(qpp + 1 < args.size());
         CHECK(args[qpp + 1] == "21");
+    }
+
+    SECTION("hevc_qsv maps crf to -global_quality instead of ignored -crf") {
+        opt.crf = 21;
+        std::vector<std::string> args = io::buildFfmpegArgs(opt, "hevc_qsv", out);
+        CHECK(indexOf(args, "-crf") == args.size());
+        std::size_t gq = indexOf(args, "-global_quality");
+        REQUIRE(gq + 1 < args.size());
+        CHECK(args[gq + 1] == "21");
+        // 0 means "not set" to Quick Sync, so the best it can be given is 1;
+        // the other end stops at 51.
+        for (const auto& [crf, expected] : {std::pair<int, const char*>{0, "1"}, {-7, "1"}, {51, "51"}, {900, "51"}}) {
+            opt.crf = crf;
+            args = io::buildFfmpegArgs(opt, "hevc_qsv", out);
+            gq = indexOf(args, "-global_quality");
+            REQUIRE(gq + 1 < args.size());
+            CHECK(args[gq + 1] == expected);
+        }
+    }
+
+    SECTION("hevc_videotoolbox maps crf to -q:v instead of ignored -crf") {
+        // The -q:v this crf comes out as, or -1 when there is none.
+        const auto qualityFor = [&](int crf) {
+            opt.crf = crf;
+            const std::vector<std::string> args = io::buildFfmpegArgs(opt, "hevc_videotoolbox", out);
+            CHECK(indexOf(args, "-crf") == args.size());
+            const std::size_t q = indexOf(args, "-q:v");
+            return q + 1 < args.size() ? std::stoi(args[q + 1]) : -1;
+        };
+        // The two measured points, and the default between them.
+        CHECK(qualityFor(20) == 65);
+        CHECK(qualityFor(17) == 70);
+        CHECK(qualityFor(18) == 68);
+        // Across the whole slider: inside VideoToolbox's own range, and a
+        // higher crf (smaller file) never asks for a better picture.
+        int previous = 101;
+        for (int crf = 0; crf <= 51; ++crf) {
+            const int q = qualityFor(crf);
+            INFO("crf " << crf << " -> q " << q);
+            CHECK(q >= 1);
+            CHECK(q <= 100);
+            CHECK(q <= previous);
+            previous = q;
+        }
+        // Garbage is clamped, not overflowed.
+        CHECK(qualityFor(std::numeric_limits<int>::min()) == qualityFor(0));
+        CHECK(qualityFor(std::numeric_limits<int>::max()) == qualityFor(51));
+        // ProRes has no such quality scale: it must not be handed one.
+        opt.crf = 18;
+        const std::vector<std::string> prores = io::buildFfmpegArgs(opt, "prores_videotoolbox", out);
+        CHECK(indexOf(prores, "-q:v") == prores.size());
     }
 
     SECTION("non-ASCII audio source and output paths preserve UTF-8 without CP_ACP loss") {

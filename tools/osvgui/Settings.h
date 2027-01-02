@@ -162,7 +162,7 @@ struct GuiSettings {
 
     // ---- encoding -----------------------------------------------------------------------
     std::string codec = "auto";     ///< kCodecs
-    int crf = 18;                   ///< Quality (-crf / -cq), 0..51, lower is better.
+    int crf = 18;                   ///< Quality (osvtool --crf), 0..51, lower is better.
     bool audio = true;              ///< Copy the clip's audio into the video.
     bool sphericalMetadata = true;  ///< Tag equirect video as 360 (when osvtool supports it).
 
