@@ -6,6 +6,10 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ## [Unreleased]
 
+## [Remix 0.6.5.2] - 2027-01-01
+
+The clip's sound, one click from OpenOSV Source in DaVinci Resolve. This version has not been tried on an AMD card yet.
+
 ### Added
 
 * **Save Audio in DaVinci Resolve.** A button in OpenOSV Source saves the clip's sound beside the clip, ready for an audio track. The default is an `.m4a`: the camera's own recording, copied unchanged and in sync. A 32-bit `.wav` is the other choice. `osvtool extract --audio` writes `.m4a` too.
