@@ -38,10 +38,16 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -912,4 +918,138 @@ TEST_CASE("the direct path's parallax grid and carved seam do not move from fram
         CHECK(worst > 0.05);
         CHECK(seamChanges > 0u);
     }
+}
+
+// ---------------------------------------------------------------------------
+//  Idle clips give their VRAM back (hidden: it waits for a whole minute and
+//  then fills the card, so run it by its [.vram] tag with no other GPU program
+//  open, and OSV_TEST_VERBOSE=1: a closed decoder shows only in the log)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// How often the importer's (isolated) log says that an idle clip's decoder
+/// was closed.
+[[nodiscard]] std::size_t closedDecoders() {
+    wchar_t buffer[32768] = {};
+    const DWORD n = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
+    REQUIRE(n > 0);
+    REQUIRE(n < std::size(buffer));
+    std::ifstream in(std::filesystem::path(std::wstring(buffer, n)) / L"OpenOSV" / L"OpenOSVImporter.log",
+                     std::ios::binary);
+    REQUIRE(in.good());
+    std::size_t count = 0;
+    for (std::string line; std::getline(in, line);) {
+        count += line.find("closed its GPU decoder") != std::string::npos ? 1u : 0u;
+    }
+    return count;
+}
+
+/// Wait until that count has passed `before`; false when `limit` runs out first.
+[[nodiscard]] bool waitForClosedDecoder(std::size_t before, std::chrono::seconds limit) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+        if (closedDecoders() > before) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    return false;
+}
+
+/// Every sample of a frame: luma and chroma of both lenses, rows packed.
+[[nodiscard]] std::vector<std::uint16_t> samplesOf(const OsvEngineFrame& frame, CUcontext context) {
+    std::vector<std::uint16_t> out;
+    REQUIRE(cuCtxPushCurrent(context) == CUDA_SUCCESS);
+    for (const OsvPlane& plane : frame.planes) {
+        const auto fetch = [&out](const std::uint16_t* src, int width, int height, int stride) {
+            REQUIRE(src != nullptr);
+            const std::size_t at = out.size();
+            out.resize(at + static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+            CUDA_MEMCPY2D copy{};
+            copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            copy.srcDevice = static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(src));
+            copy.srcPitch = static_cast<std::size_t>(stride) * sizeof(std::uint16_t);
+            copy.dstMemoryType = CU_MEMORYTYPE_HOST;
+            copy.dstHost = out.data() + at;
+            copy.dstPitch = static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+            copy.WidthInBytes = copy.dstPitch;
+            copy.Height = static_cast<std::size_t>(height);
+            REQUIRE(cuMemcpy2D(&copy) == CUDA_SUCCESS);
+        };
+        fetch(plane.y, plane.w, plane.h, plane.strideY);
+        fetch(plane.u, plane.cw * 2, plane.ch, plane.strideC);  // CbCr interleaved
+    }
+    CUcontext popped = nullptr;
+    (void)cuCtxPopCurrent(&popped);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("a clip nobody asks for closes its decoder, and its next frame is the same one",
+          "[.vram][importer][engine][cuda][sample]") {
+    if (!sampleClipAvailable()) {
+        SKIP("the sample clip is not present at " << sampleClipPath().string());
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the importer's log");
+    }
+    TestContext cuda;
+    if (!cuda.context) {
+        SKIP("CUDA unavailable: " << cuda.reason);
+    }
+    ImporterHarness harness;
+    REQUIRE(harness.loaded());
+    const EngineApi api = resolveEngine();
+    REQUIRE(api.ok());
+    const std::wstring path = sampleClipPath().wstring();
+    const OsvEngineFrameRequest request = requestFor(path, 7, cuda.context);
+    char error[512] = {};
+
+    OsvEngineFrame held = emptyFrame();
+    std::size_t closed = closedDecoders();
+    REQUIRE(api.acquire(&request, &held, error, sizeof(error)) == OSV_ENGINE_OK);
+    const std::vector<std::uint16_t> samples = samplesOf(held, cuda.context);
+
+    // ---- a minute without a request -------------------------------------------
+    // The frame is still out on its lease, and stays what it was although the
+    // decoder that made it is gone.
+    REQUIRE(waitForClosedDecoder(closed, std::chrono::seconds(75)));
+    CHECK(samplesOf(held, cuda.context) == samples);
+    api.release(held.lease, nullptr);
+
+    const auto sameAgain = [&] {
+        OsvEngineFrame again = emptyFrame();
+        const std::int32_t rc = api.acquire(&request, &again, error, sizeof(error));
+        INFO("engine error: " << error);
+        REQUIRE(rc == OSV_ENGINE_OK);
+        CHECK(samplesOf(again, cuda.context) == samples);
+        api.release(again.lease, nullptr);
+    };
+    sameAgain();
+
+    // ---- a short card does not wait for the minute ------------------------------
+    closed = closedDecoders();
+    std::vector<CUdeviceptr> blocks;
+    REQUIRE(cuCtxPushCurrent(cuda.context) == CUDA_SUCCESS);
+    for (;;) {
+        constexpr std::size_t kBlock = std::size_t{64} << 20;
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        CUdeviceptr block = 0;
+        if (cuMemGetInfo(&freeBytes, &totalBytes) != CUDA_SUCCESS || freeBytes < (std::size_t{1} << 30) + kBlock ||
+            cuMemAlloc(&block, kBlock) != CUDA_SUCCESS) {
+            break;
+        }
+        blocks.push_back(block);
+    }
+    const bool gaveWay = waitForClosedDecoder(closed, std::chrono::seconds(15));
+    for (const CUdeviceptr block : blocks) {
+        (void)cuMemFree(block);
+    }
+    CUcontext popped = nullptr;
+    (void)cuCtxPopCurrent(&popped);
+    CHECK(gaveWay);
+    sameAgain();
 }
