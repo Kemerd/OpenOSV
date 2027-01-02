@@ -706,6 +706,36 @@ TEST_CASE("OsvFile::fromBuffer parses in-memory bytes", "[container]") {
     CHECK(OsvFile::open(osvtest::fixtureDir() / "does_not_exist.mp4").code() == ErrorCode::Io);
 }
 
+TEST_CASE("OsvFile opens a clip whatever its folder is called", "[container][path]") {
+    // Folder names as people really have them: accents, which a Western
+    // Windows code page can hold, and Japanese, which it cannot.  Writing the
+    // second kind into a log line used to throw out of a perfectly good open.
+    const std::filesystem::path root = osvtest::tempDir() / "container-folder-names";
+    std::error_code ec;
+    for (const std::filesystem::path& folder :
+         {root / u8"P\u00e4\u00e4kanava \u00e9t\u00e9", root / u8"\u65c5\u884c\u306e\u52d5\u753b"}) {
+        std::filesystem::create_directories(folder, ec);
+        REQUIRE(std::filesystem::is_directory(folder, ec));
+
+        // ---- a clip that parses ------------------------------------------------
+        const std::filesystem::path good = folder / "fx_largesize.mp4";
+        std::filesystem::copy_file(osvtest::fixtureDir() / "fx_largesize.mp4", good,
+                                   std::filesystem::copy_options::overwrite_existing);
+        const Result<OsvFile> opened = OsvFile::open(good);
+        REQUIRE(opened.ok());
+        CHECK(opened.value().path() == good);
+        CHECK(opened.value().movie().tracks.size() == 1);
+
+        // ---- one that does not: an error to report, not an exception -------------
+        const std::filesystem::path bad = folder / "fx_truncated_moov.mp4";
+        std::filesystem::copy_file(osvtest::fixtureDir() / "fx_truncated_moov.mp4", bad,
+                                   std::filesystem::copy_options::overwrite_existing);
+        CHECK(OsvFile::open(bad).code() == OsvFile::open(osvtest::fixtureDir() / "fx_truncated_moov.mp4").code());
+        CHECK_FALSE(OsvFile::open(bad).ok());
+    }
+    std::filesystem::remove_all(root, ec);
+}
+
 // =============================================================================
 //  Robustness (always run)
 // =============================================================================

@@ -10,9 +10,34 @@
 
 #include "osv/core/Log.h"
 
+#include <string>
 #include <utility>
 
 namespace osv {
+
+namespace {
+
+/**
+ * @brief A path as UTF-8 text for a log line.
+ *
+ * path::string() goes through the ANSI code page on Windows and THROWS on a
+ * character it has no room for, a Japanese folder name on a Western PC for
+ * one.  The argument of a log call is built whether or not the line is
+ * written, so that exception used to end a perfectly good open().
+ *
+ * @param path  Any path.
+ * @return      Its UTF-8 form; "?" when even that cannot be built.
+ */
+[[nodiscard]] std::string pathText(const std::filesystem::path& path) noexcept {
+    try {
+        const std::u8string text = path.u8string();
+        return std::string(text.begin(), text.end());
+    } catch (...) {
+        return "?";
+    }
+}
+
+}  // namespace
 
 // -----------------------------------------------------------------------------
 //  Opening
@@ -40,14 +65,14 @@ Result<OsvFile> OsvFile::open(const std::filesystem::path& path) {
     // Parse the top level + moov.  Warnings end up inside the MovieInfo.
     Result<MovieInfo> movie = parseMovie(file.m_file.span(), nullptr);
     if (!movie.ok()) {
-        log::debug("OsvFile::open('{}') failed: {}", log::safe(path.string()), movie.error().toString());
+        log::debug("OsvFile::open('{}') failed: {}", log::safe(pathText(path)), movie.error().toString());
         return Error(movie.error());
     }
     file.m_movie = std::move(movie).value();
 
     // A short summary at debug level helps when a host application swallows
     // our return values.
-    log::debug("OsvFile::open('{}'): {} bytes, {} track(s), {} warning(s), camd={}", log::safe(path.string()),
+    log::debug("OsvFile::open('{}'): {} bytes, {} track(s), {} warning(s), camd={}", log::safe(pathText(path)),
                file.m_file.size(), file.m_movie.tracks.size(), file.m_movie.warnings.size(),
                file.m_movie.camdBox.has_value());
     return file;
