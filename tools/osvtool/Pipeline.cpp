@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdio>
 #include <format>
 #include <string_view>
@@ -474,11 +473,12 @@ Result<std::unique_ptr<Pipeline>> Pipeline::open(const PipelineOptions& options,
         // mount measurement, whatever the track's own sample density.
         std::vector<Quatd> perFrame = p->attitude->perFrame(p->track);
         // The same mount the importer measures: identity for a lenses-level
-        // camera, a quarter turn for a lens-up / lens-down one (Avata 360),
-        // whose up then lies on the lens axis (+Y); the Osmo 360 II keeps
-        // the forward of its product mount.
+        // camera, a quarter turn for a lens-up / lens-down one (Avata 360);
+        // the Osmo 360 II keeps the forward of its product mount.  The note
+        // is about the lens axis, so it asks the plain measurement, as the
+        // importer's log line does.
         p->stabParams.mount = geom::levellingMount(perFrame, p->attitude->worldUp(), p->track.schema());
-        if (std::abs(p->stabParams.mount.col(2).y) > 0.5) {
+        if (geom::levellingMount(perFrame, p->attitude->worldUp()).distance(Mat3d::identity()) > 0.0) {
             p->notes.push_back("stabilisation: the lens axes are vertical over the clip; levelling takes its heading "
                                "from the body's horizontal axis");
         }

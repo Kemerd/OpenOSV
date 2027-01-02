@@ -2075,10 +2075,11 @@ void ImporterInstance::rebuildStabilization() {
     // held lenses-level (every Osmo 360 clip), a quarter turn for one flown
     // lens-up / lens-down (the Avata 360), whose heading would otherwise sit
     // in gimbal lock.  The Osmo 360 II keeps the forward of its product
-    // mount, which is not the identity though its lenses are level; the
-    // lens axis (+Y) is the vertical one only when the mount's up lies on it.
+    // mount, which is not the identity though its lenses are level, so the
+    // line below asks the plain measurement: that one leaves the identity
+    // exactly when the lens axis (+Y) is the vertical one, on every camera.
     m_stabParams.mount = geom::levellingMount(perFrame, m_attitude->worldUp(), m_track.schema());
-    if (std::abs(m_stabParams.mount.col(2).y) > 0.5) {
+    if (geom::levellingMount(perFrame, m_attitude->worldUp()).distance(Mat3d::identity()) > 0.0) {
         PluginLog::info("stabilisation: '{}': the lens axes are vertical over the clip; levelling takes its heading "
                         "from the body's horizontal axis",
                         m_path.filename().string());
