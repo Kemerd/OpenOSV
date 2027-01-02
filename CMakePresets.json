@@ -136,7 +136,7 @@
     },
     {
       "name": "ci-macos",
-      "displayName": "CI (GitHub Actions macos-14, arm64)",
+      "displayName": "CI (GitHub Actions macos-15, arm64)",
       "inherits": "macos-release"
     }
   ],

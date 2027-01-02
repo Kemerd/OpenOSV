@@ -1,7 +1,7 @@
 # =============================================================================
 #  OpenOSV continuous integration (macOS, Apple Silicon)
 #
-#  One job on macos-14 (arm64):
+#  One job on macos-15 (arm64):
 #    * vcpkg installs the manifest for the arm64-osx-openosv overlay triplet
 #      (cmake/triplets): static C++ libraries, FFmpeg as shared libraries
 #      (LGPL).  Built packages go to a GitHub Actions cache through vcpkg's
@@ -31,7 +31,7 @@ env:
 
 jobs:
   build-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 240
     env:
       # Secrets cannot be tested in a step's `if:` directly; an env copy can.
@@ -41,16 +41,23 @@ jobs:
 
       # -----------------------------------------------------------------------
       #  Toolchain: the newest Xcode on the image (its libc++ has the C++20
-      #  pieces the library uses), Ninja from Homebrew.
+      #  pieces the library uses) whose Metal compiler runs, Ninja from
+      #  Homebrew.  From Xcode 26 on, the Metal compiler is a separate download
+      #  that an image may not have; without it the build would quietly leave
+      #  the kernels to be compiled at run time.
       # -----------------------------------------------------------------------
       - name: Select Xcode and install Ninja
         run: |
           set -euo pipefail
-          newest="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$newest" ]; then
-            sudo xcode-select -s "$newest/Contents/Developer"
-          fi
+          for app in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -rV); do
+            if DEVELOPER_DIR="$app/Contents/Developer" xcrun metal --version >/dev/null 2>&1; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              break
+            fi
+            echo "$app has no working Metal compiler, trying the next one"
+          done
           xcodebuild -version
+          xcrun metal --version
           clang++ --version
           brew list ninja >/dev/null 2>&1 || brew install ninja
           brew list pkg-config >/dev/null 2>&1 || brew list pkgconf >/dev/null 2>&1 || brew install pkgconf
@@ -74,10 +81,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
-          key: vcpkg-bin-macos14-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-${{ github.run_id }}
+          key: vcpkg-bin-macos15-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-bin-macos14-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-
-            vcpkg-bin-macos14-arm64-
+            vcpkg-bin-macos15-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-
+            vcpkg-bin-macos15-arm64-
 
       # A listing of the cache before the install, so the save step below only
       # uploads a new cache entry when vcpkg actually built something.
@@ -115,7 +122,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
-          key: vcpkg-bin-macos14-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-${{ github.run_id }}
+          key: vcpkg-bin-macos15-arm64-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}-${{ github.run_id }}
 
       - name: Upload vcpkg logs on failure
         if: failure()

@@ -164,7 +164,7 @@ plug-ins.
 ## CI and the SDK secret
 
 `.github/workflows/macos.yml` runs on every push to `main` (and the `mac`
-branch), on `macos-14` (Apple Silicon). It builds and tests everything above, caches
+branch), on `macos-15` (Apple Silicon). It builds and tests everything above, caches
 vcpkg's binary packages so FFmpeg is built once, and uploads
 `OpenOSV-<version>-macos-arm64.zip`: `osvtool` with its FFmpeg dylibs, the
 LUTs, the sequence presets, the panel, `scripts/install_plugins.sh`, this
