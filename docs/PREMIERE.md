@@ -265,9 +265,12 @@ CPU / CUDA / OpenCL exactly like the fisheye path.
     released when free VRAM drops under 2 GiB (unquiet ~100 ms -> ~14 ms).
   Both pools hold at most 2 idle items for 60 s on the shared `IdlePool`
   core. The effect's direct-path decoders live in Premiere's own CUDA
-  context and are never pooled.
+  context and are never pooled; the engine keeps them under the same terms
+  (4 cached frames after a quiet, closed after 60 s idle or when VRAM runs
+  short, see `engineClipPutDown`).
 * `imCloseFile`: delete the instance (parking its reader the same way),
-  dispose privateData, release suites.
+  dispose privateData, release suites. With Premiere's last instance of the
+  file gone, the engine closes its direct-path decoders of it.
 * `imShutdown`: release the direct-GPU engine, clear the reader pool, then
   destroy the process-wide `HostContext` (renderers, FFmpeg hardware
   contexts, thread pool). Never from `DllMain`.

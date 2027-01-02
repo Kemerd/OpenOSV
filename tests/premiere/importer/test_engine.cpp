@@ -923,14 +923,18 @@ TEST_CASE("the direct path's parallax grid and carved seam do not move from fram
 // ---------------------------------------------------------------------------
 //  Idle clips give their VRAM back (hidden: it waits for a whole minute and
 //  then fills the card, so run it by its [.vram] tag with no other GPU program
-//  open, and OSV_TEST_VERBOSE=1: a closed decoder shows only in the log)
+//  open, and OSV_TEST_VERBOSE=1: what a clip gave back shows only in the log)
 // ---------------------------------------------------------------------------
 
 namespace {
 
-/// How often the importer's (isolated) log says that an idle clip's decoder
-/// was closed.
-[[nodiscard]] std::size_t closedDecoders() {
+/// What the importer logs when an idle clip's decoder is closed, and when one
+/// only drops cached frames.
+constexpr const char* kClosed = "closed its GPU decoder";
+constexpr const char* kTrimmed = "of cached frames back (the card is short of memory)";
+
+/// How often `text` stands in the importer's (isolated) log so far.
+[[nodiscard]] std::size_t logCount(const char* text) {
     wchar_t buffer[32768] = {};
     const DWORD n = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
     REQUIRE(n > 0);
@@ -940,16 +944,16 @@ namespace {
     REQUIRE(in.good());
     std::size_t count = 0;
     for (std::string line; std::getline(in, line);) {
-        count += line.find("closed its GPU decoder") != std::string::npos ? 1u : 0u;
+        count += line.find(text) != std::string::npos ? 1u : 0u;
     }
     return count;
 }
 
 /// Wait until that count has passed `before`; false when `limit` runs out first.
-[[nodiscard]] bool waitForClosedDecoder(std::size_t before, std::chrono::seconds limit) {
+[[nodiscard]] bool waitForLog(const char* text, std::size_t before, std::chrono::seconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
-        if (closedDecoders() > before) {
+        if (logCount(text) > before) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -1008,14 +1012,14 @@ TEST_CASE("a clip nobody asks for closes its decoder, and its next frame is the 
     char error[512] = {};
 
     OsvEngineFrame held = emptyFrame();
-    std::size_t closed = closedDecoders();
+    const std::size_t closed = logCount(kClosed);
     REQUIRE(api.acquire(&request, &held, error, sizeof(error)) == OSV_ENGINE_OK);
     const std::vector<std::uint16_t> samples = samplesOf(held, cuda.context);
 
     // ---- a minute without a request -------------------------------------------
     // The frame is still out on its lease, and stays what it was although the
     // decoder that made it is gone.
-    REQUIRE(waitForClosedDecoder(closed, std::chrono::seconds(75)));
+    REQUIRE(waitForLog(kClosed, closed, std::chrono::seconds(75)));
     CHECK(samplesOf(held, cuda.context) == samples);
     api.release(held.lease, nullptr);
 
@@ -1030,7 +1034,10 @@ TEST_CASE("a clip nobody asks for closes its decoder, and its next frame is the 
     sameAgain();
 
     // ---- a short card does not wait for the minute ------------------------------
-    closed = closedDecoders();
+    // The clip is the one asked for last, so it drops cached frames within
+    // seconds and keeps its decoder.
+    const std::size_t closedOnce = logCount(kClosed);
+    const std::size_t trimmed = logCount(kTrimmed);
     std::vector<CUdeviceptr> blocks;
     REQUIRE(cuCtxPushCurrent(cuda.context) == CUDA_SUCCESS);
     for (;;) {
@@ -1044,12 +1051,56 @@ TEST_CASE("a clip nobody asks for closes its decoder, and its next frame is the 
         }
         blocks.push_back(block);
     }
-    const bool gaveWay = waitForClosedDecoder(closed, std::chrono::seconds(15));
+    const bool gaveWay = waitForLog(kTrimmed, trimmed, std::chrono::seconds(15));
     for (const CUdeviceptr block : blocks) {
         (void)cuMemFree(block);
     }
     CUcontext popped = nullptr;
     (void)cuCtxPopCurrent(&popped);
     CHECK(gaveWay);
+    CHECK(logCount(kClosed) == closedOnce);
     sameAgain();
+}
+
+TEST_CASE("a quieted clip keeps the engine's decoder, a closed one does not",
+          "[.vram][importer][engine][cuda][sample]") {
+    if (!sampleClipAvailable()) {
+        SKIP("the sample clip is not present at " << sampleClipPath().string());
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the importer's log");
+    }
+    TestContext cuda;
+    if (!cuda.context) {
+        SKIP("CUDA unavailable: " << cuda.reason);
+    }
+    ImporterHarness harness;
+    REQUIRE(harness.loaded());
+    const EngineApi api = resolveEngine();
+    REQUIRE(api.ok());
+    ImporterHarness::ClipHandle clip = harness.openClip(sampleClipPath());
+    REQUIRE(clip.openResult() == imNoErr);
+
+    // One direct frame, as the effect asks for it while the clip is open.
+    const std::wstring path = sampleClipPath().wstring();
+    const OsvEngineFrameRequest request = requestFor(path, 7, cuda.context);
+    char error[512] = {};
+    OsvEngineFrame frame = emptyFrame();
+    const std::int32_t rc = api.acquire(&request, &frame, error, sizeof(error));
+    INFO("engine error: " << error);
+    REQUIRE(rc == OSV_ENGINE_OK);
+    api.release(frame.lease, nullptr);
+
+    // Past the two seconds in which the direct path counts as busy with it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    constexpr const char* kClosedWithFile = "was closed, and its GPU decoder with it";
+    const std::size_t before = logCount(kClosedWithFile);
+
+    // Premiere quiets the clip its playhead stands on and wakes it again.
+    REQUIRE(clip.quiet() == imNoErr);
+    CHECK(logCount(kClosedWithFile) == before);
+
+    // With the last instance of the file gone, nobody is looking at it.
+    REQUIRE(clip.close() == imNoErr);
+    CHECK(logCount(kClosedWithFile) == before + 1);
 }

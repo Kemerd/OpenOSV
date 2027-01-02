@@ -31,6 +31,13 @@ VramClip clip(std::chrono::milliseconds idle, std::optional<std::size_t> freeByt
     return c;
 }
 
+/// The clip a frame is being made of.
+VramClip rendering() {
+    VramClip c = clip(0ms, kShort);
+    c.current = true;
+    return c;
+}
+
 /// "T0 R1" for a plan: what is asked of which clip, in order.  A step taken
 /// whatever the card has left carries a '!'.
 std::string text(const std::vector<VramStep>& plan) {
@@ -68,13 +75,34 @@ TEST_CASE("the clip being rendered is never chosen", "[video][idle]") {
 }
 
 TEST_CASE("on a short card clips idle for two seconds make room, caches before decoders", "[video][idle]") {
-    const std::vector<VramClip> clips{clip(1999ms, kShort), clip(2s, kShort), clip(10s, kShort), clip(4s, kShort)};
+    const std::vector<VramClip> clips{clip(1999ms, kShort), clip(2s, kShort), clip(10s, kShort), clip(4s, kShort),
+                                      rendering()};
     CHECK(text(planVramSweep(clips)) == "T2 T3 T1 R2 R3 R1");
 }
 
 TEST_CASE("a clip idle for a minute goes first and is not trimmed on the way", "[video][idle]") {
-    const std::vector<VramClip> clips{clip(5s, kShort), clip(61s, kShort)};
+    const std::vector<VramClip> clips{clip(5s, kShort), clip(61s, kShort), rendering()};
     CHECK(text(planVramSweep(clips)) == "R1! T0 R0");
+}
+
+TEST_CASE("what a standing playhead shows keeps its decoders for a minute", "[video][idle]") {
+    // Nothing is being rendered: the clip asked for last is the picture on the
+    // monitor.  Closing it would make the next touch of a control wait for a
+    // new decoder - and on a full card perhaps not get one.
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(10s, kShort)})) == "T0");
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(59999ms, kShort)})) == "T0");
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(60s, kShort)})) == "R0!");
+
+    // The clip cut away from, two seconds before the last frame, goes...
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(12s, kShort), clip(10s, kShort)})) == "T0 T1 R0");
+    // ...and the other half of a transition, asked for a moment earlier, stays.
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(11999ms, kShort), clip(10s, kShort)})) == "T0 T1");
+
+    // Also when the picture's own clip has nothing to give: it still says when
+    // the last request was.
+    VramClip empty;
+    empty.idle = 10s;
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(12s, kShort), empty})) == "T0 R0");
 }
 
 TEST_CASE("the floor is exact, and each clip answers for its own card", "[video][idle]") {
@@ -82,7 +110,7 @@ TEST_CASE("the floor is exact, and each clip answers for its own card", "[video]
     CHECK(vramShort(clip(3s, rules.floorBytes - 1), rules));
     CHECK_FALSE(vramShort(clip(3s, rules.floorBytes), rules));
     // Two cards, one full: only the clips on the full one are asked.
-    CHECK(text(planVramSweep(std::vector<VramClip>{clip(9s, kPlenty), clip(3s, kShort)})) == "T1 R1");
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(9s, kPlenty), clip(3s, kShort), rendering()})) == "T1 R1");
     // A card nobody could measure is not a short one.
     CHECK(planVramSweep(std::vector<VramClip>{clip(9s, std::nullopt)}).empty());
 }

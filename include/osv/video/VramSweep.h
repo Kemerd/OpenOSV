@@ -14,11 +14,16 @@
 //
 //   * Plenty of memory: only clips idle for a minute are closed.
 //   * Short of memory: clips idle for two seconds are asked too, the one idle
-//     longest first.  First every one of them drops its cached frames, which
-//     costs nothing to undo; only then are decoders closed (~100 ms each when
-//     the clip is shown again).  The owner measures the card again before each
-//     of these steps and stops as soon as there is enough.
+//     longest first.  First every one of them drops its cached frames but a
+//     few; only then are decoders closed (the clip's next frame pays for a new
+//     decoder and for the way from the last key frame).  The owner measures
+//     the card again before each of these steps and stops as soon as there is
+//     enough.
 //   * The clip being rendered is never on the list.
+//   * Nobody rendering anything does not mean nothing is on screen: a playhead
+//     left standing asks for no frames.  What was asked for last is what it
+//     stands on, so those clips drop cached frames but keep their decoders
+//     until the minute is up.
 
 #pragma once
 
@@ -51,7 +56,8 @@ struct VramSweepRules {
     std::chrono::milliseconds idleRelease{60000};
     /// Idle this long, a clip is asked while its card is short.  A transition
     /// or a picture-in-picture asks for all its clips on every frame, so two
-    /// seconds without a request mean the clip is not on screen.
+    /// seconds without a request WHILE ANOTHER CLIP GOT ONE mean the clip is
+    /// not on screen, and its decoders may go too.
     std::chrono::milliseconds idleUnderPressure{2000};
     /// Less free memory than this is short.
     std::size_t floorBytes = std::size_t{2} << 30;
@@ -82,8 +88,9 @@ struct VramStep {
 /// @brief The steps of one sweep, in the order to take them.
 ///
 /// Clips idle for VramSweepRules::idleRelease come first and unconditionally;
-/// then, for clips on a short card, every trim; then the releases.  Within
-/// each group the longest idle clip goes first (equal ages keep their order).
+/// then, for clips on a short card, every trim; then the releases, which leave
+/// out the clips still on screen.  Within each group the longest idle clip
+/// goes first (equal ages keep their order).
 ///
 /// @param clips  Every clip, including the one being rendered (marked so).
 /// @param rules  The ages and the floor.
@@ -101,6 +108,16 @@ struct VramStep {
     std::stable_sort(order.begin(), order.end(),
                      [clips](std::size_t a, std::size_t b) { return clips[a].idle > clips[b].idle; });
 
+    // ---- what is on screen ---------------------------------------------------
+    // Everything asked for within two seconds of the newest request.  During a
+    // render that is the render itself; with the playhead standing it is the
+    // picture it stands on, however long ago that was made.
+    std::chrono::milliseconds newest = std::chrono::milliseconds::max();
+    for (const VramClip& clip : clips) {
+        newest = std::min(newest, clip.current ? std::chrono::milliseconds{0} : clip.idle);
+    }
+    const auto onScreen = [&](std::size_t i) { return clips[i].idle - newest < rules.idleUnderPressure; };
+
     std::vector<VramStep> plan;
     // ---- idle for good: closed whatever the card has left --------------------
     const auto idleForGood = [&](std::size_t i) { return !rules.trimOnly && clips[i].idle >= rules.idleRelease; };
@@ -115,7 +132,10 @@ struct VramStep {
             break;
         }
         for (const std::size_t i : order) {
-            if (!idleForGood(i) && clips[i].idle >= rules.idleUnderPressure && vramShort(clips[i], rules)) {
+            if (idleForGood(i) || clips[i].idle < rules.idleUnderPressure || !vramShort(clips[i], rules)) {
+                continue;
+            }
+            if (action == VramAction::Trim || !onScreen(i)) {
                 plan.push_back(VramStep{i, action, true});
             }
         }

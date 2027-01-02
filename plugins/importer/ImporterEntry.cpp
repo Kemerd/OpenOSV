@@ -429,12 +429,13 @@ csSDK_int32 doCloseFile(imStdParms* stdParms, imFileRef* fileRef, void* privateD
         PluginLog::debug("imCloseFile: '{}'", instance->path().filename().string());
         const std::filesystem::path path = instance->path();  // outlives the instance
         delete instance;
-        // As on quiet: the engine's own instance of the file gives its VRAM back.
-        engineClipPutDown(path);
         // Clear the pointer in the handle so a second imCloseFile (which the
         // host does send in some teardown paths) is a no-op instead of a
         // double free.
         storeInstanceInHandle(privateData, memFuncs, nullptr);
+        // As on quiet; with the last instance of the file gone, the engine's
+        // own closes its decoders.
+        engineClipPutDown(path);
     }
     if (privateData && memFuncs && memFuncs->disposeHandle) {
         memFuncs->disposeHandle(static_cast<PrMemoryHandle>(privateData));

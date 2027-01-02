@@ -112,17 +112,21 @@ void engineShutdown() noexcept;
 // decoded frames, 1 to 2.8 GB, and nothing tells the engine that the clip has
 // left the screen.  So it looks (video/VramSweep.h has the rules): a clip idle
 // for a minute closes its decoders; with less than 2 GiB free on its card, one
-// idle for two seconds drops its cached frames and, if that is not enough,
-// closes them too.  The next frame of such a clip opens them again (~100 ms).
+// idle for two seconds drops its cached frames and, if that is not enough and
+// another clip has taken its place, closes them too.  The next frame of such a
+// clip opens them again (~100 ms) and decodes from the last key frame.
 // It looks at every OsvEngine_AcquireFrame, when Premiere puts a clip down, and
 // once a second from a thread of its own while any clip holds a decoder.
 
 /// @brief Premiere has put a clip down (imQuietFile, imCloseFile).
 ///
-/// The engine's own instance of the file closes its decoders with it, unless
-/// the direct path served the file within kDirectActiveWindow: then the effect
-/// is still rendering it and the quiet was only the importer's.  Call it after
-/// the Premiere instance has released its own, with no lock held.
+/// The engine's own instance of the file follows, unless the direct path
+/// served the file within kDirectActiveWindow: then the effect is still
+/// rendering it and the quiet was only the importer's.  While Premiere still
+/// has the file open - a quieted clip is often the one on screen - only cached
+/// frames go; with its last instance closed, the decoders go too.  Call it
+/// after the Premiere instance has released its own (on close: is gone), with
+/// no lock held.
 /// @param path  The clip's file.
 void engineClipPutDown(const std::filesystem::path& path) noexcept;
 

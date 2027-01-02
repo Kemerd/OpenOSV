@@ -79,7 +79,10 @@ tests `tests/unit/test_gpu_decoder.cpp`.
   engine keeps its instance of a file for the session, but closes its decoders
   after a minute without a request, or after two seconds while the card has
   less than 2 GiB free - longest idle first, cached frames before decoders,
-  only until there is room. The clip being rendered is never chosen.
+  only until there is room. The clip being rendered is never chosen, and the
+  one a standing playhead shows only drops cached frames until its minute is
+  up. Premiere quieting the clip does the same to it at once; Premiere closing
+  its last instance of the file closes the decoders.
 * Cache policy: keyed by frame index; capacity from a VRAM budget (default:
   min(1.5 GB, 20 % of free VRAM), overridable; a card with less than 11 GB in
   all gets an eighth of itself instead of the 1.5 GB, and at least the ten

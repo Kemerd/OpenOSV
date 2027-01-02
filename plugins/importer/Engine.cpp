@@ -757,17 +757,18 @@ namespace {
 /// reverted the user's edit.
 ///
 /// LOCK ORDER.  `dispatchMutex` is acquired ONLY at the outer boundary of
-/// OsvEngine_PublishSourceSettings and engineUnregisterInstance (never while
-/// ImporterInstance::m_mutex or Registry::mutex is held).  `tableMutex` is a
+/// OsvEngine_PublishSourceSettings, engineUnregisterInstance and
+/// engineClipPutDown (never while ImporterInstance::m_mutex or
+/// Registry::mutex is held).  `tableMutex` is a
 /// leaf lock protecting `instances` and `lastActive` for a few instructions at
 /// a time and is never held across any call.  Therefore:
 ///   dispatchMutex -> ImporterInstance::m_mutex -> Registry::mutex
 /// is strictly acyclic and no instance can finish ~ImporterInstance() while a
 /// synchronous Source Settings publication is dispatching to it.
 ///
-/// The idle sweep's thread (trimIdleImporterClips() below) is the one other
-/// place that walks the instances.  It takes the same locks in the same order,
-/// and only ever with try_lock, so it can neither close a cycle nor wait.
+/// The idle sweep's thread (trimIdleImporterClips() below) walks the instances
+/// too.  It takes the same locks in the same order, and only ever with
+/// try_lock, so it can neither close a cycle nor wait.
 struct LiveInstanceTable {
     std::recursive_mutex dispatchMutex;
     std::mutex tableMutex;
@@ -974,8 +975,9 @@ void engineNoteSourceSettingsInstance(ImporterInstance* instance) noexcept {
 //   * a clip's m_mutex is only ever try_locked, one clip at a time.  A clip
 //     that is busy is not idle, and no render waits behind a sweep of others;
 //   * the instances Premiere opened are plain pointers, which only
-//     dispatchMutex keeps alive.  The timer alone walks those, and try_locks
-//     that one as well;
+//     dispatchMutex keeps alive.  The timer alone sweeps those, and try_locks
+//     that one as well.  (engineClipPutDown() waits for it, to copy their
+//     paths, and lets go of it before it touches a clip);
 //   * the timer's own mutex is a leaf: nothing is called with it held.
 // The references a sweep takes are dropped with no lock held, because the last
 // one runs ~ImporterInstance(), which takes dispatchMutex.
@@ -1260,6 +1262,31 @@ void stopSweepTimer() noexcept {
     }
 }
 
+/// @brief True while Premiere has an instance of its own of the file open,
+/// quieted or not.
+/// @param key  The file's registry key (keyFor()).
+[[nodiscard]] bool openInPremiere(const std::wstring& key) {
+    std::vector<std::filesystem::path> paths;
+    {
+        LiveInstanceTable& table = liveInstanceTable();
+        // Keeps every instance alive while its path is copied.
+        const std::lock_guard<std::recursive_mutex> dispatchLock(table.dispatchMutex);
+        std::vector<ImporterInstance*> instances;
+        {
+            const std::lock_guard<std::mutex> tableLock(table.tableMutex);
+            instances = table.instances;
+        }
+        for (const ImporterInstance* instance : instances) {
+            if (instance && !instance->engineOwned()) {
+                paths.push_back(instance->path());
+            }
+        }
+    }
+    // Outside the lock: naming a file may have to ask the disk.
+    return std::any_of(paths.begin(), paths.end(),
+                       [&key](const std::filesystem::path& path) { return keyFor(path) == key; });
+}
+
 }  // namespace
 
 void engineWatchIdleClips() noexcept {
@@ -1311,12 +1338,28 @@ void engineClipPutDown(const std::filesystem::path& path) noexcept {
             }
         }
         // Premiere also quiets a clip the effect is busy with - its importer
-        // instance has nothing to do then.  That one keeps its decoders.
+        // instance has nothing to do then.  That one is left alone.
         if (twin && !engineDirectPathActive(path) && idleFor(*twin, SweepClock::now()) >= kDirectActiveWindow) {
+            // And it quiets, a few seconds after the last frame, the clip the
+            // playhead still stands on, only to wake it at the next touch.  So
+            // while the file is open the engine does what the importer does
+            // with its own decoder then: the frame cache goes back but for a
+            // few frames, the decoder stays warm until its idle minute is up
+            // or the card runs short.  Only a file Premiere has let go of
+            // altogether loses it here.
+            const bool stillOpen = openInPremiere(key);
             const std::unique_lock<std::mutex> lock(twin->lock(), std::try_to_lock);
-            if (lock.owns_lock() && idleFor(*twin, SweepClock::now()) >= kDirectActiveWindow &&
-                twin->releaseDecodersLocked()) {
-                PluginLog::info("direct: '{}' was put down; its GPU decoder is closed", nameOf(path));
+            if (lock.owns_lock() && idleFor(*twin, SweepClock::now()) >= kDirectActiveWindow) {
+                if (stillOpen) {
+                    const std::size_t freed =
+                        twin->trimGpuDecodersLocked(video::GpuDecoderPool::instance().limits().cachedFramesKept);
+                    if (freed > 0) {
+                        PluginLog::debug("direct: '{}' was put down; {} MiB of its cached frames went back",
+                                         nameOf(path), freed >> 20);
+                    }
+                } else if (twin->releaseDecodersLocked()) {
+                    PluginLog::info("direct: '{}' was closed, and its GPU decoder with it", nameOf(path));
+                }
             }
         }
         twin.reset();
