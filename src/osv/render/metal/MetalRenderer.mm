@@ -309,8 +309,12 @@ struct MetalRenderer::Impl {
     /// decimate into seamLow, blur along x into the scratch buffer, along y
     /// back into seamLow.  A serial compute encoder runs dispatches in order,
     /// so the stitch encoded after them reads the finished table.
-    Status encodeSeamLow(id<MTLComputeCommandEncoder> encoder, const OsvRenderParams& p, std::size_t floats) {
-        OSV_TRY(seamLowScratch.ensure(device, floats * sizeof(float)));
+    ///
+    /// The caller has already sized seamLow AND seamLowScratch for `p`.  This
+    /// returns void on purpose: nothing may fail while an encoder is open,
+    /// because Metal aborts the process when an encoder is released without
+    /// endEncoding.
+    void encodeSeamLow(id<MTLComputeCommandEncoder> encoder, const OsvRenderParams& p) {
         const NSUInteger w = static_cast<NSUInteger>(p.seamLowW);
         const NSUInteger h = static_cast<NSUInteger>(p.seamLowH);
         // ---- stage 1: decimate ------------------------------------------------
@@ -333,7 +337,6 @@ struct MetalRenderer::Impl {
         };
         blurPass(seamLow.buffer, seamLowScratch.buffer, 1);
         blurPass(seamLowScratch.buffer, seamLow.buffer, 0);
-        return okStatus();
     }
 };
 
@@ -427,6 +430,11 @@ Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
                 ? seamLowTableFloats(job.params)
                 : 0;
         OSV_TRY(impl.seamLow.ensure(impl.device, std::max<std::size_t>(lowFloats, 1) * sizeof(float)));
+        // The blur's middle pass is allocated here too, before the encoder
+        // exists: an allocation that fails below would leave it open.
+        if (lowFloats > 0) {
+            OSV_TRY(impl.seamLowScratch.ensure(impl.device, lowFloats * sizeof(float)));
+        }
 
         // ---- output -------------------------------------------------------------
         OSV_TRY_ASSIGN(ImageRGBAf image, ImageRGBAf::create(static_cast<std::uint32_t>(job.params.outW),
@@ -444,8 +452,9 @@ Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
         if (encoder == nil) {
             return Error{ErrorCode::Gpu, "Metal: cannot create a compute encoder"};
         }
+        // No early return from here to endEncoding (see encodeSeamLow).
         if (lowFloats > 0) {
-            OSV_TRY(impl.encodeSeamLow(encoder, job.params, lowFloats));
+            impl.encodeSeamLow(encoder, job.params);
         }
         [encoder setComputePipelineState:impl.stitch];
         [encoder setBuffer:impl.params.buffer offset:0 atIndex:kBufParams];
