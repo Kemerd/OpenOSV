@@ -185,9 +185,15 @@ void describe(OfxParamSetHandle set, HostProfile profile) noexcept {
     defineDouble(set, kExposure,
                  {"Exposure", "Shifts exposure before the output transform, in stops.", kAdvancedGroup, kStatic},
                  exposure);
-    defineChoice(set, kRenderDevice,
-                 {"Render Device", "Where the stitch runs. Auto picks CUDA, then OpenCL, then the CPU.", kAdvancedGroup,
-                  kStatic},
+    // Auto walks HostContext's order, and that order starts with the
+    // platform's own GPU API - which is also what OSV_SS_DEVICE_ITEMS lists.
+    // The hint has to name the same one: a Mac has no CUDA to pick.
+#if defined(__APPLE__)
+    constexpr const char* kRenderDeviceHint = "Where the stitch runs. Auto picks Metal, then OpenCL, then the CPU.";
+#else
+    constexpr const char* kRenderDeviceHint = "Where the stitch runs. Auto picks CUDA, then OpenCL, then the CPU.";
+#endif
+    defineChoice(set, kRenderDevice, {"Render Device", kRenderDeviceHint, kAdvancedGroup, kStatic},
                  OSV_SS_DEVICE_ITEMS, OSV_SS_DEVICE_DEFAULT - 1);
     // Premiere's "Output Size": the stitched sphere's size.  In Reframed
     // view mode it is the sphere the camera samples; a 360 equirect output
