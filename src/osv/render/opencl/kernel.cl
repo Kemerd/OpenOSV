@@ -11,8 +11,9 @@
  *   Intel Arc / Iris OpenCL drivers (2048 bytes) as well as the OpenCL 1.2
  *   minimum guarantee (1024 bytes).  We therefore pass the parameter block in
  *   a __constant buffer (guaranteed >= 64 KB on every OpenCL 1.2 device) and
- *   materialize a private copy per work-item after the bounds guard, matching
- *   the Metal kernel wrapper (src/osv/render/metal/kernel.metal).
+ *   materialize a private copy per work-item after the bounds guard, because
+ *   the shared shader takes private pointers here.  (The Metal wrapper reads
+ *   the block in place instead: see OSV_CONST in metal/preamble.metal.)
  */
 __kernel void osvReframe(__constant const OsvRenderParams* paramsBuf,
                          __global const ushort* y0, __global const ushort* u0, __global const ushort* v0,

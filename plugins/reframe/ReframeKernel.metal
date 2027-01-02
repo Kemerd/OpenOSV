@@ -98,11 +98,10 @@ kernel void osvReframeEquirectKernel(constant OsvReframeParams& params [[buffer(
     if (x >= params.outW || y >= params.outH) {
         return;
     }
-    /* The shared function takes its blocks through thread pointers. */
-    const OsvReframeParams p = params;
-    const OsvRgbaSource s = source;
+    /* The shared function reads both blocks in place, through constant
+     * pointers (OSV_CONST): no per-thread copy. */
     float rgba[4];
-    osvReframeEquirectPixel(&p, &s, sourcePixels, x, y, rgba);
+    osvReframeEquirectPixel(&params, &source, sourcePixels, x, y, rgba);
 
     /* Premiere GPU frames: top-left origin, positive pitch. */
     device uchar* row = dstBase + (size_t)y * (size_t)dstRowBytes;
