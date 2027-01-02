@@ -26,6 +26,8 @@
 #include "OfxCuda.h"
 #include "OfxGpuView.h"
 #include "OfxHostImage.h"
+#include "OfxInteract.h"
+#include "OfxOpenCl.h"
 #include "OfxRender.h"
 
 #include "HostContext.h"
@@ -116,12 +118,33 @@ OfxStatus describe(OfxImageEffectHandle effect) noexcept {
     setInt(props, kOfxImageEffectPropSupportsMultipleClipDepths, 0);
     setInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0);
 
+    // Interactive viewer overlay (DJI Studio-style Pan/Tilt grab, Roll arcs,
+    // corner FOV/Zoom grips) for DaVinci Resolve and other OpenFX hosts.
+    // VEGAS Pro does not use OpenFX viewer interacts, so keep its descriptor
+    // untouched.
+    if (profile != HostProfile::Vegas) {
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV2,
+                   reinterpret_cast<void*>(&interact::mainEntryV2));
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV1,
+                   reinterpret_cast<void*>(&interact::mainEntryV1));
+    }
+
 #if defined(OSV_OFX_HAVE_CUDA)
     // OpenFX 1.5 CUDA render: the host may hand us device images and its own
     // stream.  A host without CUDA (or a GPU that is not NVIDIA) simply never
     // sets kOfxImageEffectPropCudaEnabled, and the CPU path renders.
     setString(props, kOfxImageEffectPropCudaRenderSupported, "true");
     setString(props, kOfxImageEffectPropCudaStreamSupported, "true");
+#endif
+#if defined(OSV_OFX_HAVE_OPENCL)
+    // OpenFX 1.5 OpenCL render (Buffers + Images): DaVinci Resolve on Windows
+    // AMD GPUs executes its pipeline in OpenCL.  Declaring both lets Resolve
+    // hand cl_mem images or buffers on its cl_command_queue with zero PCIe
+    // round-trips.  VEGAS stays on its CPU / own-GPU path.
+    if (profile != HostProfile::Vegas) {
+        setString(props, kOfxImageEffectPropOpenCLRenderSupported, "true");
+        setString(props, kOfxImageEffectPropOpenCLSupported, "true");
+    }
 #endif
     return kOfxStatOK;
 }
@@ -218,6 +241,8 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) noexc
     renderScale(inArgs, sx, sy);
     const bool cudaEnabled = getInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, 0) != 0;
     void* stream = getPointer(inArgs, kOfxImageEffectPropCudaStream);
+    const bool openclEnabled = getInt(inArgs, kOfxImageEffectPropOpenCLEnabled, 0, 0) != 0;
+    void* clQueue = getPointer(inArgs, kOfxImageEffectPropOpenCLCommandQueue);
     const HostProfile profile = hostProfile();
 
     // ---- the two images ---------------------------------------------------------
@@ -229,6 +254,69 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) noexc
     if (!output.valid()) {
         return kOfxStatFailed;
     }
+    ClipImage source(sourceClip, time);
+
+    // ---- the camera ---------------------------------------------------------------
+    OfxParamSetHandle params = effectParams(effect);
+    const reframe::Settings settings = camera::read(params, time);
+    // [WP-PAR] The project's pixel aspect: the canonical RoD becomes pixels
+    // with it, and both cameras below are built for it, so a non-square
+    // project (HDV, DV) is framed as the host displays it, not stretched.
+    const double par = camera::projectPixelAspect(effect);
+    const OfxRectI frame = cameraFrame(outputClip, time, sx, sy, par, output.bounds);
+
+    // ---- OpenFX 1.5 OpenCL path (AMD / Intel Resolve): zero PCIe round-trip ---
+    if (openclEnabled) {
+        if (!source.valid()) {
+            return kOfxStatFailed;
+        }
+        if (!output.isFloatRgba() || !source.isFloatRgba()) {
+            PluginLog::oncef("ofx/reframe/opencl-format", PluginLog::Level::Error,
+                             "ofx reframe: OpenCL images must be 32-bit float RGBA (output {}, source {})",
+                             labels(output), labels(source));
+            return kOfxStatErrImageFormat;
+        }
+        const reframe::ViewSetup viewSetup =
+            reframe::buildView(settings, frame.x2 - frame.x1, frame.y2 - frame.y1, camera::projectSize(effect), par);
+        if (!viewSetup.valid) {
+            PluginLog::oncef("ofx/reframe/setup", PluginLog::Level::Warn,
+                             "ofx reframe: no camera for a {}x{} frame from a {}x{} source ({})", frame.x2 - frame.x1,
+                             frame.y2 - frame.y1, source.width(), source.height(),
+                             reframe::setupRejectName(viewSetup.reject));
+            return kOfxStatFailed;
+        }
+        OsvRgbaSource srcDesc{};
+        srcDesc.w = source.width();
+        srcDesc.h = source.height();
+        srcDesc.pitchBytes = source.rowBytes;
+        srcDesc.isHalf = 0;
+        srcDesc.isBgra = 0;
+        srcDesc.flipY = 1;
+        const OfxRectI area = intersect(window, output.bounds);
+        OsvOfxTarget target{};
+        target.boundsX1 = output.bounds.x1;
+        target.boundsY1 = output.bounds.y1;
+        target.windowX1 = area.x1;
+        target.windowY1 = area.y1;
+        target.windowW = area.x2 - area.x1;
+        target.windowH = area.y2 - area.y1;
+        target.frameX1 = frame.x1;
+        target.frameY2 = frame.y2;
+        target.rowBytes = output.rowBytes;
+        std::string error;
+        const bool ok = (source.openclImage && output.openclImage)
+                            ? opencl::launchReframeImage(viewSetup.params, srcDesc, source.openclImage,
+                                                         output.openclImage, target, clQueue, error)
+                            : opencl::launchReframeBuffer(viewSetup.params, srcDesc, source.data, output.data, target,
+                                                          clQueue, error);
+        if (!ok) {
+            PluginLog::oncef("ofx/reframe/opencl", PluginLog::Level::Error, "ofx reframe: OpenCL render failed: {}",
+                             error);
+            return kOfxStatGPURenderFailed;
+        }
+        return kOfxStatOK;
+    }
+
     const std::optional<HostImageView> outputView = output.view(profile);
     if (!outputView) {
         PluginLog::oncef("ofx/reframe/format", PluginLog::Level::Error,
@@ -236,7 +324,6 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) noexc
                          acceptedFormats(profile));
         return kOfxStatErrImageFormat;
     }
-    ClipImage source(sourceClip, time);
     const std::optional<HostImageView> sourceImageView = source.view(profile);
     if (!sourceImageView) {
         // No picture to reframe (a gap, an unsupported format): transparent
@@ -247,15 +334,6 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) noexc
         clearCpu(*outputView, window);
         return kOfxStatOK;
     }
-
-    // ---- the camera ---------------------------------------------------------------
-    OfxParamSetHandle params = effectParams(effect);
-    const reframe::Settings settings = camera::read(params, time);
-    // [WP-PAR] The project's pixel aspect: the canonical RoD becomes pixels
-    // with it, and both cameras below are built for it, so a non-square
-    // project (HDV, DV) is framed as the host displays it, not stretched.
-    const double par = camera::projectPixelAspect(effect);
-    const OfxRectI frame = cameraFrame(outputClip, time, sx, sy, par, output.bounds);
 
     // ---- [WP-V-GPU] begin - CPU images framed on our own GPU ----------------------
     // A host that hands CPU images (VEGAS always does) still gets the view

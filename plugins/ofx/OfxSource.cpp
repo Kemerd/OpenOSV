@@ -33,9 +33,12 @@
 #include "OfxFileDialog.h"
 #include "OfxGpuView.h"
 #include "OfxHostImage.h"
+#include "OfxInteract.h"
 #include "OfxRender.h"
 #include "OfxSourceParams.h"
 
+#include "AudioExport.h"
+#include "DirectRender.h"
 #include "HostContext.h"
 #include "ImporterInstance.h"
 #include "PluginLog.h"
@@ -50,15 +53,18 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace osv::ofx::source {
 
@@ -122,6 +128,43 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     return s;
 }
 
+/// A clip not asked for a frame this long is not on screen: a transition or a
+/// picture-in-picture asks for both of its clips every frame.
+constexpr std::chrono::milliseconds kIdleClip{2000};
+
+/// Free the decoders of clips nobody is looking at, longest idle first, until
+/// `enough()`.  Every generator of every timeline the host has open keeps its
+/// engine alive, so without this each clip visited holds 1 GB or more of VRAM
+/// until the card is full.  An idle clip only pays a decoder open (~100 ms)
+/// when it is shown again.
+///
+/// Called from inside another clip's render, with that clip's lock held:
+/// other clips are only ever try_locked, and one that is busy is not idle.
+void releaseIdleDecoders(const std::function<bool()>& enough) {
+    std::vector<std::shared_ptr<ImporterInstance>> idle;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        for (const auto& entry : g_cache) {
+            if (std::shared_ptr<ImporterInstance> clip = entry.second.lock();
+                clip && now - clip->lastUse() >= kIdleClip) {
+                idle.push_back(std::move(clip));
+            }
+        }
+    }
+    std::sort(idle.begin(), idle.end(), [](const auto& a, const auto& b) { return a->lastUse() < b->lastUse(); });
+    for (const std::shared_ptr<ImporterInstance>& clip : idle) {
+        if (enough()) {
+            return;
+        }
+        std::unique_lock<std::mutex> clipLock(clip->lock(), std::try_to_lock);
+        if (clipLock.owns_lock() && clip->releaseDecodersLocked()) {
+            PluginLog::info("ofx source: '{}' is idle; its GPU decoder made room for another clip",
+                            clip->path().filename().string());
+        }
+    }
+}
+
 /// The engine for `path` with `prefs`, opened and ready to render; null with
 /// `error` set when the file cannot be opened as an Osmo 360 clip.
 [[nodiscard]] std::shared_ptr<ImporterInstance> acquireClip(const std::filesystem::path& path, const PrefsBlob& prefs,
@@ -150,6 +193,8 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     // Not one of Premiere's instances: its settings are not published to the
     // (Premiere-only) direct path registry.
     clip->setEngineOwned(true);
+    clip->setDecoderRoomHook(releaseIdleDecoders);
+    clip->markUsed();
     // Seeded BEFORE open(), because open() builds the lens rig from the
     // calibration in force - exactly how the importer seeds a new clip.
     clip->seedStartingPrefs(prefs, std::string());
@@ -206,6 +251,9 @@ struct Instance {
     bool proxyChecked = false;
     /// The first playback frame served from the proxy has been logged.
     bool loggedProxy = false;
+    /// Previous rendered engine sample index, to detect sequential playback /
+    /// Deliver export and kick 1-frame async host decode prefetch on AMD HIP / OpenCL.
+    std::int64_t lastEngineSample = -2;
 };
 
 [[nodiscard]] Instance* instanceOf(OfxImageEffectHandle effect) noexcept {
@@ -340,6 +388,35 @@ void refreshClipInfo(OfxImageEffectHandle effect, OfxTime time) {
     writeString(params, kClipInfo, clip ? describeClip(*clip).c_str() : problem.c_str());
 }
 
+/// The Save Audio button: ask for a name, then write the clip's sound there.
+/// A generator can't hand the host any, so the file goes on the timeline
+/// beside it.
+void saveAudio(OfxImageEffectHandle effect, OfxTime time) {
+    const std::string clipText = cleanPath(stringAt(effectParams(effect), kFile, time));
+    if (clipText.empty()) {
+        postMessage(effect, kOfxMessageError, "Choose an .OSV file first.");
+        return;
+    }
+    const std::optional<std::string> chosen =
+        chooseAudioFile(clipText, getPointer(hostProperties(), kPropVegasHostHWnd));
+    if (!chosen) {
+        return;  // cancelled
+    }
+    const std::filesystem::path out = pathFromUtf8(*chosen);
+    const Result<premiere::AudioExportInfo> saved = premiere::saveClipAudio(pathFromUtf8(clipText), out);
+    if (!saved.ok()) {
+        const std::string problem = std::format("The audio was not saved: {}.", saved.error().message);
+        PluginLog::warn("ofx source: {}", problem);
+        postMessage(effect, kOfxMessageError, problem);
+        return;
+    }
+    PluginLog::info("ofx source: saved {:.2f} s of audio as {}", saved.value().seconds,
+                    saved.value().wav ? "WAV" : "M4A");
+    postMessage(effect, kOfxMessageMessage,
+                std::format("Saved {}. Put it on an audio track, starting on the clip's first frame.",
+                            chosen->substr(chosen->find_last_of("/\\") + 1)));
+}
+
 // ===========================================================================
 //  Describe
 // ===========================================================================
@@ -375,8 +452,25 @@ OfxStatus describe(OfxImageEffectHandle effect) noexcept {
     setInt(props, kOfxImageEffectPropSupportsTiles, 0);
     setInt(props, kOfxImageEffectPropTemporalClipAccess, 0);
     setInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0);
-    // No GPU render declared: the stitch runs on the engine's own GPU
-    // renderer and lands in host memory; the host uploads it.
+
+    // Interactive viewer overlay (active when Output == Reframed view) for
+    // DaVinci Resolve and other OpenFX hosts.  VEGAS stays untouched.
+    if (profile != HostProfile::Vegas) {
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV2,
+                   reinterpret_cast<void*>(&interact::mainEntryV2));
+        setPointer(props, kOfxImageEffectPluginPropOverlayInteractV1,
+                   reinterpret_cast<void*>(&interact::mainEntryV1));
+    }
+#if defined(OSV_OFX_HAVE_CUDA)
+    // OpenFX 1.5 CUDA render on Resolve / Generic hosts: stitch/direct-view
+    // directly into the host's CUDA VRAM buffer on the host's stream (zero
+    // PCIe D2H readback and zero host H2D re-upload).  VEGAS always uses CPU
+    // host images and stays unchanged.
+    if (profile != HostProfile::Vegas) {
+        setString(props, kOfxImageEffectPropCudaRenderSupported, "true");
+        setString(props, kOfxImageEffectPropCudaStreamSupported, "true");
+    }
+#endif
     return kOfxStatOK;
 }
 
@@ -423,6 +517,15 @@ OfxStatus describeInContext(OfxImageEffectHandle effect) noexcept {
     defineString(params, kClipInfo,
                  {"Clip", "The chosen clip's length and format. Trim the generator to this length.", nullptr, false},
                  kOfxParamStringIsLabel, "No clip chosen.");
+    // VEGAS's Import OSV brings the sound in with the clip.
+    if (profile != HostProfile::Vegas && ps && ps->paramDefine &&
+        ps->paramDefine(params, kOfxParamTypePushButton, kSaveAudio, &button) == kOfxStatOK && button) {
+        setString(button, kOfxPropLabel, "Save Audio...");
+        setString(button, kOfxParamPropHint,
+                  "Saves the clip's sound as a file to put under the generator: the camera's own audio as .m4a, or "
+                  "a .wav.");
+        setString(button, kOfxParamPropScriptName, kSaveAudio);
+    }
     defineChoice(params, kOutput,
                  {"Output",
                   "Reframed view points the camera below into the sphere. 360 equirect outputs the whole sphere "
@@ -515,6 +618,10 @@ OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHandle inAr
         }
         return kOfxStatOK;
     }
+    if (name == kSaveAudio) {
+        saveAudio(effect, time);
+        return kOfxStatOK;
+    }
     if (camera::instanceChanged(params, name.c_str(), time, camera::projectSize(effect),
                                 camera::projectPixelAspect(effect))) {
         return kOfxStatOK;
@@ -595,6 +702,8 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     double sx = 1.0;
     double sy = 1.0;
     renderScale(inArgs, sx, sy);
+    const bool cudaEnabled = getInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, 0) != 0;
+    void* cudaStream = getPointer(inArgs, kOfxImageEffectPropCudaStream);
 
     // ---- the output image -------------------------------------------------------
     const HostProfile profile = hostProfile();
@@ -644,6 +753,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     std::string problem;
     std::shared_ptr<ImporterInstance> clip = clipFor(*inst, pathText, prefs, problem);
     if (!clip) {
+        if (cudaEnabled) {
+            return kOfxStatGPURenderFailed;
+        }
         clearCpu(*outputView, window, levels);
         if (!pathText.empty()) {
             reportOnce(effect, *inst, problem);
@@ -761,6 +873,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     // samples, each gap holding the previous picture, so its picture stays
     // with its sound.  On a constant-rate clip the two are the same.
     if (index < 0 || index >= static_cast<long long>(clip->ownTimelineFrameCount())) {
+        if (cudaEnabled) {
+            return kOfxStatGPURenderFailed;
+        }
         clearCpu(*outputView, window, levels);  // before or past the clip: nothing to show
         return kOfxStatOK;
     }
@@ -825,10 +940,48 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
         }
     } frameTimer{index, renderMode.quality, renderMode.draft, engine != clip.get()};
 
+    // Detect sequential forward playback / Deliver export so non-NVDEC paths
+    // (AMD HIP / OpenCL / CPU) overlap next-frame decode with rendering.
+    bool sequentialForward = false;
+    {
+        std::lock_guard<std::mutex> lock(inst->mutex);
+        sequentialForward = (inst->lastEngineSample >= 0 &&
+                             static_cast<std::int64_t>(engineIndex) == inst->lastEngineSample + 1);
+        inst->lastEngineSample = static_cast<std::int64_t>(engineIndex);
+    }
+
     // Leave the host's CUDA context current on this thread whatever the
     // engine's own GPU renderer does to it.
     cuda::CurrentContextGuard cudaGuard;
     std::lock_guard<std::mutex> clipLock(engine->lock());
+    engine->markUsed();
+
+    // ---- OpenFX 1.5 zero-copy CUDA output (NVIDIA DaVinci Resolve) ----------
+    if (cudaEnabled) {
+        const OutputGeometry sphere = engine->geometryForLocked(prefs);
+        const OfxRectI area = intersect(window, output.bounds);
+        OsvOfxTarget cudaTarget{};
+        cudaTarget.boundsX1 = output.bounds.x1;
+        cudaTarget.boundsY1 = output.bounds.y1;
+        cudaTarget.windowX1 = area.x1;
+        cudaTarget.windowY1 = area.y1;
+        cudaTarget.windowW = area.x2 - area.x1;
+        cudaTarget.windowH = area.y2 - area.y1;
+        cudaTarget.frameX1 = frame.x1;
+        cudaTarget.frameY2 = frame.y2;
+        cudaTarget.rowBytes = output.rowBytes;
+        std::string gpuError;
+        if (gpu::renderSourceToHostCuda(*engine, engineIndex, mode != kOutputEquirect, sphere, draft, purpose,
+                                        camera::read(params, time), camera::projectSize(effect), par, frameW, frameH,
+                                        output.data, cudaTarget, cudaStream, gpuError)) {
+            return kOfxStatOK;
+        }
+        if (!gpuError.empty()) {
+            PluginLog::oncef("ofx/source/cuda-direct", PluginLog::Level::Warn,
+                             "ofx source: zero-copy CUDA output failed (host will retry on CPU): {}", gpuError);
+        }
+        return kOfxStatGPURenderFailed;
+    }
 
     if (mode == kOutputEquirect) {
         // ---- the whole sphere, straight at the frame's size -----------------
@@ -856,6 +1009,9 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
                                           (rendered.ok() ? std::string("no image") : rendered.error().message));
             clearCpu(*outputView, window, levels);
             return kOfxStatFailed;
+        }
+        if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+            engine->hintSequentialPrefetchLocked(engineIndex + 1u);
         }
         // The stitch is already at the frame's size: one copy into the
         // host's format and levels.
@@ -896,12 +1052,83 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
         }
     }
     // [WP-V-GPU] end
+    // ---- Direct-view path for non-CUDA GPUs (AMD HIP / OpenCL / CPU) --------
+    // Instead of stitching an entire 8K sphere (472 MB float RGBA) and
+    // reframing on the CPU, retarget the stitch job directly to the virtual
+    // camera at timeline resolution (e.g. 2 MP for 1080p, 8.3 MP for 4K) so
+    // HipRenderer / OpenClRenderer shades and reads back ONLY the visible view.
+    const reframe::Settings settings = camera::read(params, time);
+    const reframe::SizePx projSize = camera::projectSize(effect);
+    const bool directWanted = []() noexcept {
+        char value[16] = {};
+#if defined(_WIN32)
+        std::size_t len = 0;
+        if (getenv_s(&len, value, sizeof(value), "OPENOSV_OFX_DIRECT") != 0 || len == 0) {
+            return true;
+        }
+#else
+        const char* env = std::getenv("OPENOSV_OFX_DIRECT");
+        if (!env || !*env) {
+            return true;
+        }
+        std::strncpy(value, env, sizeof(value) - 1);
+#endif
+        const char c = value[0];
+        const char d = value[1];
+        return !(c == '0' || c == 'f' || c == 'F' || c == 'n' || c == 'N' ||
+                 ((c == 'o' || c == 'O') && (d == 'f' || d == 'F')));
+    }();
+    if (gpu::ownGpuWanted() && directWanted && frameW > 0 && frameH > 0) {
+        bool directRefused = false;
+        std::string refusal;
+        const ImporterInstance::JobRetarget directRetarget = [&](render::RenderJob& stitchJob) -> Status {
+            reframe::StitchState stitch;
+            stitch.equirect = stitchJob.params;
+            stitch.seamTable = stitchJob.seamShiftDeg.empty() ? nullptr : stitchJob.seamShiftDeg.data();
+            stitch.warpGrid = stitchJob.warpGrid.empty() ? nullptr : stitchJob.warpGrid.data();
+            stitch.blendSeam = stitchJob.blendSeam.empty() ? nullptr : stitchJob.blendSeam.data();
+            stitch.photoField = stitchJob.photoField.empty() ? nullptr : stitchJob.photoField.data();
+            static const float kRendererBuildsSeamLow = 0.0f;
+            stitch.seamLow = stitchJob.params.seamSmoothEnabled ? &kRendererBuildsSeamLow : nullptr;
+
+            const reframe::DirectSetup setup =
+                reframe::buildDirectParams(settings, stitch, frameW, frameH, projSize, par);
+            if (!setup.valid) {
+                directRefused = true;
+                refusal = reframe::directRejectName(setup.reject);
+                return failStatus(ErrorCode::InvalidArgument, "direct view refused: " + refusal);
+            }
+            stitchJob.params = setup.params;
+            return okStatus();
+        };
+        auto directRendered = engine->renderFrame(engineIndex, sphere, draft, purpose, -1, directRetarget);
+        if (directRendered.ok() && directRendered.value()) {
+            if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+                engine->hintSequentialPrefetchLocked(engineIndex + 1u);
+            }
+            PluginLog::oncef("ofx/source/direct-noncuda", PluginLog::Level::Info,
+                             "ofx source: rendering reframed view directly from fisheyes on '{}' ({}x{} instead of "
+                             "{}x{} sphere)",
+                             engine->rendererNameLocked(), frameW, frameH, sphere.width, sphere.height);
+            if (copyStitchedFrame(*directRendered.value(), *outputView, window, frame, levels, pool.get())) {
+                return kOfxStatOK;
+            }
+        } else if (directRefused) {
+            PluginLog::oncef("ofx/source/direct-noncuda-refused", PluginLog::Level::Warn,
+                             "ofx source: direct view refused frame {} ({}); falling back to sphere + CPU reframe",
+                             index, refusal);
+        }
+    }
+
     auto rendered = engine->renderFrame(engineIndex, sphere, draft, purpose);
     if (!rendered.ok() || !rendered.value()) {
         reportOnce(effect, *inst, "OpenOSV Source could not stitch frame " + std::to_string(index) + ": " +
                                       (rendered.ok() ? std::string("no image") : rendered.error().message));
         clearCpu(*outputView, window, levels);
         return kOfxStatFailed;
+    }
+    if (sequentialForward && engineIndex + 1u < engine->frameCount()) {
+        engine->hintSequentialPrefetchLocked(engineIndex + 1u);
     }
     const render::ImageRGBAf& image = *rendered.value();
 
@@ -913,10 +1140,8 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     view.height = static_cast<int>(image.h);
     view.layout = reframe::PixelLayout::Bgra32f;
     view.topDown = true;
-    const reframe::Settings settings = camera::read(params, time);
     // [WP-PAR] Framed for the project's pixel aspect (1.0: square pixels).
-    reframe::KernelSetup setup =
-        reframe::buildParams(settings, view, frameW, frameH, camera::projectSize(effect), par);
+    reframe::KernelSetup setup = reframe::buildParams(settings, view, frameW, frameH, projSize, par);
     if (!setup.valid) {
         PluginLog::oncef("ofx/source/setup", PluginLog::Level::Warn, "ofx source: no camera for a {}x{} frame ({})",
                          frameW, frameH, reframe::setupRejectName(setup.reject));

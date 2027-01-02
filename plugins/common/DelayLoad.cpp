@@ -21,6 +21,12 @@ using HookFn = FARPROC(WINAPI*)(unsigned dliNotify, PDelayLoadInfo pdli);
 /// The hook the trampoline forwards to; nullptr = inactive.
 std::atomic<HookFn> g_activeHook{nullptr};
 
+/// Set from DllMain(DLL_PROCESS_DETACH, reserved != nullptr) when the host
+/// process is terminating via ExitProcess.
+std::atomic<bool> g_processTerminating{false};
+
+void stubVoidNoop() noexcept {}
+
 /// Everything mutable the hook path touches, in ONE object with a
 /// deliberately never-run destructor.
 ///
@@ -169,11 +175,23 @@ const wchar_t* moduleDirectoryCached() noexcept {
     return s.dir;
 }
 
-/// The real hook.  Only dliNotePreLoadLibrary is answered; every other
-/// notification returns nullptr, which tells the delay-load helper to
-/// proceed normally.
+/// The real hook.  Answers dliNotePreLoadLibrary (resolving bundled DLLs from
+/// the plug-in's folder) and guards __hipUnregisterFatBinary during
+/// ExitProcess (where amdhip64_6.dll may already be detached).
 FARPROC WINAPI resolveHook(unsigned dliNotify, PDelayLoadInfo pdli) {
-    if (dliNotify != dliNotePreLoadLibrary || !pdli || !pdli->szDll) {
+    if (!pdli || !pdli->szDll) {
+        return nullptr;
+    }
+    if (g_processTerminating.load(std::memory_order_acquire) && ::_strnicmp(pdli->szDll, "amdhip64", 8) == 0) {
+        if (dliNotify == dliNotePreLoadLibrary) {
+            return reinterpret_cast<FARPROC>(::GetModuleHandleW(nullptr));
+        }
+        if (dliNotify == dliNotePreGetProcAddress && pdli->dlp.fImportByName && pdli->dlp.szProcName &&
+            std::strcmp(pdli->dlp.szProcName, "__hipUnregisterFatBinary") == 0) {
+            return reinterpret_cast<FARPROC>(&stubVoidNoop);
+        }
+    }
+    if (dliNotify != dliNotePreLoadLibrary) {
         return nullptr;
     }
     // The counters are best effort and their mutex is never on the path that
@@ -215,6 +233,8 @@ void installHook() noexcept { g_activeHook.store(&resolveHook, std::memory_order
 void uninstallHook() noexcept { g_activeHook.store(nullptr, std::memory_order_release); }
 
 bool hookInstalled() noexcept { return g_activeHook.load(std::memory_order_acquire) != nullptr; }
+
+void noteProcessTerminating() noexcept { g_processTerminating.store(true, std::memory_order_release); }
 
 std::wstring moduleDirectory() noexcept {
     // The public accessor still returns a std::wstring - that is its

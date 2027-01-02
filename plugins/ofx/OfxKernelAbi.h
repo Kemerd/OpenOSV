@@ -60,6 +60,7 @@ typedef struct OsvOfxTarget {
 #define OSV_OFX_VIEW_KERNEL_NAME "osvOfxViewPackKernel"
 #define OSV_OFX_VIEW_BYTE_KERNEL_NAME "osvOfxViewPackByteKernel"
 #define OSV_OFX_EQUIRECT_KERNEL_NAME "osvOfxEquirectPackKernel"
+#define OSV_OFX_FLIP_COPY_KERNEL_NAME "osvOfxFlipCopyKernel"
 
 /* How one packed rectangle is laid out and encoded. */
 typedef struct OsvOfxPack {

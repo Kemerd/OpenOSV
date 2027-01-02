@@ -186,8 +186,8 @@ void describe(OfxParamSetHandle set, HostProfile profile) noexcept {
                  {"Exposure", "Shifts exposure before the output transform, in stops.", kAdvancedGroup, kStatic},
                  exposure);
     defineChoice(set, kRenderDevice,
-                 {"Render Device", "Where the stitch runs. Auto picks CUDA, then OpenCL, then the CPU.", kAdvancedGroup,
-                  kStatic},
+                 {"Render Device", "Where the stitch runs. Auto picks CUDA, then AMD HIP, then OpenCL, then the CPU.",
+                  kAdvancedGroup, kStatic},
                  OSV_SS_DEVICE_ITEMS, OSV_SS_DEVICE_DEFAULT - 1);
     // Premiere's "Output Size": the stitched sphere's size.  In Reframed
     // view mode it is the sphere the camera samples; a 360 equirect output

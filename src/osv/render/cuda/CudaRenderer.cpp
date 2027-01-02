@@ -12,9 +12,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
-#include <string>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 namespace osv::render {
 
@@ -65,7 +69,40 @@ struct DeviceBuffer {
     }
 };
 
-/// Pinned host staging buffer for the readback.
+struct FlatDeviceBuffer {
+    void* ptr = nullptr;
+    std::size_t bytes = 0;
+
+    FlatDeviceBuffer() = default;
+    FlatDeviceBuffer(const FlatDeviceBuffer&) = delete;
+    FlatDeviceBuffer& operator=(const FlatDeviceBuffer&) = delete;
+    ~FlatDeviceBuffer() { release(); }
+
+    Status ensure(std::size_t needed) {
+        if (ptr && needed <= bytes) {
+            return okStatus();
+        }
+        release();
+        void* p = nullptr;
+        const cudaError_t err = cudaMalloc(&p, needed);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage("cudaMalloc", err));
+        }
+        ptr = p;
+        bytes = needed;
+        return okStatus();
+    }
+
+    void release() noexcept {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+        }
+        bytes = 0;
+    }
+};
+
+/// Pinned host staging buffer for uploads and readbacks.
 struct PinnedBuffer {
     void* ptr = nullptr;
     std::size_t bytes = 0;
@@ -94,6 +131,39 @@ struct PinnedBuffer {
     }
 };
 
+void freeCudaPinnedBuffer(std::uint8_t* ptr) noexcept {
+    if (ptr) {
+        (void)cudaFreeHost(ptr);
+    }
+}
+
+std::size_t alignUp64(std::size_t v) noexcept { return (v + 63u) & ~static_cast<std::size_t>(63u); }
+
+void copyRowsCompact(std::uint8_t* dst, const osv_u16* src, std::size_t srcStrideElems, std::size_t rowBytes,
+                     std::size_t rows) noexcept {
+    const std::size_t srcStrideBytes = srcStrideElems * sizeof(osv_u16);
+    const auto* srcBytes = reinterpret_cast<const std::uint8_t*>(src);
+    if (srcStrideBytes == rowBytes) {
+        std::memcpy(dst, srcBytes, rowBytes * rows);
+        return;
+    }
+    for (std::size_t r = 0; r < rows; ++r) {
+        std::memcpy(dst + r * rowBytes, srcBytes + r * srcStrideBytes, rowBytes);
+    }
+}
+
+std::size_t planeUploadBytes(const OsvPlane& host) noexcept {
+    const std::size_t lumaRow = static_cast<std::size_t>(host.w) * sizeof(osv_u16);
+    const std::size_t lumaTotal = alignUp64(lumaRow * static_cast<std::size_t>(host.h));
+    if (host.chromaInterleaved) {
+        const std::size_t chromaRow = static_cast<std::size_t>(host.cw) * 2u * sizeof(osv_u16);
+        return lumaTotal + alignUp64(chromaRow * static_cast<std::size_t>(host.ch));
+    }
+    const std::size_t chromaRow = static_cast<std::size_t>(host.cw) * sizeof(osv_u16);
+    const std::size_t chromaTotal = alignUp64(chromaRow * static_cast<std::size_t>(host.ch));
+    return lumaTotal + 2u * chromaTotal;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -103,7 +173,7 @@ struct CudaRenderer::Impl {
     int device = 0;
     cudaStream_t stream = nullptr;
     // Per lens: Y plane, chroma plane(s).  Planar sources need two chroma
-    // buffers; interleaved sources use only `uv`.
+    // buffers; interleaved sources use only `u`.
     DeviceBuffer y[2];
     DeviceBuffer u[2];
     DeviceBuffer v[2];
@@ -114,8 +184,19 @@ struct CudaRenderer::Impl {
     DeviceBuffer seamLow;         // [WP-SEAMTOOLS] seam smoothing low band
     DeviceBuffer seamLowScratch;  // [WP-SEAMTOOLS] its blur's middle pass
     DeviceBuffer out;
+    FlatDeviceBuffer outPacked;
+    PinnedBuffer uploadStaging;
     PinnedBuffer staging;
     std::mutex mutex;  // one render at a time per renderer
+
+    struct PreparedInputs {
+        OsvPlanePair pair{};
+        const float* seamPtr = nullptr;
+        const float* warpPtr = nullptr;
+        const float* blendSeamPtr = nullptr;
+        const float* photoPtr = nullptr;
+        const float* seamLowPtr = nullptr;
+    };
 
     ~Impl() {
         if (stream) {
@@ -134,17 +215,23 @@ struct CudaRenderer::Impl {
         seamLow.release();
         seamLowScratch.release();
         out.release();
+        outPacked.release();
+        uploadStaging.release();
         staging.release();
     }
 
-    /// Upload one plane (planar or interleaved) into device memory and fill
-    /// the device-side OsvPlane descriptor.
-    Status uploadPlane(int lens, const OsvPlane& host, OsvPlane& dev) {
-        const std::size_t lumaBytes = static_cast<std::size_t>(host.w) * sizeof(osv_u16);
-        OSV_TRY(y[lens].ensure(lumaBytes, static_cast<std::size_t>(host.h)));
-        cudaError_t err = cudaMemcpy2DAsync(y[lens].ptr, y[lens].pitch, host.y,
-                                            static_cast<std::size_t>(host.strideY) * sizeof(osv_u16), lumaBytes,
-                                            static_cast<std::size_t>(host.h), cudaMemcpyHostToDevice, stream);
+    /// Upload one plane (planar or interleaved) via pinned staging into device
+    /// memory and fill the device-side OsvPlane descriptor.
+    Status uploadPlane(int lens, const OsvPlane& host, std::uint8_t* pinnedBase, std::size_t& pinnedOffset,
+                       OsvPlane& dev) {
+        const std::size_t lumaRowBytes = static_cast<std::size_t>(host.w) * sizeof(osv_u16);
+        const std::size_t lumaRows = static_cast<std::size_t>(host.h);
+        OSV_TRY(y[lens].ensure(lumaRowBytes, lumaRows));
+        std::uint8_t* pinnedY = pinnedBase + pinnedOffset;
+        pinnedOffset += alignUp64(lumaRowBytes * lumaRows);
+        copyRowsCompact(pinnedY, host.y, static_cast<std::size_t>(host.strideY), lumaRowBytes, lumaRows);
+        cudaError_t err = cudaMemcpy2DAsync(y[lens].ptr, y[lens].pitch, pinnedY, lumaRowBytes, lumaRowBytes, lumaRows,
+                                            cudaMemcpyHostToDevice, stream);
         if (err != cudaSuccess) {
             return failStatus(ErrorCode::Gpu, cudaMessage("upload luma", err));
         }
@@ -154,11 +241,14 @@ struct CudaRenderer::Impl {
 
         if (host.chromaInterleaved) {
             // One interleaved CbCr plane, two samples per chroma pixel.
-            const std::size_t chromaBytes = static_cast<std::size_t>(host.cw) * 2 * sizeof(osv_u16);
-            OSV_TRY(u[lens].ensure(chromaBytes, static_cast<std::size_t>(host.ch)));
-            err = cudaMemcpy2DAsync(u[lens].ptr, u[lens].pitch, host.u,
-                                    static_cast<std::size_t>(host.strideC) * sizeof(osv_u16), chromaBytes,
-                                    static_cast<std::size_t>(host.ch), cudaMemcpyHostToDevice, stream);
+            const std::size_t chromaRowBytes = static_cast<std::size_t>(host.cw) * 2u * sizeof(osv_u16);
+            const std::size_t chromaRows = static_cast<std::size_t>(host.ch);
+            OSV_TRY(u[lens].ensure(chromaRowBytes, chromaRows));
+            std::uint8_t* pinnedUV = pinnedBase + pinnedOffset;
+            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
+            copyRowsCompact(pinnedUV, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
+            err = cudaMemcpy2DAsync(u[lens].ptr, u[lens].pitch, pinnedUV, chromaRowBytes, chromaRowBytes, chromaRows,
+                                    cudaMemcpyHostToDevice, stream);
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload chroma", err));
             }
@@ -166,34 +256,28 @@ struct CudaRenderer::Impl {
             dev.v = dev.u + 1;
             dev.strideC = static_cast<int>(u[lens].pitch / sizeof(osv_u16));
         } else {
-            const std::size_t chromaBytes = static_cast<std::size_t>(host.cw) * sizeof(osv_u16);
-            // The descriptor carries ONE chroma stride, so Cb and Cr must share
-            // a pitch.  A buffer only grows, and Cb may still hold the wider
-            // allocation of an earlier interleaved frame (a clip that went
-            // from hardware to software decoding mid-session): asking both
-            // for the same request would leave Cb at that width and give Cr
-            // a fresh, narrower pitch.  Size both to the widest and tallest
-            // either already holds, so whichever is reallocated lands on the
-            // same width - and cudaMallocPitch's pitch depends on the width.
+            const std::size_t chromaRowBytes = static_cast<std::size_t>(host.cw) * sizeof(osv_u16);
             const std::size_t chromaRows = static_cast<std::size_t>(host.ch);
-            const std::size_t sharedWidth = std::max({chromaBytes, u[lens].widthBytes, v[lens].widthBytes});
+            const std::size_t sharedWidth = std::max({chromaRowBytes, u[lens].widthBytes, v[lens].widthBytes});
             const std::size_t sharedRows = std::max({chromaRows, u[lens].height, v[lens].height});
             OSV_TRY(u[lens].ensure(sharedWidth, sharedRows));
             OSV_TRY(v[lens].ensure(sharedWidth, sharedRows));
-            err = cudaMemcpy2DAsync(u[lens].ptr, u[lens].pitch, host.u,
-                                    static_cast<std::size_t>(host.strideC) * sizeof(osv_u16), chromaBytes,
-                                    static_cast<std::size_t>(host.ch), cudaMemcpyHostToDevice, stream);
+            std::uint8_t* pinnedU = pinnedBase + pinnedOffset;
+            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
+            copyRowsCompact(pinnedU, host.u, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
+            err = cudaMemcpy2DAsync(u[lens].ptr, u[lens].pitch, pinnedU, chromaRowBytes, chromaRowBytes, chromaRows,
+                                    cudaMemcpyHostToDevice, stream);
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload Cb", err));
             }
-            err = cudaMemcpy2DAsync(v[lens].ptr, v[lens].pitch, host.v,
-                                    static_cast<std::size_t>(host.strideC) * sizeof(osv_u16), chromaBytes,
-                                    static_cast<std::size_t>(host.ch), cudaMemcpyHostToDevice, stream);
+            std::uint8_t* pinnedV = pinnedBase + pinnedOffset;
+            pinnedOffset += alignUp64(chromaRowBytes * chromaRows);
+            copyRowsCompact(pinnedV, host.v, static_cast<std::size_t>(host.strideC), chromaRowBytes, chromaRows);
+            err = cudaMemcpy2DAsync(v[lens].ptr, v[lens].pitch, pinnedV, chromaRowBytes, chromaRowBytes, chromaRows,
+                                    cudaMemcpyHostToDevice, stream);
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload Cr", err));
             }
-            // Both chroma buffers were allocated with the same width so their
-            // pitches match; the descriptor carries a single chroma stride.
             dev.u = static_cast<const osv_u16*>(u[lens].ptr);
             dev.v = static_cast<const osv_u16*>(v[lens].ptr);
             dev.strideC = static_cast<int>(u[lens].pitch / sizeof(osv_u16));
@@ -224,8 +308,7 @@ struct CudaRenderer::Impl {
         return true;
     }
 
-    /// Launch the kernel for `job`; on success `out` holds the frame.
-    Status launch(const RenderJob& job) {
+    Status prepareInputs(const RenderJob& job, PreparedInputs& prep) {
         if (!job.valid()) {
             return failStatus(ErrorCode::InvalidArgument, "CudaRenderer: invalid render job");
         }
@@ -234,27 +317,38 @@ struct CudaRenderer::Impl {
             return failStatus(ErrorCode::Gpu, cudaMessage("cudaSetDevice", err));
         }
 
+        // Size pinned upload staging only for host-resident lenses.
+        std::size_t totalUploadBytes = 0;
+        for (int i = 0; i < 2; ++i) {
+            const video::DeviceFrameRef& ref = job.deviceFrames[static_cast<std::size_t>(i)];
+            const bool zeroCopy = (ref.valid() && ref.deviceIndex == device);
+            if (!zeroCopy && !job.planesOnDevice[static_cast<std::size_t>(i)]) {
+                totalUploadBytes += planeUploadBytes(job.planes[static_cast<std::size_t>(i)]);
+            }
+        }
+        std::uint8_t* pinnedBase = nullptr;
+        std::size_t pinnedOffset = 0;
+        if (totalUploadBytes > 0) {
+            OSV_TRY(uploadStaging.ensure(totalUploadBytes));
+            pinnedBase = static_cast<std::uint8_t*>(uploadStaging.ptr);
+        }
+
         // Inputs: zero-copy when the decoder left the frame on this device,
-        // otherwise upload.
+        // otherwise upload via pinned memory.
         OsvPlane devPlanes[2];
         for (int i = 0; i < 2; ++i) {
             const video::DeviceFrameRef& ref = job.deviceFrames[static_cast<std::size_t>(i)];
             if (ref.valid() && ref.deviceIndex == device) {
                 describeDeviceFrame(ref, job.planes[static_cast<std::size_t>(i)], devPlanes[i]);
             } else if (job.planesOnDevice[static_cast<std::size_t>(i)]) {
-                // Device-only frame decoded on ANOTHER GPU: there is no host
-                // copy to upload from, and a peer copy is not worth the
-                // complexity for a configuration nobody runs.
                 return failStatus(ErrorCode::InvalidArgument,
                                   "CudaRenderer: lens frame " + std::to_string(i) + " lives on CUDA device " +
                                       std::to_string(ref.deviceIndex) + ", not on device " + std::to_string(device));
             } else {
-                OSV_TRY(uploadPlane(i, job.planes[static_cast<std::size_t>(i)], devPlanes[i]));
+                OSV_TRY(uploadPlane(i, job.planes[static_cast<std::size_t>(i)], pinnedBase, pinnedOffset, devPlanes[i]));
             }
         }
 
-        // Seam table (optional).
-        const float* seamPtr = nullptr;
         if (job.params.seamShiftEnabled && !job.seamShiftDeg.empty()) {
             const std::size_t bytes = job.seamShiftDeg.size() * sizeof(float);
             OSV_TRY(seam.ensure(bytes, 1));
@@ -262,13 +356,9 @@ struct CudaRenderer::Impl {
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload seam table", err));
             }
-            seamPtr = static_cast<const float*>(seam.ptr);
+            prep.seamPtr = static_cast<const float*>(seam.ptr);
         }
 
-        // 2-D parallax warp grid (optional).  Small - a few hundred KB at
-        // most - so a plain linear upload per frame is cheaper than any
-        // scheme for tracking whether it changed.
-        const float* warpPtr = nullptr;
         if (job.params.warpEnabled && !job.warpGrid.empty()) {
             const std::size_t bytes = job.warpGrid.size() * sizeof(float);
             OSV_TRY(warp.ensure(bytes, 1));
@@ -276,12 +366,9 @@ struct CudaRenderer::Impl {
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload warp grid", err));
             }
-            warpPtr = static_cast<const float*>(warp.ptr);
+            prep.warpPtr = static_cast<const float*>(warp.ptr);
         }
 
-        // [WP-SEAM] Carved blend-seam table (optional): two floats per
-        // longitude column, a few KB, uploaded per frame like the grid.
-        const float* blendSeamPtr = nullptr;
         if (job.params.blendSeamEnabled && !job.blendSeam.empty()) {
             const std::size_t bytes = job.blendSeam.size() * sizeof(float);
             OSV_TRY(blendSeam.ensure(bytes, 1));
@@ -289,12 +376,9 @@ struct CudaRenderer::Impl {
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload blend seam", err));
             }
-            blendSeamPtr = static_cast<const float*>(blendSeam.ptr);
+            prep.blendSeamPtr = static_cast<const float*>(blendSeam.ptr);
         }
 
-        // [WP-PHOTO] Photometric seam table (optional): the gain grid plus the
-        // per-column rim, ~50 KB, uploaded per frame like the grid.
-        const float* photoPtr = nullptr;
         if (job.params.photoEnabled && !job.photoField.empty()) {
             const std::size_t bytes = job.photoField.size() * sizeof(float);
             OSV_TRY(photo.ensure(bytes, 1));
@@ -302,45 +386,152 @@ struct CudaRenderer::Impl {
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("upload photo table", err));
             }
-            photoPtr = static_cast<const float*>(photo.ptr);
+            prep.photoPtr = static_cast<const float*>(photo.ptr);
         }
 
-        // Output buffer.
-        const std::size_t outWidthBytes = static_cast<std::size_t>(job.params.outW) * 4 * sizeof(float);
-        OSV_TRY(out.ensure(outWidthBytes, static_cast<std::size_t>(job.params.outH)));
-        const int outPitchFloats = static_cast<int>(out.pitch / sizeof(float));
+        prep.pair.p[0] = devPlanes[0];
+        prep.pair.p[1] = devPlanes[1];
 
-        OsvPlanePair pair;
-        pair.p[0] = devPlanes[0];
-        pair.p[1] = devPlanes[1];
-
-        // [WP-SEAMTOOLS] The seam smoothing's low band, built on the device
-        // from the planes the stitch reads (in place for NVDEC frames), on
-        // the same stream so the stitch kernel sees it finished.  Only with a
-        // carved seam to smooth; otherwise the pointer stays null and the
-        // kernel is exactly the one before seam smoothing existed.
-        const float* seamLowPtr = nullptr;
-        if (job.params.seamSmoothEnabled && blendSeamPtr) {
+        if (job.params.seamSmoothEnabled && prep.blendSeamPtr) {
             const std::size_t bytes = seamLowTableFloats(job.params) * sizeof(float);
             if (bytes == 0) {
                 return failStatus(ErrorCode::InvalidArgument, "CudaRenderer: malformed seam smoothing fields");
             }
             OSV_TRY(seamLow.ensure(bytes, 1));
             OSV_TRY(seamLowScratch.ensure(bytes, 1));
-            err = osvCudaBuildSeamLow(job.params, pair, static_cast<float*>(seamLow.ptr),
+            err = osvCudaBuildSeamLow(job.params, prep.pair, static_cast<float*>(seamLow.ptr),
                                       static_cast<float*>(seamLowScratch.ptr), stream);
             if (err != cudaSuccess) {
                 return failStatus(ErrorCode::Gpu, cudaMessage("seam low band", err));
             }
-            seamLowPtr = static_cast<const float*>(seamLow.ptr);
+            prep.seamLowPtr = static_cast<const float*>(seamLow.ptr);
         }
+        return okStatus();
+    }
 
-        // Launch through the nvcc-compiled translation unit.
-        err = osvCudaLaunchReframe(job.params, pair, seamPtr, warpPtr, blendSeamPtr, photoPtr, seamLowPtr,
-                                   static_cast<float*>(out.ptr), outPitchFloats, stream);
+    /// Launch the float RGBA kernel for `job`; on success `out` holds the frame.
+    Status launch(const RenderJob& job) {
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const std::size_t outWidthBytes = static_cast<std::size_t>(job.params.outW) * 4u * sizeof(float);
+        OSV_TRY(out.ensure(outWidthBytes, static_cast<std::size_t>(job.params.outH)));
+        const int outPitchFloats = static_cast<int>(out.pitch / sizeof(float));
+
+        const cudaError_t err = osvCudaLaunchReframe(job.params, prep.pair, prep.seamPtr, prep.warpPtr,
+                                                     prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
+                                                     static_cast<float*>(out.ptr), outPitchFloats, stream);
         if (err != cudaSuccess) {
             return failStatus(ErrorCode::Gpu, cudaMessage("kernel launch", err));
         }
+        return okStatus();
+    }
+
+    Status launchRgb48(const RenderJob& job) {
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const std::size_t totalBytes =
+            static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 6u;
+        OSV_TRY(outPacked.ensure(totalBytes));
+
+        const cudaError_t err = osvCudaLaunchReframeRgb48(job.params, prep.pair, prep.seamPtr, prep.warpPtr,
+                                                          prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr,
+                                                          static_cast<std::uint16_t*>(outPacked.ptr), stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage("rgb48 kernel launch", err));
+        }
+        return okStatus();
+    }
+
+    Status launchP010(const RenderJob& job) {
+        if ((job.params.outW & 1) != 0 || (job.params.outH & 1) != 0) {
+            return failStatus(ErrorCode::InvalidArgument, "p010 output requires even width and height");
+        }
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const std::size_t totalBytes =
+            static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 3u;
+        OSV_TRY(outPacked.ensure(totalBytes));
+
+        const int bt2020 = (job.params.color.transfer == OSV_TRANSFER_REC709) ? 0 : 1;
+        auto* outY = static_cast<std::uint16_t*>(outPacked.ptr);
+        auto* outUV = outY + static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH);
+        const cudaError_t err = osvCudaLaunchReframeP010(job.params, prep.pair, bt2020, prep.seamPtr, prep.warpPtr,
+                                                         prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr, outY,
+                                                         job.params.outW, outUV, job.params.outW, stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage("p010 kernel launch", err));
+        }
+        return okStatus();
+    }
+
+    Status launchDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes, std::uint16_t* dstUV,
+                            std::size_t uvPitchBytes) {
+        if (!dstY || !dstUV) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 output planes must be non-null");
+        }
+        if ((job.params.outW & 1) != 0 || (job.params.outH & 1) != 0) {
+            return failStatus(ErrorCode::InvalidArgument, "p010 output requires even width and height");
+        }
+        if ((yPitchBytes & 1u) != 0u || (uvPitchBytes & 3u) != 0u) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 plane pitch alignment invalid");
+        }
+        const int yPitchU16 = static_cast<int>(yPitchBytes / sizeof(std::uint16_t));
+        const int uvPitchU16 = static_cast<int>(uvPitchBytes / sizeof(std::uint16_t));
+        if (yPitchU16 < job.params.outW || uvPitchU16 < job.params.outW) {
+            return failStatus(ErrorCode::InvalidArgument, "device p010 plane pitch smaller than frame width");
+        }
+        PreparedInputs prep;
+        OSV_TRY(prepareInputs(job, prep));
+
+        const int bt2020 = (job.params.color.transfer == OSV_TRANSFER_REC709) ? 0 : 1;
+        const cudaError_t err = osvCudaLaunchReframeP010(job.params, prep.pair, bt2020, prep.seamPtr, prep.warpPtr,
+                                                         prep.blendSeamPtr, prep.photoPtr, prep.seamLowPtr, dstY,
+                                                         yPitchU16, dstUV, uvPitchU16, stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage("device p010 kernel launch", err));
+        }
+        return okStatus();
+    }
+
+    Status readbackPacked(std::size_t totalBytes, Rgb48Buffer& outBuf, const char* label) {
+        if (!outBuf.isPinned() || outBuf.capacity() < totalBytes) {
+            void* pinnedPtr = nullptr;
+            const cudaError_t allocErr = cudaHostAlloc(&pinnedPtr, totalBytes, cudaHostAllocDefault);
+            if (allocErr == cudaSuccess && pinnedPtr != nullptr) {
+                outBuf.assignOwned(static_cast<std::uint8_t*>(pinnedPtr), totalBytes, &freeCudaPinnedBuffer, true);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+
+        if (outBuf.isPinned() && outBuf.capacity() >= totalBytes) {
+            outBuf.sizeBytes = totalBytes;
+            cudaError_t err = cudaMemcpyAsync(outBuf.data(), outPacked.ptr, totalBytes, cudaMemcpyDeviceToHost, stream);
+            if (err != cudaSuccess) {
+                return failStatus(ErrorCode::Gpu, cudaMessage((std::string(label) + " readback").c_str(), err));
+            }
+            err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                return failStatus(ErrorCode::Gpu,
+                                  cudaMessage((std::string(label) + " kernel execution").c_str(), err));
+            }
+            return okStatus();
+        }
+
+        OSV_TRY(staging.ensure(totalBytes));
+        cudaError_t err = cudaMemcpyAsync(staging.ptr, outPacked.ptr, totalBytes, cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage((std::string(label) + " readback").c_str(), err));
+        }
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            return failStatus(ErrorCode::Gpu, cudaMessage((std::string(label) + " kernel execution").c_str(), err));
+        }
+        outBuf.resizeHost(totalBytes);
+        std::memcpy(outBuf.data(), staging.ptr, totalBytes);
         return okStatus();
     }
 };
@@ -355,6 +546,136 @@ int CudaRenderer::deviceCount() {
     int count = 0;
     const cudaError_t err = cudaGetDeviceCount(&count);
     return err == cudaSuccess ? count : 0;
+}
+
+namespace {
+
+std::mutex& cudaPreferredDeviceMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::string& cudaPreferredDeviceStorage() {
+    static std::string s;
+    return s;
+}
+
+std::string cudaLowerAscii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string cudaTrimAscii(std::string_view s) {
+    const std::size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+int autoPreferredCudaIndex(int count) {
+    if (count <= 1) {
+        return 0;
+    }
+    int best = 0;
+    bool bestDiscrete = false;
+    std::size_t bestMem = 0;
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess || prop.major < 5) {
+            continue;
+        }
+        const bool discrete = (prop.integrated == 0);
+        if (i == 0 || (discrete && !bestDiscrete) || (discrete == bestDiscrete && prop.totalGlobalMem > bestMem)) {
+            best = i;
+            bestDiscrete = discrete;
+            bestMem = prop.totalGlobalMem;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+void CudaRenderer::setPreferredDevice(std::string deviceSelector) {
+    std::string trimmed = cudaTrimAscii(deviceSelector);
+    if (cudaLowerAscii(trimmed) == "auto") {
+        trimmed.clear();
+    }
+    std::lock_guard<std::mutex> lock(cudaPreferredDeviceMutex());
+    cudaPreferredDeviceStorage() = std::move(trimmed);
+}
+
+std::string CudaRenderer::preferredDevice() {
+    std::lock_guard<std::mutex> lock(cudaPreferredDeviceMutex());
+    return cudaPreferredDeviceStorage();
+}
+
+Result<int> CudaRenderer::resolveDeviceSelector(std::string_view deviceSelector) {
+    std::string reason;
+    if (!available(&reason)) {
+        return Error{ErrorCode::Gpu, "CUDA unavailable: " + reason};
+    }
+    const int count = deviceCount();
+    const std::string trimmed = cudaTrimAscii(deviceSelector);
+    const std::string low = cudaLowerAscii(trimmed);
+    if (trimmed.empty() || low == "auto") {
+        return autoPreferredCudaIndex(count);
+    }
+    const bool allDigits =
+        !trimmed.empty() && std::all_of(trimmed.begin(), trimmed.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    if (allDigits) {
+        try {
+            const int idx = std::stoi(trimmed);
+            if (idx >= 0 && idx < count) {
+                return idx;
+            }
+        } catch (...) {
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::string label = cudaLowerAscii(deviceName(i));
+        if (label.find(low) != std::string::npos) {
+            return i;
+        }
+    }
+    std::string availableList;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) {
+            availableList += ", ";
+        }
+        availableList += "[" + std::to_string(i) + "] " + deviceName(i);
+    }
+    return Error{ErrorCode::InvalidArgument,
+                 "CUDA device '" + trimmed + "' not found (available: " + availableList + ")"};
+}
+
+int CudaRenderer::preferredDeviceIndex() {
+    const int count = deviceCount();
+    if (count <= 0) {
+        return 0;
+    }
+    std::string selector = preferredDevice();
+    if (selector.empty()) {
+        if (const char* env = std::getenv("OSV_CUDA_DEVICE"); env && *env) {
+            selector = env;
+        }
+    }
+    if (!selector.empty()) {
+        auto resolved = resolveDeviceSelector(selector);
+        if (resolved.ok()) {
+            return resolved.value();
+        }
+        log::warn("CudaRenderer: {}; falling back to automatic device selection", resolved.error().message);
+    }
+    return autoPreferredCudaIndex(count);
+}
+
+Result<std::unique_ptr<CudaRenderer>> CudaRenderer::create(std::string_view deviceSelector) {
+    OSV_TRY_ASSIGN(const int idx, resolveDeviceSelector(deviceSelector));
+    return create(idx);
 }
 
 bool CudaRenderer::available(std::string* reason) {
@@ -454,6 +775,33 @@ Status CudaRenderer::renderInto(const RenderJob& job, ImageRGBAf& image) {
         return failStatus(ErrorCode::Gpu, cudaMessage("kernel execution", err));
     }
     std::memcpy(image.data.data(), m_impl->staging.ptr, totalBytes);
+    return okStatus();
+}
+
+Status CudaRenderer::renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    OSV_TRY(m_impl->launchRgb48(job));
+    const std::size_t totalBytes =
+        static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 6u;
+    return m_impl->readbackPacked(totalBytes, outRgb48, "rgb48");
+}
+
+Status CudaRenderer::renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    OSV_TRY(m_impl->launchP010(job));
+    const std::size_t totalBytes =
+        static_cast<std::size_t>(job.params.outW) * static_cast<std::size_t>(job.params.outH) * 3u;
+    return m_impl->readbackPacked(totalBytes, outP010, "p010");
+}
+
+Status CudaRenderer::renderToDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes,
+                                        std::uint16_t* dstUV, std::size_t uvPitchBytes) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    OSV_TRY(m_impl->launchDeviceP010(job, dstY, yPitchBytes, dstUV, uvPitchBytes));
+    const cudaError_t err = cudaStreamSynchronize(m_impl->stream);
+    if (err != cudaSuccess) {
+        return failStatus(ErrorCode::Gpu, cudaMessage("device p010 kernel execution", err));
+    }
     return okStatus();
 }
 

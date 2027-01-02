@@ -658,12 +658,70 @@ OfxStatus message(void*, const char* type, const char*, const char* format, ...)
 
 const OfxMessageSuiteV1 kMessageSuite = {message};
 
+// ===========================================================================
+//  The interact and draw suites (OpenFX 1.5 viewer overlays)
+// ===========================================================================
+
+OfxStatus interactSwapBuffers(OfxInteractHandle) { return kOfxStatOK; }
+OfxStatus interactRedraw(OfxInteractHandle interact) {
+    if (!interact) return kOfxStatErrBadHandle;
+    ++Interact::from(interact)->redraws;
+    return kOfxStatOK;
+}
+OfxStatus interactGetPropertySet(OfxInteractHandle interact, OfxPropertySetHandle* property) {
+    if (!interact || !property) return kOfxStatErrBadHandle;
+    *property = Interact::from(interact)->props.handle();
+    return kOfxStatOK;
+}
+
+const OfxInteractSuiteV1 kInteractSuite = {interactSwapBuffers, interactRedraw, interactGetPropertySet};
+
+OfxStatus drawGetColour(OfxDrawContextHandle ctx, OfxStandardColour, OfxRGBAColourF* colour) {
+    if (!ctx || !colour) return kOfxStatErrBadHandle;
+    *colour = OfxRGBAColourF{1.0f, 1.0f, 1.0f, 1.0f};
+    return kOfxStatOK;
+}
+OfxStatus drawSetColour(OfxDrawContextHandle ctx, const OfxRGBAColourF* colour) {
+    if (!ctx || !colour) return kOfxStatErrBadHandle;
+    return kOfxStatOK;
+}
+OfxStatus drawSetLineWidth(OfxDrawContextHandle ctx, float) {
+    if (!ctx) return kOfxStatErrBadHandle;
+    return kOfxStatOK;
+}
+OfxStatus drawSetLineStipple(OfxDrawContextHandle ctx, OfxDrawLineStipplePattern) {
+    if (!ctx) return kOfxStatErrBadHandle;
+    return kOfxStatOK;
+}
+OfxStatus drawPrimitive(OfxDrawContextHandle ctx, OfxDrawPrimitive primitive, const OfxPointD* points, int count) {
+    if (!ctx || !points || count <= 0) return kOfxStatErrValue;
+    DrawRecorder* rec = DrawRecorder::from(ctx);
+    ++rec->drawCalls;
+    if (primitive == kOfxDrawPrimitiveLines) {
+        ++rec->linePrimitives;
+    } else if (primitive == kOfxDrawPrimitiveLineStrip) {
+        ++rec->stripPrimitives;
+    }
+    return kOfxStatOK;
+}
+OfxStatus drawText(OfxDrawContextHandle ctx, const char* text, const OfxPointD* pos, int) {
+    if (!ctx || !text || !pos) return kOfxStatErrValue;
+    DrawRecorder::from(ctx)->texts.emplace_back(text);
+    return kOfxStatOK;
+}
+
+const OfxDrawSuiteV1 kDrawSuite = {
+    drawGetColour, drawSetColour, drawSetLineWidth, drawSetLineStipple, drawPrimitive, drawText,
+};
+
 const void* fetchSuite(OfxPropertySetHandle, const char* name, int version) {
     if (!name) return nullptr;
     if (std::strcmp(name, kOfxPropertySuite) == 0 && version == 1) return &kPropertySuite;
     if (std::strcmp(name, kOfxParameterSuite) == 0 && version == 1) return &kParameterSuite;
     if (std::strcmp(name, kOfxImageEffectSuite) == 0 && version == 1) return &kImageEffectSuite;
     if (std::strcmp(name, kOfxMessageSuite) == 0 && version == 1) return &kMessageSuite;
+    if (std::strcmp(name, kOfxInteractSuite) == 0 && version == 1) return &kInteractSuite;
+    if (std::strcmp(name, kOfxDrawSuite) == 0 && version == 1) return &kDrawSuite;
     return nullptr;
 }
 
@@ -946,6 +1004,10 @@ OfxStatus PluginHarness::render(Effect& effect, const RenderArgs& args) {
     if (args.setCudaProps) {
         in.setInt(kOfxImageEffectPropCudaEnabled, args.cuda ? 1 : 0);
         in.setPointer(kOfxImageEffectPropCudaStream, args.stream);
+    }
+    if (args.setOpenclProps) {
+        in.setInt(kOfxImageEffectPropOpenCLEnabled, args.opencl ? 1 : 0);
+        in.setPointer(kOfxImageEffectPropOpenCLCommandQueue, args.clQueue);
     }
     PropertySet out;
     return action(kOfxImageEffectActionRender, effect.handle(), &in, &out);

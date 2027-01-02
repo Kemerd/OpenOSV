@@ -7,13 +7,15 @@
 //   osvtool extract <file> --hevc out.hevc [--stream 0|1]
 //   osvtool extract <file> --frame N --lens 0|1 --out raw.pgm|raw.ppm
 //                          [--hw none|d3d11va|cuda|auto] [--container-samples]
-//   osvtool extract <file> --audio out.aac|out.wav
+//   osvtool extract <file> --audio out.m4a|out.wav|out.aac
 //   osvtool extract <file> --imu out.csv [--dense]
 //
 // Exactly one of --hevc / --frame / --audio / --imu is accepted per run.
 //
-// --audio has two forms, chosen by the output extension:
-//   * .aac (and anything that is not .wav): the AAC track as ADTS, untouched.
+// --audio has three forms, chosen by the output extension:
+//   * .m4a: the camera's AAC packets copied into an MPEG-4 audio file, times
+//     included (plugins/importer/AudioExport.h).
+//   * .aac (and anything else): the AAC track as ADTS, untouched.
 //   * .wav: the track DECODED to a 32-bit float WAV (WAVE_FORMAT_IEEE_FLOAT
 //     plus a fact chunk, interleaved) at the track's own sample rate and
 //     channel count.  The decode is the Premiere importer's AudioDecoder, so
@@ -39,11 +41,10 @@
 
 #include "Commands.h"
 
-#include "ImporterAudio.h"
+#include "AudioExport.h"
 
 #include "osv/container/OsvFile.h"
 #include "osv/core/Log.h"
-#include "osv/io/WavWriter.h"
 #include "osv/meta/FormatDetector.h"
 #include "osv/meta/FormatInfo.h"
 #include "osv/meta/MetadataTrack.h"
@@ -175,84 +176,27 @@ int runHevc(const ExtractOptions& opt) {
 // -----------------------------------------------------------------------------
 //  --audio
 // -----------------------------------------------------------------------------
-/// Sample frames decoded per block: 4096 frames is 16 KiB per channel, small
-/// enough to stay in cache and large enough that the per-call cost vanishes.
-constexpr std::uint32_t kWavBlockFrames = 4096;
-
-/// Decode the clip's audio through the importer's AudioDecoder and stream it
-/// into a 32-bit float WAV.  The whole track is never held in memory.
-int runAudioWav(const ExtractOptions& opt) {
-    // ---- open the decoder (its own demuxer, CPU-only FFmpeg AAC) ----------------------
-    auto decoder = osv::premiere::AudioDecoder::open(pathFromUtf8(opt.inputPath));
-    if (!decoder.ok()) {
-        return fail(decoder.error());
-    }
-    osv::premiere::AudioDecoder& dec = decoder.value();
-    const std::int32_t channels = dec.channels();
-    const double rate = dec.sampleRate();
-    const std::int64_t total = dec.durationSamples();
-    if (channels <= 0 || !(rate >= 1.0) || rate > 4294967295.0) {
-        return fail(osv::Error{osv::ErrorCode::Malformed, "the audio track reports no usable channel count or rate"});
-    }
-    if (total <= 0) {
-        return fail(osv::Error{osv::ErrorCode::Malformed, "the audio track does not report its length"});
-    }
-    const auto sampleRate = static_cast<std::uint32_t>(std::llround(rate));
-
-    // ---- open the writer; the 4 GiB guard fires here, before any decoding --------------
-    auto wav = osv::io::WavWriter::open(pathFromUtf8(opt.audioPath), sampleRate,
-                                        static_cast<std::uint32_t>(channels), static_cast<std::uint64_t>(total));
-    if (!wav.ok()) {
-        return fail(wav.error());
-    }
-    osv::io::WavWriter& writer = wav.value();
-
-    // ---- stream: planar decode -> interleave -> write ------------------------------------
-    const auto channelCount = static_cast<std::size_t>(channels);
-    std::vector<std::vector<float>> planes(channelCount, std::vector<float>(kWavBlockFrames));
-    std::vector<float*> planePtrs(channelCount);
-    for (std::size_t c = 0; c < channelCount; ++c) {
-        planePtrs[c] = planes[c].data();
-    }
-    std::vector<float> interleaved(static_cast<std::size_t>(kWavBlockFrames) * channelCount);
-    dec.resetSequential();
-    for (std::int64_t done = 0; done < total;) {
-        // Ask for exactly what is left, so the decoder's end-of-stream
-        // zero-fill never adds samples beyond the track length.
-        const auto want = static_cast<std::uint32_t>(std::min<std::int64_t>(kWavBlockFrames, total - done));
-        const osv::Status read = dec.readSequential(want, planePtrs.data());
-        if (!read.ok()) {
-            return fail(read.error());
-        }
-        for (std::uint32_t i = 0; i < want; ++i) {
-            for (std::size_t c = 0; c < channelCount; ++c) {
-                interleaved[static_cast<std::size_t>(i) * channelCount + c] = planes[c][i];
-            }
-        }
-        const osv::Status written = writer.write(interleaved.data(), want);
-        if (!written.ok()) {
-            return fail(written.error());
-        }
-        done += want;
-    }
-    const osv::Status finished = writer.finalize();
-    if (!finished.ok()) {
-        return fail(finished.error());
-    }
-
-    std::printf("wrote %s\n", osv::log::safe(opt.audioPath).c_str());
-    std::printf("  format          : 32-bit float WAV (IEEE float, interleaved)\n");
-    std::printf("  sample rate     : %u Hz\n", sampleRate);
-    std::printf("  channels        : %d\n", channels);
-    std::printf("  sample frames   : %lld (%.3f s)\n", static_cast<long long>(total), static_cast<double>(total) / rate);
-    return kExitOk;
-}
-
 int runAudio(const ExtractOptions& opt) {
-    // The extension picks the form: .wav is decoded PCM, anything else keeps
-    // the ADTS behaviour.
-    if (lowerExtension(pathFromUtf8(opt.audioPath)) == ".wav") {
-        return runAudioWav(opt);
+    // .m4a and .wav are the files an editor opens, written by the code behind
+    // OpenOSV Source's Save Audio button.  Anything else is raw ADTS.
+    const std::filesystem::path out = pathFromUtf8(opt.audioPath);
+    if (osv::premiere::isAudioExportPath(out)) {
+        auto saved = osv::premiere::saveClipAudio(pathFromUtf8(opt.inputPath), out);
+        if (!saved.ok()) {
+            return fail(saved.error());
+        }
+        const osv::premiere::AudioExportInfo& info = saved.value();
+        std::printf("wrote %s\n", osv::log::safe(opt.audioPath).c_str());
+        std::printf("  format          : %s\n",
+                    info.wav ? "32-bit float WAV (IEEE float, interleaved)" : "M4A (the camera's AAC, copied)");
+        std::printf("  sample rate     : %u Hz\n", info.sampleRate);
+        std::printf("  channels        : %u\n", info.channels);
+        if (info.wav) {
+            std::printf("  sample frames   : %lld (%.3f s)\n", static_cast<long long>(info.sampleFrames), info.seconds);
+        } else {
+            std::printf("  AAC packets     : %llu (%.3f s)\n", static_cast<unsigned long long>(info.packets), info.seconds);
+        }
+        return kExitOk;
     }
     auto stats = osv::video::writeAdtsAudio(pathFromUtf8(opt.inputPath), 0, pathFromUtf8(opt.audioPath));
     if (!stats.ok()) {
@@ -472,8 +416,8 @@ void registerExtractCommand(CLI::App& app, CommandContext& ctx) {
 #endif
     sub->add_flag("--container-samples", opt->containerSamples,
                   "Feed samples from the OpenOSV container parser instead of libavformat (--frame)");
-    sub->add_option("--audio", opt->audioPath, "Write the audio: out.aac = the AAC track as ADTS, out.wav = decoded 32-bit float WAV "
-                   "(priming discarded, in sync with video frame 0)");
+    sub->add_option("--audio", opt->audioPath, "Write the audio, in sync with video frame 0: out.m4a = the camera's AAC, copied; "
+                   "out.wav = decoded to 32-bit float; out.aac = the AAC as raw ADTS");
     sub->add_option("--imu", opt->imuPath, "Write per-frame camera / IMU metadata as CSV");
     sub->add_flag("--dense", opt->dense, "With --imu: one row per fused IMU sample instead of per frame");
     // The callback runs during parse; the exit code lands in the context.

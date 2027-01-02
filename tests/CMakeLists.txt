@@ -65,6 +65,14 @@ if(OSV_ENABLE_CUDA AND TARGET CUDA::cuda_driver)
     target_link_libraries(osv_tests PRIVATE delayimp)
   endif()
 endif()
+if(WIN32 AND TARGET osv_render_hip)
+  # The same for amdhip64_6.dll in a build with the HIP backend: without AMD's
+  # runtime the suite could not start.  HipDelayLoad.cpp stands in for the
+  # missing DLL, which the HIP objects call from static constructors.
+  target_sources(osv_tests PRIVATE "${CMAKE_SOURCE_DIR}/tools/osvtool/HipDelayLoad.cpp")
+  target_link_options(osv_tests PRIVATE "/DELAYLOAD:amdhip64_6.dll")
+  target_link_libraries(osv_tests PRIVATE delayimp)
+endif()
 
 # -----------------------------------------------------------------------------
 #  osv_gpu_decode_bench: GpuClipDecoder timings (open, park cold / session /
@@ -225,6 +233,7 @@ if(TARGET osvtool)
     cli/test_scene_light_stage.cpp   # the importer's Scene Light stage: request identity, answer cache
     cli/test_flare_stage.cpp  # [WP-FLARE] the scene-brightness gate and the stage's answers
     "${_osv_cli_importer}/ImporterAudio.cpp"
+    "${_osv_cli_importer}/AudioExport.cpp"
     "${_osv_cli_importer}/SceneLightStage.cpp"
     "${_osv_cli_importer}/FlareStage.cpp"
     "${_osv_cli_log}")

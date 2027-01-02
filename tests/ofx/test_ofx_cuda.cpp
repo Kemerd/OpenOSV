@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -887,6 +888,449 @@ TEST_CASE("the own-GPU generator sphere matches the CPU copy of the stitch", "[o
     INFO("own GPU vs CPU PSNR: " << db << " dB");
     CHECK(db >= 60.0);
     CHECK(MockHost::instance().imagesOut == 0);
+}
+
+// ===========================================================================
+//  OpenFX 1.5 zero-copy CUDA output on OpenOSV Source (DaVinci Resolve)
+// ===========================================================================
+
+namespace {
+
+/// Retains and pushes device 0's primary CUDA context (the same context the
+/// clip engine's CUDA renderer uses), popping and releasing it on exit.
+struct PrimaryCudaHost {
+    CUdevice device = 0;
+    CUcontext context = nullptr;
+    bool pushed = false;
+    std::string failure;
+
+    PrimaryCudaHost() {
+        if (!cudaDeviceUsable(failure)) {
+            return;
+        }
+        if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) {
+            failure = "cuDeviceGet failed";
+            return;
+        }
+        if (cuDevicePrimaryCtxRetain(&context, device) != CUDA_SUCCESS || !context) {
+            failure = "cuDevicePrimaryCtxRetain failed";
+            context = nullptr;
+            return;
+        }
+        if (cuCtxPushCurrent(context) != CUDA_SUCCESS) {
+            failure = "cuCtxPushCurrent(primary) failed";
+            (void)cuDevicePrimaryCtxRelease(device);
+            context = nullptr;
+            return;
+        }
+        pushed = true;
+    }
+    ~PrimaryCudaHost() {
+        if (pushed) {
+            CUcontext popped = nullptr;
+            (void)cuCtxPopCurrent(&popped);
+        }
+        if (context) {
+            (void)cuDevicePrimaryCtxRelease(device);
+        }
+    }
+    PrimaryCudaHost(const PrimaryCudaHost&) = delete;
+    PrimaryCudaHost& operator=(const PrimaryCudaHost&) = delete;
+};
+
+/// Render one frame of OpenOSV Source into a host CUDA device image in the
+/// CURRENT CUDA context on a non-blocking stream, verifying context restoration
+/// and returning the downloaded host image.
+HostImage renderSourceCuda(Effect& effect, const OfxRectI& frame, const OfxRectI& window, double time, bool draft,
+                           bool negativePitch, int padFloats, CUcontext expectedContext) {
+    HostImage blank = makeImage(frame, negativePitch, padFloats);
+    blank.fill(-7.0f);
+    DeviceImage dOutput(blank);
+    Clip* outClip = effect.clip(kOfxImageEffectOutputClipName);
+    REQUIRE(outClip);
+    outClip->provide = [&](double, PropertySet& p) {
+        dOutput.describe(p);
+        return true;
+    };
+
+    CUstream stream = nullptr;
+    REQUIRE(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS);
+
+    PluginHarness::RenderArgs args;
+    args.time = time;
+    args.window = window;
+    args.draft = draft;
+    args.setCudaProps = true;
+    args.cuda = true;
+    args.stream = stream;
+    const OfxStatus st = Fixture::get().source.render(effect, args);
+    CHECK(currentContext() == expectedContext);
+    REQUIRE(st == kOfxStatOK);
+    REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+    const HostImage gpu = dOutput.download();
+    REQUIRE(cuStreamDestroy(stream) == CUDA_SUCCESS);
+    return gpu;
+}
+
+}  // namespace
+
+TEST_CASE("OpenOSV Source advertises OpenFX 1.5 CUDA render and stream support", "[ofx][source][cuda]") {
+    if (MockHost::instance().isVegas()) {
+        SKIP("VEGAS uses CPU host images rather than OpenFX 1.5 CUDA render");
+    }
+    REQUIRE(Fixture::get().ready);
+    const PropertySet& props = Fixture::get().source.descriptor.props;
+    CHECK(props.getString(kOfxImageEffectPropCudaRenderSupported) == "true");
+    CHECK(props.getString(kOfxImageEffectPropCudaStreamSupported) == "true");
+}
+
+TEST_CASE("OpenFX 1.5 CUDA source 360 equirect matches CPU in primary and non-primary contexts",
+          "[ofx][source][sample][cuda]") {
+    if (MockHost::instance().isVegas()) {
+        SKIP("VEGAS does not use OpenFX 1.5 CUDA render");
+    }
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    std::string why;
+    if (!cudaDeviceUsable(why)) {
+        SKIP(why);
+    }
+
+    constexpr int kEqW = 1024;
+    constexpr int kEqH = 512;
+    const OfxRectI frame{0, 0, kEqW, kEqH};
+    const OfxRectI subWindow{64, 48, kEqW - 80, kEqH - 56};
+
+    GeneratorRig cpu(kEqW, kEqH);
+    aimAtSample(cpu, clip, osv::ofx::source::kOutputEquirect);
+    {
+        GpuSwitch off("0");
+        REQUIRE(cpu.render(5.0, /*draft=*/true) == kOfxStatOK);
+    }
+
+    struct Case {
+        const char* name;
+        bool negativePitch;
+        int padFloats;
+        OfxRectI window;
+    };
+    const Case cases[] = {
+        {"full frame, tight pitch", false, 0, frame},
+        {"sub-window, negative padded pitch", true, 4, subWindow},
+    };
+
+    for (const bool usePrimary : {true, false}) {
+        INFO((usePrimary ? "same-context (primary CUDA context)" : "non-primary host CUDA context (cuCtxCreate)"));
+        popAllContexts();
+
+        std::unique_ptr<PrimaryCudaHost> primaryHost;
+        std::unique_ptr<CudaHost> privateHost;
+        CUcontext activeCtx = nullptr;
+        if (usePrimary) {
+            primaryHost = std::make_unique<PrimaryCudaHost>();
+            if (!primaryHost->context) {
+                SKIP(primaryHost->failure);
+            }
+            activeCtx = primaryHost->context;
+        } else {
+            privateHost = std::make_unique<CudaHost>();
+            if (!privateHost->context) {
+                SKIP(privateHost->failure);
+            }
+            activeCtx = privateHost->context;
+        }
+
+        OfxStatus st = kOfxStatFailed;
+        auto effect = Fixture::get().source.createInstance(kOfxImageEffectContextGenerator, kEqW, kEqH, 29.97, &st);
+        REQUIRE(st == kOfxStatOK);
+        effect->params.find(osv::ofx::source::kFile)->s = clip;
+        effect->params.find(osv::ofx::source::kOutput)->i = osv::ofx::source::kOutputEquirect;
+        effect->params.find(osv::ofx::source_params::kRenderDevice)->i = 2;  // CUDA
+
+        for (const Case& c : cases) {
+            INFO(c.name);
+            const HostImage gpu =
+                renderSourceCuda(*effect, frame, c.window, 5.0, /*draft=*/true, c.negativePitch, c.padFloats, activeCtx);
+            const OfxRectI area = clipRect(c.window, frame);
+            const double db = psnr(gpu, cpu.output, area);
+            INFO("OpenFX 1.5 CUDA equirect vs CPU PSNR: " << db << " dB");
+            CHECK(db >= 60.0);
+            CHECK(untouchedOutside(gpu, area, -7.0f));
+        }
+        (void)Fixture::get().source.destroyInstance(*effect);
+    }
+    CHECK(MockHost::instance().imagesOut == 0);
+}
+
+TEST_CASE("OpenFX 1.5 CUDA source reframed direct view and sphere fallback match CPU in primary and non-primary contexts",
+          "[ofx][source][sample][cuda]") {
+    if (MockHost::instance().isVegas()) {
+        SKIP("VEGAS does not use OpenFX 1.5 CUDA render");
+    }
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    std::string why;
+    if (!cudaDeviceUsable(why)) {
+        SKIP(why);
+    }
+
+    constexpr int kViewW = 640;
+    constexpr int kViewH = 360;
+    const OfxRectI frame{0, 0, kViewW, kViewH};
+    const OfxRectI subWindow{48, 32, kViewW - 64, kViewH - 40};
+
+    // CPU two-step reference (sphere -> CPU reframe).
+    GeneratorRig cpu(kViewW, kViewH);
+    aimAtSample(cpu, clip, osv::ofx::source::kOutputReframed);
+    {
+        GpuSwitch off("0");
+        DirectSwitch sphereOnly("0");
+        REQUIRE(cpu.render(3.0, /*draft=*/true) == kOfxStatOK);
+    }
+    const LumaPlane cpuLuma = lumaOf(cpu.output, frame);
+
+    // Own-GPU direct-view reference (exact same single-pass CUDA direct stitch,
+    // read back via pinned bands), to verify pixel parity of zero-copy flipCopy.
+    GeneratorRig ownGpuDirect(kViewW, kViewH);
+    aimAtSample(ownGpuDirect, clip, osv::ofx::source::kOutputReframed);
+    {
+        GpuSwitch on("1");
+        DirectSwitch directOn("1");
+        REQUIRE(ownGpuDirect.render(3.0, /*draft=*/true) == kOfxStatOK);
+    }
+
+    for (const bool usePrimary : {true, false}) {
+        INFO((usePrimary ? "same-context (primary CUDA context)" : "non-primary host CUDA context (cuCtxCreate)"));
+        popAllContexts();
+
+        std::unique_ptr<PrimaryCudaHost> primaryHost;
+        std::unique_ptr<CudaHost> privateHost;
+        CUcontext activeCtx = nullptr;
+        if (usePrimary) {
+            primaryHost = std::make_unique<PrimaryCudaHost>();
+            if (!primaryHost->context) {
+                SKIP(primaryHost->failure);
+            }
+            activeCtx = primaryHost->context;
+        } else {
+            privateHost = std::make_unique<CudaHost>();
+            if (!privateHost->context) {
+                SKIP(privateHost->failure);
+            }
+            activeCtx = privateHost->context;
+        }
+
+        OfxStatus st = kOfxStatFailed;
+        auto effect =
+            Fixture::get().source.createInstance(kOfxImageEffectContextGenerator, kViewW, kViewH, 29.97, &st);
+        REQUIRE(st == kOfxStatOK);
+        effect->params.find(osv::ofx::source::kFile)->s = clip;
+        effect->params.find(osv::ofx::source::kOutput)->i = osv::ofx::source::kOutputReframed;
+        effect->params.find(cam::kPan)->d = 40.0;
+        effect->params.find(cam::kTilt)->d = -10.0;
+        effect->params.find(cam::kDjiFov)->d = 80.0;
+        effect->params.find(osv::ofx::source_params::kRenderDevice)->i = 2;  // CUDA
+
+        // 1. Direct View (default: OPENOSV_OFX_DIRECT=1) -> zero-copy flipCopy.
+        {
+            DirectSwitch directOn("1");
+            const HostImage fullDirect =
+                renderSourceCuda(*effect, frame, frame, 3.0, /*draft=*/true, false, 0, activeCtx);
+            const double directVsOwnDb = psnr(fullDirect, ownGpuDirect.output, frame);
+            INFO("OpenFX 1.5 CUDA direct view vs own-GPU direct PSNR: " << directVsOwnDb << " dB");
+            CHECK(directVsOwnDb >= 60.0);
+
+            const LumaPlane directLuma = lumaOf(fullDirect, frame);
+            constexpr int kMargin = 8;
+            const double centreNcc = nccShifted(directLuma, cpuLuma, 0, 0, kMargin);
+            INFO("OpenFX 1.5 CUDA direct view vs CPU framing NCC: " << centreNcc);
+            CHECK(centreNcc >= 0.99);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    CHECK(centreNcc >= nccShifted(directLuma, cpuLuma, dx, dy, kMargin));
+                }
+            }
+
+            // Sub-window with negative padded pitch: untouched sentinel outside.
+            const HostImage subDirect =
+                renderSourceCuda(*effect, frame, subWindow, 3.0, /*draft=*/true, true, 3, activeCtx);
+            CHECK(psnr(subDirect, ownGpuDirect.output, subWindow) >= 60.0);
+            CHECK(untouchedOutside(subDirect, subWindow, -7.0f));
+        }
+
+        // 2. Sphere fallback (OPENOSV_OFX_DIRECT=0) -> launchReframeDeviceToHostCuda.
+        {
+            DirectSwitch directOff("0");
+            const HostImage fullSphere =
+                renderSourceCuda(*effect, frame, frame, 3.0, /*draft=*/true, false, 0, activeCtx);
+            const double sphereVsCpuDb = psnr(fullSphere, cpu.output, frame);
+            INFO("OpenFX 1.5 CUDA sphere reframe vs CPU PSNR: " << sphereVsCpuDb << " dB");
+            CHECK(sphereVsCpuDb >= 60.0);
+
+            // Sub-window with negative padded pitch exercises row-wise cross-context transfer.
+            const HostImage subSphere =
+                renderSourceCuda(*effect, frame, subWindow, 3.0, /*draft=*/true, true, 3, activeCtx);
+            const double subSphereDb = psnr(subSphere, cpu.output, subWindow);
+            INFO("OpenFX 1.5 CUDA sphere reframe (sub-window) vs CPU PSNR: " << subSphereDb << " dB");
+            CHECK(subSphereDb >= 60.0);
+            CHECK(untouchedOutside(subSphere, subWindow, -7.0f));
+        }
+
+        (void)Fixture::get().source.destroyInstance(*effect);
+    }
+    CHECK(MockHost::instance().imagesOut == 0);
+}
+
+// ---------------------------------------------------------------------------
+//  A card that fills up (hidden: it takes almost all of the VRAM, so run it by
+//  its [.vram] tag with no other GPU program open, and OSV_TEST_VERBOSE=1:
+//  which decoder served a frame shows only in the module's log)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// VRAM held by the test, standing in for the host and other programs.
+struct VramFiller {
+    CudaHost host;
+    std::vector<CUdeviceptr> blocks;
+
+    [[nodiscard]] static std::size_t freeMiB() {
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        REQUIRE(cuMemGetInfo(&freeBytes, &totalBytes) == CUDA_SUCCESS);
+        return freeBytes >> 20;
+    }
+    /// Allocate until about `target` MiB are free.
+    void leaveFree(std::size_t target) {
+        constexpr std::size_t kBlockMiB = 64;
+        REQUIRE(cuCtxSetCurrent(host.context) == CUDA_SUCCESS);
+        while (freeMiB() > target + kBlockMiB) {
+            CUdeviceptr p = 0;
+            REQUIRE(cuMemAlloc(&p, kBlockMiB << 20) == CUDA_SUCCESS);
+            blocks.push_back(p);
+        }
+    }
+    void release() {
+        if (!blocks.empty() && cuCtxSetCurrent(host.context) == CUDA_SUCCESS) {
+            for (const CUdeviceptr p : blocks) {
+                cuMemFree(p);
+            }
+        }
+        blocks.clear();
+    }
+    ~VramFiller() { release(); }
+};
+
+/// How often `text` stands in the module's (isolated) log so far.
+int logCount(const std::string& text) {
+    const char* base = std::getenv("LOCALAPPDATA");
+    REQUIRE(base);
+    std::ifstream in(std::filesystem::path(base) / "OpenOSV" / "OpenOSVOfx.log", std::ios::binary);
+    REQUIRE(in.good());
+    int count = 0;
+    for (std::string line; std::getline(in, line);) {
+        count += line.find(text) != std::string::npos ? 1 : 0;
+    }
+    return count;
+}
+
+constexpr const char* kOnGpu = "GPU frames decode on NVDEC into VRAM";
+constexpr const char* kOnHost = "GPU frames decode on the host and upload";
+
+/// Longer than an idle clip keeps its decoder, and than the first retry waits.
+void waitOutTheClocks() { std::this_thread::sleep_for(std::chrono::milliseconds(2300)); }
+
+}  // namespace
+
+TEST_CASE("a full card costs a clip its GPU decoder only while it is full", "[.vram][ofx][source][cuda][ofxgpu]") {
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the module's log");
+    }
+    VramFiller filler;
+    if (!filler.host.context) {
+        SKIP(filler.host.failure);
+    }
+    const GpuSwitch on("1");
+    const int gpuBefore = logCount(kOnGpu);
+    const int hostBefore = logCount(kOnHost);
+
+    // Room for part of a decoder only: the clip decodes on the host.
+    filler.leaveFree(1000);
+    GeneratorRig rig(960, 540);
+    aimAtSample(rig, clip, osv::ofx::source::kOutputReframed);
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    const HostImage onHost = rig.output;
+    REQUIRE(logCount(kOnHost) == hostBefore + 1);
+    REQUIRE(logCount(kOnGpu) == gpuBefore);
+
+    // Still full: no attempt, however long it takes.
+    waitOutTheClocks();
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore);
+
+    // The memory is back, and so is the GPU decoder - with the same picture.
+    filler.release();
+    waitOutTheClocks();
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 1);
+    CHECK(psnr(rig.output, onHost, rig.frame) >= 60.0);
+}
+
+TEST_CASE("a clip nobody looks at makes room for the next one", "[.vram][ofx][source][cuda][ofxgpu]") {
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the module's log");
+    }
+    VramFiller filler;
+    if (!filler.host.context) {
+        SKIP(filler.host.failure);
+    }
+    const GpuSwitch on("1");
+    const int gpuBefore = logCount(kOnGpu);
+    const int hostBefore = logCount(kOnHost);
+
+    // Two generators whose settings differ: two engines, like two clips.
+    GeneratorRig first(960, 540);
+    aimAtSample(first, clip, osv::ofx::source::kOutputReframed);
+    GeneratorRig second(960, 540);
+    aimAtSample(second, clip, osv::ofx::source::kOutputReframed);
+    second.param(osv::ofx::source_params::kExposure).d = 0.5;
+
+    REQUIRE(first.render(5.0, true) == kOfxStatOK);
+    const HostImage firstPicture = first.output;
+    REQUIRE(logCount(kOnGpu) == gpuBefore + 1);
+
+    // Too little for a second decoder beside the first.
+    filler.leaveFree(1000);
+    waitOutTheClocks();
+    REQUIRE(second.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 2);
+    CHECK(logCount(kOnHost) == hostBefore);
+
+    // And back: the first clip opens a decoder again and shows what it did.
+    waitOutTheClocks();
+    REQUIRE(first.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 3);
+    CHECK(logCount(kOnHost) == hostBefore);
+    CHECK(psnr(first.output, firstPicture, first.frame) >= 60.0);
 }
 
 // ---------------------------------------------------------------------------

@@ -102,6 +102,234 @@ inline constexpr Choice kCodecs[] = {
     {"libx265", "CPU (x265)"},
 };
 
+/// Render GPU/CPU backend (`--device`).  "auto" leaves `--device` out.
+inline constexpr Choice kDevices[] = {
+    {"auto", "Auto"},
+    {"hip", "AMD HIP"},
+    {"cuda", "NVIDIA CUDA"},
+    {"opencl", "OpenCL"},
+    {"cpu", "CPU"},
+};
+
+/// Compute GPU ordinal (`--gpu`).  "" leaves `--gpu` out (auto discrete GPU).
+inline constexpr Choice kGpuIndices[] = {
+    {"", "Auto (Discrete / Best GPU)"},
+    {"0", "GPU 0"},
+    {"1", "GPU 1"},
+    {"2", "GPU 2"},
+    {"3", "GPU 3"},
+    {"4", "GPU 4"},
+    {"5", "GPU 5"},
+    {"6", "GPU 6"},
+    {"7", "GPU 7"},
+};
+
+/// Hardware video decode (`--hw`).  "auto" leaves `--hw` out (plug-in engine default).
+inline constexpr Choice kHwAccels[] = {
+    {"auto", "Auto (GPU when available)"},
+    {"d3d11va", "D3D11VA (Windows GPU)"},
+    {"cuda", "NVDEC (CUDA)"},
+    {"none", "Software (CPU)"},
+};
+
+/// Windows DXGI / D3D11 adapter index for AMD AMF (`OPENOSV_AMF_ADAPTER`).
+inline constexpr Choice kAmfAdapters[] = {
+    {"", "Auto (Discrete AMD GPU)"},
+    {"0", "Adapter 0"},
+    {"1", "Adapter 1"},
+    {"2", "Adapter 2"},
+    {"3", "Adapter 3"},
+};
+
+/// Tri-state toggle for optional FFmpeg boolean flags ("" = encoder default).
+inline constexpr Choice kTriState[] = {
+    {"", "Auto"},
+    {"true", "On"},
+    {"false", "Off"},
+};
+
+/// NVIDIA NVENC presets (`-preset`).
+inline constexpr Choice kNvencPresets[] = {
+    {"p7", "p7  (Slowest / Best)"},
+    {"p6", "p6  (Slower)"},
+    {"p5", "p5  (Slow)"},
+    {"p4", "p4  (Medium)"},
+    {"p3", "p3  (Fast)"},
+    {"p2", "p2  (Faster)"},
+    {"p1", "p1  (Fastest)"},
+};
+
+/// NVIDIA NVENC tuning (`-tune`).
+inline constexpr Choice kNvencTunes[] = {
+    {"hq", "HQ (High quality)"},
+    {"uhq", "UHQ (Ultra HQ, RTX 40/50)"},
+    {"ll", "Low latency"},
+    {"lossless", "Lossless"},
+};
+
+/// NVIDIA NVENC rate control (`-rc`).
+inline constexpr Choice kNvencRcs[] = {
+    {"vbr", "VBR (CQ quality)"},
+    {"constqp", "ConstQP"},
+};
+
+/// NVIDIA NVENC multipass (`-multipass`).
+inline constexpr Choice kNvencMultipasses[] = {
+    {"fullres", "Full-res (2-pass)"},
+    {"qres", "Quarter-res (2-pass)"},
+    {"disabled", "Disabled (1-pass)"},
+};
+
+/// NVIDIA NVENC split-frame encoding (`-split_encode_mode`, multi-NVENC GPUs).
+inline constexpr Choice kNvencSplitEncodeModes[] = {
+    {"", "Auto (Driver default)"},
+    {"forced", "Forced (All NVENCs)"},
+    {"2", "2 strips (Dual NVENC)"},
+    {"3", "3 strips (Triple NVENC)"},
+    {"disabled", "Disabled (Single NVENC)"},
+};
+
+/// NVIDIA NVENC B-frame reference mode (`-b_ref_mode`).
+inline constexpr Choice kNvencBRefModes[] = {
+    {"", "Auto"},
+    {"middle", "Middle"},
+    {"each", "Each"},
+    {"disabled", "Disabled"},
+};
+
+/// NVIDIA NVENC GPU selector (`-gpu`).
+inline constexpr Choice kNvencGpus[] = {
+    {"", "Any"},
+    {"0", "GPU 0"},
+    {"1", "GPU 1"},
+    {"2", "GPU 2"},
+    {"3", "GPU 3"},
+};
+
+/// AMD AMF quality presets (`-quality`).
+inline constexpr Choice kAmfQualities[] = {
+    {"", "Default"},
+    {"high_quality", "High Quality"},
+    {"quality", "Quality"},
+    {"balanced", "Balanced"},
+    {"speed", "Speed"},
+};
+
+/// AMD AMF usage profiles (`-usage`).
+inline constexpr Choice kAmfUsages[] = {
+    {"", "Default"},
+    {"transcoding", "Transcoding"},
+    {"high_quality", "High Quality"},
+    {"lowlatency", "Low Latency"},
+    {"lowlatency_high_quality", "Low Latency HQ"},
+};
+
+/// AMD AMF rate control (`-rc`).
+inline constexpr Choice kAmfRcs[] = {
+    {"cqp", "CQP (Constant QP)"},
+    {"qvbr", "QVBR (Quality VBR)"},
+    {"hqvbr", "HQVBR (High-Quality VBR)"},
+    {"vbr_peak", "VBR Peak"},
+};
+
+/// AMD AMF B-frame count (`-bf`, "" = encoder default).
+inline constexpr Choice kAmfBFrames[] = {
+    {"", "Auto"},
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2"},
+    {"3", "3"},
+};
+
+/// NVIDIA NVENC B-frame count (`-bf`).
+inline constexpr Choice kNvencBFrames[] = {
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2  (Default)"},
+    {"3", "3"},
+    {"4", "4"},
+};
+
+/// Intel QSV presets (`-preset`).
+inline constexpr Choice kQsvPresets[] = {
+    {"veryslow", "Very Slow  (Best)"},
+    {"slower", "Slower"},
+    {"slow", "Slow  (Default)"},
+    {"medium", "Medium"},
+    {"fast", "Fast"},
+    {"faster", "Faster"},
+    {"veryfast", "Very Fast  (Fastest)"},
+};
+
+/// Intel QSV rate control modes.
+inline constexpr Choice kQsvRcs[] = {
+    {"icq", "ICQ  (Global Quality)"},
+    {"cqp", "CQP  (Constant QP)"},
+    {"vbr", "VBR  (Target Bitrate)"},
+};
+
+/// Intel QSV B-frame count (`-bf`, "" = encoder default).
+inline constexpr Choice kQsvBFrames[] = {
+    {"", "Auto"},
+    {"0", "0  (Off)"},
+    {"1", "1"},
+    {"2", "2"},
+    {"3", "3"},
+    {"4", "4"},
+};
+
+/// Software x265 speed/quality presets (`-preset`).
+inline constexpr Choice kX265Presets[] = {
+    {"ultrafast", "Ultrafast"},
+    {"superfast", "Superfast"},
+    {"veryfast", "Very Fast"},
+    {"faster", "Faster"},
+    {"fast", "Fast"},
+    {"medium", "Medium  (Default)"},
+    {"slow", "Slow"},
+    {"slower", "Slower"},
+    {"veryslow", "Very Slow"},
+    {"placebo", "Placebo"},
+};
+
+/// Software x265 tuning (`-tune`).
+inline constexpr Choice kX265Tunes[] = {
+    {"", "Default (None)"},
+    {"grain", "Grain"},
+    {"animation", "Animation"},
+    {"psnr", "PSNR"},
+    {"ssim", "SSIM"},
+    {"fastdecode", "Fast Decode"},
+    {"zerolatency", "Zero Latency"},
+};
+
+/// Software x265 rate control modes.
+inline constexpr Choice kX265Rcs[] = {
+    {"crf", "CRF  (Constant Quality)"},
+    {"cqp", "CQP  (Constant QP)"},
+    {"vbr", "VBR  (Target Bitrate)"},
+};
+
+/// Software x265 adaptive quantization mode (`aq-mode`).
+inline constexpr Choice kX265AqModes[] = {
+    {"", "Auto (Default)"},
+    {"0", "0  (Off)"},
+    {"1", "1  (Variance)"},
+    {"2", "2  (Auto-variance)"},
+    {"3", "3  (Dark-scene bias)"},
+    {"4", "4  (Auto-variance + edge)"},
+};
+
+/// Software x265 B-frame count (`-bf`).
+inline constexpr Choice kX265BFrames[] = {
+    {"", "Auto (4)"},
+    {"0", "0  (Off)"},
+    {"2", "2"},
+    {"4", "4"},
+    {"6", "6"},
+    {"8", "8"},
+};
+
 /// Colour themes of the window itself.
 inline constexpr Choice kThemes[] = {{"dark", "Dark"}, {"light", "Light"}};
 
@@ -162,9 +390,78 @@ struct GuiSettings {
 
     // ---- encoding -----------------------------------------------------------------------
     std::string codec = "auto";     ///< kCodecs
+    std::string encoderGpu;         ///< kGpuIndices (--encoder-gpu; empty = Auto discrete GPU)
     int crf = 18;                   ///< Quality (-crf / -cq), 0..51, lower is better.
     bool audio = true;              ///< Copy the clip's audio into the video.
     bool sphericalMetadata = true;  ///< Tag equirect video as 360 (when osvtool supports it).
+
+    // ---- NVENC structured tuning (defaults match FfmpegPipe.cpp built-ins) ----------------
+    std::string nvencPreset = "p7";           ///< kNvencPresets
+    std::string nvencTune = "hq";             ///< kNvencTunes
+    std::string nvencRc = "vbr";              ///< kNvencRcs
+    int nvencBitrateMbps = 0;                 ///< -b:v <N>M (0 = uncapped CQ / -b:v 0, 1..500; VBR)
+    int nvencMaxrateMbps = 0;                 ///< -maxrate <N>M (0 = uncapped, 1..500; VBR / capped CQ)
+    int nvencBufsizeMbps = 0;                 ///< -bufsize <N>M (0 = auto, 1..500; VBR / capped CQ)
+    std::string nvencMultipass = "fullres";   ///< kNvencMultipasses
+    std::string nvencSplitEncode;             ///< kNvencSplitEncodeModes (-split_encode_mode)
+    int nvencLookahead = 32;                  ///< -rc-lookahead (0..32)
+    bool nvencSpatialAq = true;               ///< -spatial-aq (0/1)
+    int nvencAqStrength = 8;                  ///< -aq-strength (1..15)
+    bool nvencTemporalAq = false;             ///< -temporal-aq (0/1)
+    std::string nvencBFrames = "2";           ///< kNvencBFrames (-bf)
+    std::string nvencBRefMode;                ///< kNvencBRefModes (-b_ref_mode)
+    int nvencGop = 100;                       ///< -g (0 = auto, 1..300)
+    std::string nvencGpu;                     ///< kNvencGpus (-gpu)
+    std::string nvencExtra;                   ///< Extra OPENOSV_NVENC_EXTRA flags appended last.
+
+    // ---- AMF structured tuning (defaults match FfmpegPipe.cpp built-ins) ------------------
+    std::string amfAdapter;                   ///< Windows OPENOSV_AMF_ADAPTER (kAmfAdapters)
+    std::string amfQuality;                   ///< kAmfQualities (-quality)
+    std::string amfUsage;                     ///< kAmfUsages (-usage)
+    std::string amfRc = "cqp";                ///< kAmfRcs (-rc)
+    int amfBitrateMbps = 0;                   ///< -b:v <N>M (0 = auto, 1..500; HQVBR/VBR Peak)
+    int amfMaxrateMbps = 0;                   ///< -maxrate <N>M (0 = auto, 1..500; QVBR/HQVBR/VBR Peak)
+    int amfBufsizeMbps = 0;                   ///< -bufsize <N>M (0 = auto, 1..500; QVBR/HQVBR/VBR Peak)
+    std::string amfVbaq;                      ///< kTriState (-vbaq)
+    std::string amfPreanalysis;               ///< kTriState (-preanalysis)
+    int amfPaLookahead = 0;                   ///< -pa_lookahead_buffer_depth (0 = auto, 1..41)
+    std::string amfHighMotionBoost;           ///< kTriState (-high_motion_quality_boost_enable)
+    std::string amfPreencode;                 ///< kTriState (-preencode)
+    int amfGop = 0;                           ///< -g (0 = auto, 1..300)
+    std::string amfBFrames;                   ///< kAmfBFrames (-bf)
+    std::string amfExtra;                     ///< Extra OPENOSV_AMF_EXTRA flags appended last.
+
+    // ---- Intel QSV structured tuning (defaults match FfmpegPipe.cpp built-ins) ------------
+    std::string qsvPreset = "slow";           ///< kQsvPresets (-preset)
+    std::string qsvRc = "icq";                ///< kQsvRcs (icq/cqp/vbr)
+    int qsvBitrateMbps = 0;                   ///< -b:v <N>M (0 = auto, 1..500; VBR)
+    int qsvMaxrateMbps = 0;                   ///< -maxrate <N>M (0 = auto, 1..500; VBR)
+    int qsvBufsizeMbps = 0;                   ///< -bufsize <N>M (0 = auto, 1..500; VBR)
+    std::string qsvExtbrc;                    ///< kTriState (-extbrc 1|0)
+    int qsvLookahead = 0;                     ///< -look_ahead_depth (0 = off, 1..100; requires extbrc=1)
+    std::string qsvMbbrc;                     ///< kTriState (-mbbrc 1|0)
+    std::string qsvRdo;                       ///< kTriState (-rdo 1|0)
+    std::string qsvLowPower;                  ///< kTriState (-low_power 1|0)
+    int qsvGop = 0;                           ///< -g (0 = auto, 1..300)
+    std::string qsvBFrames;                   ///< kQsvBFrames (-bf)
+    int qsvAsyncDepth = 0;                    ///< -async_depth (0 = auto/4, 1..16)
+    std::string qsvExtra;                     ///< Extra OPENOSV_QSV_EXTRA flags appended last.
+
+    // ---- Software x265 structured tuning (defaults match FfmpegPipe.cpp built-ins) --------
+    std::string x265Preset = "medium";        ///< kX265Presets (-preset)
+    std::string x265Tune;                     ///< kX265Tunes (-tune)
+    std::string x265Rc = "crf";               ///< kX265Rcs (crf/cqp/vbr)
+    int x265BitrateMbps = 0;                  ///< -b:v <N>M (0 = auto, 1..500; VBR)
+    int x265MaxrateMbps = 0;                  ///< -maxrate <N>M (0 = auto, 1..500; VBV cap)
+    int x265BufsizeMbps = 0;                  ///< -bufsize <N>M (0 = auto, 1..500; VBV cap)
+    std::string x265AqMode;                   ///< kX265AqModes (aq-mode)
+    double x265AqStrength = 1.0;              ///< aq-strength (0.0..3.0; 1.0 = default)
+    std::string x265Sao;                      ///< kTriState (sao=1|0)
+    std::string x265StrongIntra;              ///< kTriState (strong-intra-smoothing=1|0)
+    int x265Gop = 0;                          ///< -g (0 = auto, 1..300)
+    std::string x265BFrames;                  ///< kX265BFrames (-bf)
+    std::string x265Params;                   ///< Extra colon-separated -x265-params merged with HDR VUI.
+    std::string x265Extra;                    ///< Extra OPENOSV_X265_EXTRA flags appended last.
 
     // ---- destination ------------------------------------------------------------------------
     std::string outputFolder;  ///< UTF-8; empty = next to each clip.
@@ -173,14 +470,18 @@ struct GuiSettings {
     bool skipExisting = false;  ///< Leave clips whose output already exists.
 
     // ---- tools --------------------------------------------------------------------------------
-    std::string ffmpegPath;  ///< UTF-8; empty = found on PATH.
-    std::string extraArgs;   ///< Appended to every command, verbatim.
+    std::string device = "auto";   ///< kDevices (--device)
+    std::string gpu;               ///< kGpuIndices (--gpu; empty = Auto discrete GPU)
+    std::string hwAccel = "auto";  ///< kHwAccels (--hw)
+    std::string ffmpegPath;        ///< UTF-8; empty = found on PATH.
+    std::string extraArgs;         ///< Appended to every command, verbatim.
 
     // ---- the window ---------------------------------------------------------------------------
     std::string theme = "dark";  ///< kThemes
     bool showLog = false;        ///< Log pane open.
     bool batchPreview = false;   ///< Preview shows the whole-folder form.
     bool advancedOpen = false;   ///< The Advanced section is expanded.
+    bool encoderTuningOpen = true;  ///< Codec-specific NVENC/AMF tuning drawer is expanded.
     WindowState window;
 
     // ---- remembered facts ----------------------------------------------------------------------

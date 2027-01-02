@@ -23,6 +23,7 @@
 #include "osv/meta/CalibrationSelector.h"
 #include "osv/meta/FormatDetector.h"
 #include "osv/meta/MetadataTrack.h"
+#include "osv/render/MeshWarp.h"
 #include "osv/render/ParallaxWarp.h"
 #include "osv/render/SeamAnalysis.h"
 #include "osv/video/DualStreamReader.h"
@@ -314,6 +315,43 @@ TEST_CASE("seam search finds small disparities and does not hurt alignment", "[r
     REQUIRE(after.ok());
     INFO("NCC before " << before.value() << " after " << after.value());
     REQUIRE(after.value() >= before.value() - 0.02);
+}
+
+TEST_CASE("a narrower band is an exact crop of the band the seam search rendered", "[render][seam][sample]") {
+    OSV_REQUIRE_SAMPLE();
+    auto l = load();
+    REQUIRE(l.ok());
+    ThreadPool pool;
+    geom::BlendParams blend;
+    auto rig = buildRig(l.value(), std::nullopt);
+    REQUIRE(rig.ok());
+
+    render::LensBands searched;
+    auto profile =
+        render::searchSeam(rig.value(), l.value().pair, blend, render::SeamSearchParams{}, pool, nullptr, &searched);
+    REQUIRE(profile.ok());
+    REQUIRE(searched.w > 0);
+
+    const render::BandParams band = render::MeshWarpParams{}.parallax.band;
+    auto direct = render::renderLensBands(rig.value(), l.value().pair, blend, band, false, nullptr, pool);
+    REQUIRE(direct.ok());
+    const render::LensBands cropped = render::cropLensBands(searched, band);
+    REQUIRE(cropped.w == direct.value().w);
+    REQUIRE(cropped.h == direct.value().h);
+    REQUIRE(cropped.rowOffset == direct.value().rowOffset);
+    REQUIRE(cropped.mapH == direct.value().mapH);
+    for (std::size_t lens = 0; lens < 2; ++lens) {
+        REQUIRE(cropped.luma[lens] == direct.value().luma[lens]);
+        REQUIRE(cropped.alpha[lens] == direct.value().alpha[lens]);
+    }
+
+    // Another map, or rows the source does not hold: empty, never a guess.
+    render::BandParams other = band;
+    other.equirectW = band.equirectW * 2u;
+    REQUIRE(render::cropLensBands(searched, other).w == 0);
+    other = band;
+    other.bandHalfDeg = 40.0;
+    REQUIRE(render::cropLensBands(searched, other).w == 0);
 }
 
 TEST_CASE("gain estimate is sane on the sample clip", "[render][seam][sample]") {

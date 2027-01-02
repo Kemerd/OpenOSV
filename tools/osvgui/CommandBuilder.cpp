@@ -348,11 +348,28 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
         flag(s.flare ? "--flare" : "--no-flare");
     }
 
+    // ---- backend / hardware decode --------------------------------------------------------
+    if (s.device != "auto") {
+        option("--device", s.device);
+    }
+    if (!s.gpu.empty() && s.device != "cpu") {
+        option("--gpu", s.gpu);
+    }
+    if (s.hwAccel != "auto") {
+        option("--hw", s.hwAccel);
+    }
+
     // ---- encoding (video outputs only) ------------------------------------------------------
     if (outputIsVideo(s)) {
         const std::string codec = effectiveCodec(s, caps);
         if (!codec.empty()) {
             option("--codec", codec);
+        }
+        const bool isHwEncoder = codec.find("amf") != std::string::npos ||
+                                 codec.find("nvenc") != std::string::npos ||
+                                 codec.find("qsv") != std::string::npos;
+        if (isHwEncoder && !s.encoderGpu.empty()) {
+            option("--encoder-gpu", s.encoderGpu);
         }
         option("--crf", std::to_string(s.crf));
         if (!s.audio) {
@@ -380,6 +397,294 @@ std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const Tool
 
 std::vector<std::string> buildRenderArgs(const GuiSettings& settings, const ToolCaps& caps, const fs::path& clip) {
     return buildRenderArgs(settings, caps, pathToUtf8(clip), pathToUtf8(outputPathFor(settings, clip)));
+}
+
+EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps) {
+    EnvOverrides env;
+    if (!outputIsVideo(settings)) {
+        return env;
+    }
+    const auto appendFlag = [](std::string& dst, std::string_view flag, std::string_view value) {
+        if (!dst.empty()) {
+            dst.push_back(' ');
+        }
+        dst.append(flag);
+        if (!value.empty()) {
+            dst.push_back(' ');
+            dst.append(value);
+        }
+    };
+    const std::string codec = effectiveCodec(settings, caps);
+    if (codec.find("nvenc") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
+        std::string extra;
+        // Built-in FfmpegPipe.cpp NVENC defaults:
+        // -preset p7 -rc vbr -cq <crf> -b:v 0 -profile:v main10 -tune hq
+        // -multipass fullres -rc-lookahead 32 -spatial-aq 1 -aq-strength 8 -g 100 -bf 2
+        if (settings.nvencPreset != "p7") {
+            appendFlag(extra, "-preset", settings.nvencPreset);
+        }
+        const std::string tune = (ec.probedNvenc && !ec.nvencTuneUhq && settings.nvencTune == "uhq")
+                                     ? std::string("hq")
+                                     : settings.nvencTune;
+        if (tune != "hq") {
+            appendFlag(extra, "-tune", tune);
+        }
+        if (settings.nvencRc != "vbr") {
+            appendFlag(extra, "-rc", settings.nvencRc);
+            if (settings.nvencRc == "constqp") {
+                appendFlag(extra, "-qp", std::to_string(settings.crf));
+            }
+        } else {
+            if (settings.nvencBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.nvencBitrateMbps) + "M");
+            }
+            if (settings.nvencMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.nvencMaxrateMbps) + "M");
+            }
+            if (settings.nvencBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.nvencBufsizeMbps) + "M");
+            }
+        }
+        if (settings.nvencMultipass != "fullres") {
+            appendFlag(extra, "-multipass", settings.nvencMultipass);
+        }
+        if (!settings.nvencSplitEncode.empty() && (!ec.probedNvenc || ec.nvencSplitEncode)) {
+            appendFlag(extra, "-split_encode_mode", settings.nvencSplitEncode);
+        }
+        if (settings.nvencLookahead != 32) {
+            appendFlag(extra, "-rc-lookahead", std::to_string(settings.nvencLookahead));
+        }
+        if (!settings.nvencSpatialAq) {
+            appendFlag(extra, "-spatial-aq", "0");
+        } else if (settings.nvencAqStrength != 8) {
+            appendFlag(extra, "-aq-strength", std::to_string(settings.nvencAqStrength));
+        }
+        if (settings.nvencTemporalAq && (!ec.probedNvenc || ec.nvencTemporalAq)) {
+            appendFlag(extra, "-temporal-aq", "1");
+        }
+        if (ec.probedNvenc && !ec.nvencBFrames) {
+            appendFlag(extra, "-bf", "0");
+        } else {
+            // NVIDIA NVENC HEVC UHQ requires 4 B-frames (driver rejects 0..3).
+            const std::string effectiveBf = (tune == "uhq") ? std::string("4") : settings.nvencBFrames;
+            if (effectiveBf != "2") {
+                appendFlag(extra, "-bf", effectiveBf);
+            }
+            if (!settings.nvencBRefMode.empty()) {
+                appendFlag(extra, "-b_ref_mode", settings.nvencBRefMode);
+            }
+        }
+        if (settings.nvencGop > 0 && settings.nvencGop != 100) {
+            appendFlag(extra, "-g", std::to_string(settings.nvencGop));
+        }
+        if (settings.encoderGpu.empty() && !settings.nvencGpu.empty()) {
+            appendFlag(extra, "-gpu", settings.nvencGpu);
+        }
+        if (!settings.nvencExtra.empty()) {
+            appendFlag(extra, settings.nvencExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_NVENC_EXTRA", std::move(extra));
+        }
+    } else if (codec.find("amf") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
+        if (settings.encoderGpu.empty() && !settings.amfAdapter.empty()) {
+            env.emplace_back("OPENOSV_AMF_ADAPTER", settings.amfAdapter);
+        }
+        std::string extra;
+        // Built-in FfmpegPipe.cpp AMF defaults: -rc cqp -qp_i <crf> -qp_p <crf>
+        if (!settings.amfQuality.empty()) {
+            appendFlag(extra, "-quality", settings.amfQuality);
+        }
+        if (!settings.amfUsage.empty() && !(ec.probedAmf && !ec.amfUsageHq && settings.amfUsage == "high_quality")) {
+            appendFlag(extra, "-usage", settings.amfUsage);
+        }
+        std::string effectiveRc = settings.amfRc;
+        if (ec.probedAmf && ((effectiveRc == "qvbr" && !ec.amfQvbr) || (effectiveRc == "hqvbr" && !ec.amfHqvbr))) {
+            effectiveRc = "vbr_peak";
+        }
+        if (effectiveRc != "cqp") {
+            appendFlag(extra, "-rc", effectiveRc);
+            if (effectiveRc == "qvbr") {
+                appendFlag(extra, "-qvbr_quality_level", std::to_string(settings.crf));
+            }
+            if ((effectiveRc == "hqvbr" || effectiveRc == "vbr_peak") && settings.amfBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.amfBitrateMbps) + "M");
+            }
+            if (settings.amfMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.amfMaxrateMbps) + "M");
+            }
+            if (settings.amfBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.amfBufsizeMbps) + "M");
+            }
+            if (!settings.amfVbaq.empty()) {
+                appendFlag(extra, "-vbaq", settings.amfVbaq);
+            }
+            if (!settings.amfHighMotionBoost.empty()) {
+                appendFlag(extra, "-high_motion_quality_boost_enable", settings.amfHighMotionBoost);
+            }
+            if (!settings.amfPreencode.empty()) {
+                appendFlag(extra, "-preencode", settings.amfPreencode);
+            }
+        }
+        if (!settings.amfPreanalysis.empty() && (!ec.probedAmf || ec.amfPreanalysis)) {
+            appendFlag(extra, "-preanalysis", settings.amfPreanalysis);
+            if (settings.amfPreanalysis == "true" && settings.amfPaLookahead > 0) {
+                appendFlag(extra, "-pa_lookahead_buffer_depth", std::to_string(settings.amfPaLookahead));
+            }
+        }
+        if (settings.amfGop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.amfGop));
+        }
+        if (!settings.amfBFrames.empty() && (!ec.probedAmf || ec.amfBFrames)) {
+            appendFlag(extra, "-bf", settings.amfBFrames);
+        }
+        if (!settings.amfExtra.empty()) {
+            appendFlag(extra, settings.amfExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_AMF_EXTRA", std::move(extra));
+        }
+    } else if (codec.find("qsv") != std::string::npos) {
+        const EncoderCaps& ec = caps.encoder;
+        std::string extra;
+        // Built-in FfmpegPipe.cpp QSV defaults: -preset slow -profile:v main10 -global_quality <crf>
+        if (settings.qsvPreset != "slow") {
+            appendFlag(extra, "-preset", settings.qsvPreset);
+        }
+        if (settings.qsvRc == "cqp") {
+            appendFlag(extra, "-q", std::to_string(std::clamp(settings.crf, 0, 51)));
+        } else if (settings.qsvRc == "vbr") {
+            if (settings.qsvBitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.qsvBitrateMbps) + "M");
+            } else {
+                appendFlag(extra, "-b:v", "150M");
+            }
+            if (settings.qsvMaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.qsvMaxrateMbps) + "M");
+            }
+            if (settings.qsvBufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.qsvBufsizeMbps) + "M");
+            }
+        }
+        if (!settings.qsvExtbrc.empty()) {
+            appendFlag(extra, "-extbrc", settings.qsvExtbrc == "true" ? "1" : "0");
+            if (settings.qsvExtbrc == "true" && settings.qsvLookahead > 0 &&
+                (!ec.probedQsv || ec.qsvExtbrcLookahead)) {
+                appendFlag(extra, "-look_ahead_depth", std::to_string(settings.qsvLookahead));
+            }
+        }
+        if (!settings.qsvMbbrc.empty()) {
+            appendFlag(extra, "-mbbrc", settings.qsvMbbrc == "true" ? "1" : "0");
+        }
+        if (!settings.qsvRdo.empty()) {
+            appendFlag(extra, "-rdo", settings.qsvRdo == "true" ? "1" : "0");
+        }
+        if (!settings.qsvLowPower.empty() &&
+            !(ec.probedQsv && !ec.qsvLowPower && settings.qsvLowPower == "true")) {
+            appendFlag(extra, "-low_power", settings.qsvLowPower == "true" ? "1" : "0");
+        }
+        if (settings.qsvGop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.qsvGop));
+        }
+        if (!settings.qsvBFrames.empty() && (!ec.probedQsv || ec.qsvBFrames || settings.qsvBFrames == "0")) {
+            appendFlag(extra, "-bf", settings.qsvBFrames);
+        }
+        if (settings.qsvAsyncDepth > 0) {
+            appendFlag(extra, "-async_depth", std::to_string(settings.qsvAsyncDepth));
+        }
+        if (!settings.qsvExtra.empty()) {
+            appendFlag(extra, settings.qsvExtra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_QSV_EXTRA", std::move(extra));
+        }
+    } else if (codec == "libx265") {
+        std::string extra;
+        // Built-in FfmpegPipe.cpp libx265 defaults: -crf <crf> -preset medium -x265-params profile=main10[:HDR]
+        if (settings.x265Preset != "medium") {
+            appendFlag(extra, "-preset", settings.x265Preset);
+        }
+        if (!settings.x265Tune.empty()) {
+            appendFlag(extra, "-tune", settings.x265Tune);
+        }
+        if (settings.x265Rc == "cqp") {
+            appendFlag(extra, "-qp", std::to_string(std::clamp(settings.crf, 0, 51)));
+        } else if (settings.x265Rc == "vbr") {
+            if (settings.x265BitrateMbps > 0) {
+                appendFlag(extra, "-b:v", std::to_string(settings.x265BitrateMbps) + "M");
+            } else {
+                appendFlag(extra, "-b:v", "150M");
+            }
+        }
+        if (settings.x265Rc != "cqp") {
+            if (settings.x265MaxrateMbps > 0) {
+                appendFlag(extra, "-maxrate", std::to_string(settings.x265MaxrateMbps) + "M");
+            }
+            if (settings.x265BufsizeMbps > 0) {
+                appendFlag(extra, "-bufsize", std::to_string(settings.x265BufsizeMbps) + "M");
+            }
+        }
+        if (settings.x265Gop > 0) {
+            appendFlag(extra, "-g", std::to_string(settings.x265Gop));
+        }
+        if (!settings.x265BFrames.empty()) {
+            appendFlag(extra, "-bf", settings.x265BFrames);
+        }
+        std::string x265Params;
+        const auto appendX265Param = [&](std::string_view kv) {
+            if (kv.empty()) {
+                return;
+            }
+            if (!x265Params.empty()) {
+                x265Params.push_back(':');
+            }
+            x265Params.append(kv);
+        };
+        if (!settings.x265AqMode.empty()) {
+            appendX265Param("aq-mode=" + settings.x265AqMode);
+        }
+        if (std::fabs(settings.x265AqStrength - 1.0) > 0.005) {
+            appendX265Param("aq-strength=" + formatNumber(settings.x265AqStrength));
+        }
+        if (!settings.x265Sao.empty()) {
+            appendX265Param(settings.x265Sao == "true" ? "sao=1" : "sao=0");
+        }
+        if (!settings.x265StrongIntra.empty()) {
+            appendX265Param(settings.x265StrongIntra == "true" ? "strong-intra-smoothing=1"
+                                                               : "strong-intra-smoothing=0");
+        }
+        if (!settings.x265Params.empty()) {
+            appendX265Param(settings.x265Params);
+        }
+        if (!x265Params.empty()) {
+            appendFlag(extra, "-x265-params", x265Params);
+        }
+        if (!settings.x265Extra.empty()) {
+            appendFlag(extra, settings.x265Extra, {});
+        }
+        if (!extra.empty()) {
+            env.emplace_back("OPENOSV_X265_EXTRA", std::move(extra));
+        }
+    }
+    return env;
+}
+
+std::string formatCommandWithEnv(const EnvOverrides& env, const std::vector<std::string>& argv, ShellStyle style) {
+    const std::string cmd = joinCommandLine(argv, style);
+    if (env.empty()) {
+        return cmd;
+    }
+    std::string prefix;
+    for (const auto& [key, val] : env) {
+        if (style == ShellStyle::Windows) {
+            prefix += "set \"" + key + "=" + val + "\" & ";
+        } else {
+            prefix += key + "=" + quotePosixArg(val) + " ";
+        }
+    }
+    return prefix + cmd;
 }
 
 // ===========================================================================
@@ -461,7 +766,7 @@ std::string batchCommandLine(const GuiSettings& settings, const ToolCaps& caps, 
     const std::vector<std::string> args =
         buildRenderArgs(settings, caps, std::string(kClipSentinel), std::string(kOutSentinel));
     argv.insert(argv.end(), args.begin(), args.end());
-    std::string command = joinCommandLine(argv, style);
+    std::string command = formatCommandWithEnv(buildRenderEnv(settings, caps), argv, style);
 
     if (style == ShellStyle::Windows) {
         // cmd.exe: %~nf is the clip's name, %~dpf its drive and folder
@@ -568,6 +873,12 @@ std::vector<std::string> testEncodeArgs(const std::string& codec, int crf) {
         a.push_back(quality);
         a.emplace_back("-qp_p");
         a.push_back(quality);
+    } else if (codec.find("qsv") != std::string::npos) {
+        // Intel QSV uses -global_quality (ICQ) rather than -crf.
+        for (const char* v : {"-preset", "slow", "-profile:v", "main10", "-global_quality"}) {
+            a.emplace_back(v);
+        }
+        a.push_back(std::to_string(std::clamp(crf, 1, 51)));
     } else if (codec == "libx265") {
         a.emplace_back("-crf");
         a.push_back(quality);

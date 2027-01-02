@@ -427,7 +427,7 @@ TEST_CASE("gui: probe helpers", "[gui]") {
     REQUIRE(valueOf(amfTest, "-rc") == "cqp");
     REQUIRE(valueOf(amfTest, "-qp_i") == "19");
     REQUIRE(valueOf(amfTest, "-qp_p") == "19");
-    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-crf") == "20");
+    REQUIRE(valueOf(testEncodeArgs("hevc_qsv", 20), "-global_quality") == "20");
 }
 
 // ===========================================================================

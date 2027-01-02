@@ -94,6 +94,52 @@ void closeHandle(HANDLE& h) noexcept {
     h = nullptr;
 }
 
+/// Build a sorted, double-NUL-terminated UTF-16 Windows environment block
+/// merging `overrides` over the current process environment (case-insensitive
+/// keys; empty value removes the key).
+[[nodiscard]] std::vector<wchar_t> buildWindowsEnvBlock(const EnvList& overrides) {
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    if (LPWCH raw = ::GetEnvironmentStringsW()) {
+        const wchar_t* cur = raw;
+        while (*cur != L'\0') {
+            const std::wstring item(cur);
+            cur += item.size() + 1;
+            const std::size_t eq = item.find(L'=', item.empty() ? 0 : 1);
+            if (eq != std::wstring::npos) {
+                entries.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+            }
+        }
+        ::FreeEnvironmentStringsW(raw);
+    }
+    for (const auto& [k, v] : overrides) {
+        if (k.empty()) {
+            continue;
+        }
+        const std::wstring wk = widen(k);
+        const std::wstring wv = widen(v);
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [&wk](const auto& kv) { return ::_wcsicmp(kv.first.c_str(), wk.c_str()) == 0; }),
+                      entries.end());
+        if (!wv.empty()) {
+            entries.emplace_back(wk, wv);
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return ::_wcsicmp(a.first.c_str(), b.first.c_str()) < 0; });
+    std::vector<wchar_t> block;
+    for (const auto& [wk, wv] : entries) {
+        block.insert(block.end(), wk.begin(), wk.end());
+        block.push_back(L'=');
+        block.insert(block.end(), wv.begin(), wv.end());
+        block.push_back(L'\0');
+    }
+    if (block.empty()) {
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 }  // namespace
 
 struct ChildProcess::Impl {
@@ -124,7 +170,8 @@ ChildProcess::~ChildProcess() {
     closeHandle(m->job);
 }
 
-bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error) noexcept {
+bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error,
+                         const EnvList& envOverrides) noexcept {
     const auto fail = [error](const std::string& why) {
         if (error) {
             *error = why;
@@ -205,9 +252,14 @@ bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& ar
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
         mutableLine.push_back(L'\0');
+        std::vector<wchar_t> envBlock;
+        if (!envOverrides.empty()) {
+            envBlock = buildWindowsEnvBlock(envOverrides);
+        }
         const std::wstring exeW = exe.wstring();
-        const BOOL created = ::CreateProcessW(exeW.c_str(), mutableLine.data(), nullptr, nullptr, TRUE, flags, nullptr,
-                                              nullptr, &si.StartupInfo, &pi);
+        const BOOL created = ::CreateProcessW(exeW.c_str(), mutableLine.data(), nullptr, nullptr, TRUE, flags,
+                                              envBlock.empty() ? nullptr : envBlock.data(), nullptr, &si.StartupInfo,
+                                              &pi);
         const DWORD createError = created ? 0 : ::GetLastError();
         if (haveAttr) {
             ::DeleteProcThreadAttributeList(attrList);
@@ -330,7 +382,8 @@ ChildProcess::~ChildProcess() {
     }
 }
 
-bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error) noexcept {
+bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error,
+                         const EnvList& envOverrides) noexcept {
     const auto fail = [error](const std::string& why) {
         if (error) {
             *error = why;
@@ -392,8 +445,37 @@ bool ChildProcess::start(const fs::path& exe, const std::vector<std::string>& ar
         (void)::posix_spawnattr_setflags(
             &attr, static_cast<short>(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK));
 
+        std::vector<std::string> envStorage;
+        std::vector<char*> envp;
+        char** spawnEnv = environ;
+        if (!envOverrides.empty()) {
+            if (environ) {
+                for (char** p = environ; *p; ++p) {
+                    const std::string entry(*p);
+                    const std::size_t eq = entry.find('=');
+                    const std::string key = eq == std::string::npos ? entry : entry.substr(0, eq);
+                    const bool replaced = std::any_of(envOverrides.begin(), envOverrides.end(),
+                                                      [&key](const auto& kv) { return kv.first == key; });
+                    if (!replaced) {
+                        envStorage.push_back(entry);
+                    }
+                }
+            }
+            for (const auto& [k, v] : envOverrides) {
+                if (!k.empty() && !v.empty()) {
+                    envStorage.push_back(k + "=" + v);
+                }
+            }
+            envp.reserve(envStorage.size() + 1);
+            for (std::string& e : envStorage) {
+                envp.push_back(e.data());
+            }
+            envp.push_back(nullptr);
+            spawnEnv = envp.data();
+        }
+
         pid_t pid = -1;
-        const int rc = ::posix_spawn(&pid, storage[0].c_str(), &actions, &attr, argv.data(), environ);
+        const int rc = ::posix_spawn(&pid, storage[0].c_str(), &actions, &attr, argv.data(), spawnEnv);
         ::posix_spawnattr_destroy(&attr);
         ::posix_spawn_file_actions_destroy(&actions);
         ::close(fds[1]);  // the child's copy is its stdout / stderr now
@@ -502,7 +584,8 @@ ProcessRunner::~ProcessRunner() {
     }
 }
 
-bool ProcessRunner::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error) {
+bool ProcessRunner::start(const fs::path& exe, const std::vector<std::string>& args, std::string* error,
+                          const EnvList& envOverrides) {
     if (m_busy.load(std::memory_order_acquire)) {
         if (error) {
             *error = "a render is already running";
@@ -510,7 +593,7 @@ bool ProcessRunner::start(const fs::path& exe, const std::vector<std::string>& a
         return false;
     }
     auto child = std::make_unique<ChildProcess>();
-    if (!child->start(exe, args, error)) {
+    if (!child->start(exe, args, error, envOverrides)) {
         return false;
     }
     {

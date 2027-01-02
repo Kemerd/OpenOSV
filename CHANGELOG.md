@@ -6,6 +6,66 @@ All notable changes to OpenOSV are documented here. The format follows
 
 ## [Unreleased]
 
+## [Remix 0.6.5.2] - 2027-01-01
+
+The clip's sound, one click from OpenOSV Source in DaVinci Resolve. This version has not been tried on an AMD card yet.
+
+### Added
+
+* **Save Audio in DaVinci Resolve.** A button in OpenOSV Source saves the clip's sound beside the clip, ready for an audio track. The default is an `.m4a`: the camera's own recording, copied unchanged and in sync. A 32-bit `.wav` is the other choice. `osvtool extract --audio` writes `.m4a` too.
+
+### Changed
+
+* Reading a clip's sound no longer reads its video as well. Saving a `.wav` from a 17 GB clip took 10 seconds instead of 33.
+
+## [Remix 0.6.5.1] - 2026-12-31
+
+A playback fix for NVIDIA cards. This version has not been tried on an AMD card yet.
+
+### Fixed
+
+* **Playback in DaVinci Resolve no longer stays slow after switching between clips** (NVIDIA). A clip opened while the graphics card was full dropped to decoding on the processor and never left it. It now returns to the GPU decoder once there is memory, and clips you are not looking at give their video memory back when another one needs it. The same applies in VEGAS Pro.
+
+## [Remix 0.6.5] - 2026-12-31
+
+**OpenOSV Remix.** Everything this fork has changed since OpenOSV 0.6.5: native AMD rendering, faster exports, viewer controls in DaVinci Resolve, and encoder tuning in OpenOSV Studio.
+
+### Added
+
+* **AMD HIP renderer and analyses.** The stitch, reframe, DIS optical flow, seam bands and sun ghost removal run natively on AMD Radeon GPUs (`--device hip`), over the same `osv_kernel.h` as every other backend. The automatic order is now CUDA, HIP, OpenCL, CPU. The presets compile for 17 RDNA 1-4 GPUs; it was developed on an RX 6700S, where an 8K export went from 0.74 fps with 0.6.5 to 9.1. See `docs/AMD_BUILD.md`.
+* **One build for AMD and NVIDIA.** The `openosv-remix` preset builds CUDA, HIP and OpenCL into `osvtool`, OpenOSV Studio and `OpenOSV.ofx.bundle`. `amdhip64_6.dll` is delay-loaded, so it starts on PCs without AMD's runtime. `openosv-cuda`, `windows-msvc-hip-release` and `scripts/build_amd.ps1` build the halves.
+* **Viewer controls in DaVinci Resolve.** OpenOSV 360 Reframe and OpenOSV Source (Reframed view) draw the Premiere effect's on-screen camera: drag to pan and tilt, side arcs to roll, corner grips to zoom, `Shift` / `Ctrl` / `Alt` shortcuts, one undo step per drag. VEGAS Pro is unchanged.
+* **OpenOSV Source renders straight into CUDA images** when the OpenFX host supplies them, and **OpenOSV 360 Reframe renders in OpenCL** (buffers and images), the pipeline Resolve uses on AMD.
+* **GPU selection:** `--gpu`, `--encoder-gpu`, `--device <backend>:<gpu>`, and `OSV_CUDA_DEVICE`, `OSV_HIP_DEVICE`, `OPENOSV_D3D11_ADAPTER` and `OPENOSV_AMF_ADAPTER`. `--hw` now applies to the default engine too.
+* **Encoder tuning.** `OPENOSV_NVENC_EXTRA`, `OPENOSV_AMF_EXTRA`, `OPENOSV_QSV_EXTRA` and `OPENOSV_X265_EXTRA` add FFmpeg flags to an encode. OpenOSV Studio has a tuning drawer for each encoder, tries the card's 10-bit features and hides what it can't do, and has a hint on every setting. See `docs/OSVTOOL.md` and `docs/STUDIO.md`.
+* **OpenOSV Studio** also chooses the render device, compute GPU, encoder GPU and hardware decoder.
+* **`osvtool selfcheck` needs no clip to test the GPUs:** it compares every GPU renderer, and its optical flow, with the CPU on a synthetic frame.
+* The bundled LUTs are copied to `bin/luts` when `osvtool` is built.
+* **A DaVinci Resolve download for Windows,** with OpenOSV Studio and `osvtool`. `scripts/package_release.ps1 -ResolveOnly` makes it without the Adobe SDKs or VEGAS Pro.
+
+### Changed
+
+* **Direct NVENC.** With CUDA and `hevc_nvenc` on one GPU, frames are encoded from video memory in-process, with no read-back and no `ffmpeg.exe` pipe for the video. 8K exports on an RTX 4070 Ti ran 3.2-3.3 times as fast as 0.6.5 at default settings, and 4-9 times with its encoder settings, start-up aside. `OPENOSV_DIRECT_NVENC=0` goes back to the pipe.
+* **10-bit frames are packed on the GPU** (`p010le`) by CUDA and HIP before they go to FFmpeg, in place of 16-bit RGB. `OPENOSV_P010=0` goes back.
+* **The next bucket is measured while this one renders,** so every 8th frame no longer stalls: on CUDA with NVDEC, and on HIP with hardware decoding (about 93 to 75 and 97 to 81 ms per frame on two 8K clips on an RX 6700S, for 0.35-0.5 GB more RAM). Other combinations gained nothing and decode one frame ahead. Output is bit-identical.
+* **OpenOSV Source frames its view straight from the fisheyes on AMD, Intel and the CPU** in Resolve and VEGAS, as it already did with CUDA, instead of stitching the whole sphere first.
+* **NVENC's lookahead is fitted to the free video memory,** so 8K renders no longer spill into shared memory. In a test on an RTX 4070 Ti, 8K with Tune UHQ went from 4.8 to 13.9 fps. `OPENOSV_NVENC_NO_VRAM_CAP=1` switches it off.
+* **360 tagging and fast start take one rewrite of the file,** not two, and show progress.
+* **The discrete GPU is the default** for rendering, D3D11VA decoding and AMF encoding on machines with more than one.
+* The shared kernel computes each pixel's direction once, and sun ghost detection is about twice as fast.
+
+### Fixed
+
+* **`--device cuda` and `--device hip` stop with an error** when they can't run, instead of rendering on another GPU.
+* **A render never changes encoder or encoder GPU by itself.** An encoder the PC doesn't have, or an `--encoder-gpu` / `OPENOSV_AMF_ADAPTER` that doesn't exist or is another make of GPU, stops the render with an error that names it.
+* Audio in directly encoded 50 and 60 fps clips no longer stops after a fraction of a second.
+* Tune UHQ always gets the 4 B-frames NVENC demands, and a lookahead of 1, which it refuses, is never sent.
+* 10-bit AMF encoding, and AMF on laptops where the integrated GPU is adapter 0.
+* The filter's OpenCL kernels build with NVIDIA's OpenCL 3.0 compiler.
+* `osvtool render` says why it stops when CUDA can no longer write NVENC surfaces, and `build_amd.ps1` fails when `selfcheck` does.
+* `osv_tests` starts on PCs without AMD's HIP runtime.
+* `scripts/vsdev.cmd` keeps your `VCPKG_ROOT`; Visual Studio's own vcpkg no longer replaces it.
+
 ## [0.6.5] - 2026-11-18
 
 The dark stripe along the seam on `.LRF` proxies, a steadier stabilisation, a frame cache that stops growing when VRAM runs short, and the OpenCL renderer on AMD and Intel cards.

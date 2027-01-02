@@ -236,7 +236,7 @@ TEST_CASE("ffmpeg pipe arguments: the audio input is seeked to the first rendere
         CHECK(indexOf(args, "-shortest") == args.size());
     }
 
-    SECTION("the fallback encoder gets the same seek") {
+    SECTION("another encoder gets the same seek") {
         opt.audioStartSeconds = 12.5;
         const std::vector<std::string> args = io::buildFfmpegArgs(opt, "hevc_nvenc", out);
         const std::size_t ss = indexOf(args, "-ss");
@@ -286,7 +286,6 @@ TEST_CASE("ffmpeg pipe produces a tagged HEVC file", "[io][ffmpeg-exe]") {
     opt.fps = 30.0;
     opt.transfer = io::PipeTransfer::PQ;
     opt.codec = "libx265";  // deterministic availability on most builds
-    opt.fallbackCodec = "hevc_nvenc";
     const auto out = osvtest::tempDir() / "pipe_test.mp4";
     auto writer = io::FfmpegPipeWriter::open(opt, out);
     if (!writer.ok()) {
@@ -305,4 +304,67 @@ TEST_CASE("ffmpeg pipe produces a tagged HEVC file", "[io][ffmpeg-exe]") {
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const std::string needle = std::string("nclx") + '\x00' + '\x09' + '\x00' + '\x10' + '\x00' + '\x09';
     REQUIRE(bytes.find(needle) != std::string::npos);
+}
+
+TEST_CASE("ffmpeg pipe stops when the encoder is missing instead of using another", "[io][ffmpeg-exe]") {
+    const auto exe = io::FfmpegPipeWriter::resolveExecutable({});
+    if (!std::filesystem::exists(exe) && exe.string() == "ffmpeg") {
+        SKIP("ffmpeg.exe not found on PATH / OSV_FFMPEG_EXE");
+    }
+    io::FfmpegPipeOptions opt;
+    opt.width = 320;
+    opt.height = 180;
+    opt.fps = 30.0;
+    opt.codec = "no_such_encoder";
+    const auto out = osvtest::tempDir() / "pipe_no_encoder.mp4";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+
+    // ffmpeg looks at its encoder once it has input, so the failure may come
+    // from open(), a write or close() - but it must come, and name the encoder.
+    std::string message;
+    auto writer = io::FfmpegPipeWriter::open(opt, out);
+    if (!writer.ok()) {
+        message = writer.error().message;
+    } else {
+        CHECK(writer.value().commandLine().find("libx265") == std::string::npos);
+        const auto img = makeGradient(320, 180);
+        for (int i = 0; i < 3 && writer.value().writeFrame(img).ok(); ++i) {
+        }
+        const Status closed = writer.value().close();
+        REQUIRE_FALSE(closed.ok());
+        message = closed.error().message;
+    }
+    INFO(message);
+    CHECK(message.find("no_such_encoder") != std::string::npos);
+    CHECK((!std::filesystem::exists(out, ec) || std::filesystem::file_size(out, ec) == 0));
+}
+
+TEST_CASE("ffmpeg pipe refuses an encoder GPU that is not there", "[io][ffmpegpipe]") {
+    // Checked before ffmpeg starts, so none is needed here.
+    io::FfmpegPipeOptions opt;
+    opt.width = 320;
+    opt.height = 180;
+    opt.fps = 30.0;
+    opt.codec = "hevc_amf";
+    const auto out = osvtest::tempDir() / "pipe_no_gpu.mp4";
+
+    for (const char* word : {"banana", "-1", "1x"}) {
+        opt.encoderGpu = word;
+        const auto writer = io::FfmpegPipeWriter::open(opt, out);
+        REQUIRE_FALSE(writer.ok());
+        CHECK(writer.error().code == ErrorCode::InvalidArgument);
+        CHECK(writer.error().message.find(word) != std::string::npos);
+    }
+#if defined(_WIN32)
+    for (const char* codec : {"hevc_amf", "hevc_qsv"}) {
+        opt.codec = codec;
+        opt.encoderGpu = "99";
+        const auto writer = io::FfmpegPipeWriter::open(opt, out);
+        REQUIRE_FALSE(writer.ok());
+        INFO(writer.error().message);
+        CHECK(writer.error().code == ErrorCode::InvalidArgument);
+        CHECK(writer.error().message.find("no GPU 99") != std::string::npos);
+    }
+#endif
 }

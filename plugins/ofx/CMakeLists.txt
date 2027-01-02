@@ -80,12 +80,16 @@ set(_osv_ofx_sources
   OfxGpuPipeline.cpp  # [WP-V-GPU] pools, upload, pack kernels, banded readback
   OfxGpuPipeline.h
   OfxHostImage.h
+  OfxInteract.cpp
+  OfxInteract.h
   OfxRender.cpp
   OfxRender.h
   OfxReframe.cpp
   OfxReframe.h
   OfxCuda.cpp
   OfxCuda.h
+  OfxOpenCl.cpp
+  OfxOpenCl.h
   OfxKernelAbi.h
   OfxSource.cpp
   OfxSource.h
@@ -96,6 +100,7 @@ set(_osv_ofx_sources
   # ---- the camera, exactly the Premiere effect's ----
   "${_osv_ofx_reframe}/ReframeCpu.cpp"
   "${_osv_ofx_reframe}/ReframeEasing.cpp"
+  "${_osv_ofx_reframe}/ReframeUi.cpp"
   # The direct path's parameter builder (camera + the engine's stitch block
   # -> one reframe-mode block): the generator's GPU view is traced straight
   # from the fisheyes with it (OfxGpuView.cpp).  Host code only, no SDK.
@@ -109,6 +114,10 @@ set(_osv_ofx_sources
   "${_osv_ofx_importer}/FlareStage.cpp"
   "${_osv_ofx_importer}/ProtectorGuard.cpp"
   "${_osv_ofx_importer}/ImporterAudio.cpp"
+  "${_osv_ofx_importer}/AudioExport.cpp"
+  # Save Audio's .wav writer alone: linking osv_io would bring libpng, libtiff
+  # and OpenEXR into the bundle.
+  "${CMAKE_SOURCE_DIR}/src/osv/io/WavWriter.cpp"
   "${_osv_ofx_importer}/ImporterGpuFrame.cpp"
   # The Engine.h answers for a build with no direct-path ENGINE - which this
   # module is on every platform: the OsvEngine_* ABI serves Open 360 Reframe
@@ -126,10 +135,15 @@ if(WIN32)
     "${_osv_ofx_common}/PluginLog.cpp"
     "${_osv_ofx_common}/DelayLoad.cpp"
     OpenOSV.rc)
+  if(OSV_ENABLE_HIP)
+    # Safe no-op delay-load failure hook for clang++ -x hip's static fatbin
+    # registration when amdhip64_6.dll is absent (NVIDIA-only Windows PCs).
+    list(APPEND _osv_ofx_sources "${CMAKE_SOURCE_DIR}/tools/osvtool/HipDelayLoad.cpp")
+  endif()
 else()
   list(APPEND _osv_ofx_sources
     "${_osv_ofx_common}/PluginLogPosix.cpp"
-    # The Choose .OSV File panel (NSOpenPanel).
+    # The Choose .OSV File and Save Audio panels.
     OfxFileDialogMac.mm)
 endif()
 
@@ -195,7 +209,7 @@ target_link_libraries(OpenOSV PRIVATE
   osv_ffmpeg            # the clip engine decodes its own audio track
 )
 if(WIN32)
-  target_link_libraries(OpenOSV PRIVATE comdlg32)  # the Choose .OSV File dialog
+  target_link_libraries(OpenOSV PRIVATE comdlg32 ole32)  # the Choose .OSV File and Save Audio dialogs
 endif()
 
 if(_osv_ofx_fatbin_cpp)
@@ -205,6 +219,10 @@ if(WIN32 AND OSV_ENABLE_CUDA)
   # The clip engine's GPU frame path drives NVDEC through the driver API; the
   # filter launches its kernel through it.
   target_link_libraries(OpenOSV PRIVATE CUDA::cuda_driver)
+endif()
+if(OSV_ENABLE_OPENCL)
+  target_link_libraries(OpenOSV PRIVATE OpenCL::OpenCL)
+  target_compile_definitions(OpenOSV PRIVATE OSV_OFX_HAVE_OPENCL=1)
 endif()
 # The importer's 16u / 8u pack kernel, when a Premiere build made it.
 if(TARGET osv_importer_pack)
@@ -254,6 +272,9 @@ if(WIN32)
   set(_osv_ofx_delayload fmt.dll spdlog.dll)
   if(OSV_ENABLE_CUDA)
     list(APPEND _osv_ofx_delayload nvcuda.dll)
+  endif()
+  if(OSV_ENABLE_HIP)
+    list(APPEND _osv_ofx_delayload amdhip64_6.dll)
   endif()
   if(OSV_ENABLE_OPENCL)
     list(APPEND _osv_ofx_delayload OpenCL.dll)

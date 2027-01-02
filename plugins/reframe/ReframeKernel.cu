@@ -77,6 +77,13 @@
 /// identical to the CPU path's floatToHalf(), which is what makes the 16f
 /// parity test meaningful.
 __device__ __forceinline__ unsigned short osvFloatToHalfDevice(float value) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+    // Hardware IEEE 754 round-to-nearest-even conversion: single instruction,
+    // zero extra headers, bit-identical to the integer software path below.
+    unsigned short out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(value));
+    return out;
+#else
     OsvFloatBits pun;
     pun.f = value;
     const unsigned int bits = pun.u;
@@ -118,6 +125,7 @@ __device__ __forceinline__ unsigned short osvFloatToHalfDevice(float value) {
         half += 1u;
     }
     return (unsigned short)(sign | half);
+#endif
 }
 
 /// Store one straight-RGBA float quadruple as the BGRA texel at column `x`
@@ -151,10 +159,10 @@ __device__ __forceinline__ void osvStoreBgraDevice(unsigned char* row, int x, in
 //  are well under the 4 KB parameter limit (OsvReframeParams is 80 bytes,
 //  OsvRgbaSource 20).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void osvReframeEquirectKernel(OsvReframeParams params, OsvRgbaSource source,
-                                                    const unsigned char* __restrict__ sourcePixels,
-                                                    unsigned char* __restrict__ dstBase, int dstRowBytes,
-                                                    int dstIsHalf) {
+extern "C" __global__ __launch_bounds__(256) void osvReframeEquirectKernel(
+    OSV_GRID_CONST const OsvReframeParams params, OSV_GRID_CONST const OsvRgbaSource source,
+    const unsigned char* __restrict__ sourcePixels, unsigned char* __restrict__ dstBase, int dstRowBytes,
+    int dstIsHalf) {
     const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
     /* Grids are rounded up to whole blocks; the tail threads do nothing. */
@@ -194,14 +202,11 @@ extern "C" __global__ void osvReframeEquirectKernel(OsvReframeParams params, Osv
 //  every architecture in the fatbin supports (OsvRenderParams is asserted
 //  <= 4 KB by the library tests; the planes add 112 bytes).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void osvReframeDirectKernel(OSV_GRID_CONST const OsvRenderParams params,
-                                                  OSV_GRID_CONST const OsvDirectPlanes planes,
-                                                  const float* __restrict__ seam, const float* __restrict__ warp,
-                                                  const float* __restrict__ blendSeam,
-                                                  const float* __restrict__ photo,
-                                                  const float* __restrict__ seamLow,
-                                                  unsigned char* __restrict__ dstBase, int dstRowBytes,
-                                                  int dstIsHalf) {
+extern "C" __global__ __launch_bounds__(256) void osvReframeDirectKernel(
+    OSV_GRID_CONST const OsvRenderParams params, OSV_GRID_CONST const OsvDirectPlanes planes,
+    const float* __restrict__ seam, const float* __restrict__ warp, const float* __restrict__ blendSeam,
+    const float* __restrict__ photo, const float* __restrict__ seamLow, unsigned char* __restrict__ dstBase,
+    int dstRowBytes, int dstIsHalf) {
     const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
     /* Grids are rounded up to whole blocks; the tail threads do nothing. */

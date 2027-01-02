@@ -38,6 +38,10 @@ convention is wrong, add a test with the evidence, do not just flip a sign.
 * `ctest --preset all` must pass locally before a pull request.
 * Tests tagged `[sample]` need the sample clip (`OSV_SAMPLE_FILE`); they SKIP
   when it is absent, so please state in the PR whether you ran them.
+* A new test or tool that links the renderers must start on a PC without AMD's
+  or NVIDIA's runtime: see "Choosing a backend" in `docs/ARCHITECTURE.md`.
+* A change meant only to be faster must leave the picture bit-identical. Compare
+  the decoded video of both builds (`docs/BUILDING.md`, "Test it").
 * Golden data under `tests/golden` is produced by the independent Python
   scripts in `scripts/`; regenerate with the script, never by hand and never
   from `osvtool` output.

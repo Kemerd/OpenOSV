@@ -25,7 +25,7 @@ HostContext* g_instance = nullptr;
 #if defined(__APPLE__)
 constexpr const char* kBackendNames[3] = {"metal", "opencl", "cpu"};
 #else
-constexpr const char* kBackendNames[3] = {"cuda", "opencl", "cpu"};
+constexpr const char* kBackendNames[4] = {"cuda", "hip", "opencl", "cpu"};
 #endif
 
 std::string lowerCopy(std::string_view s) {
@@ -96,15 +96,19 @@ const char* HostContext::preferenceName(RenderDevicePreference pref) noexcept {
     // "render on the GPU" (the Source Settings popup names it accordingly).
     case RenderDevicePreference::Cuda: return "metal";
 #else
+    // Never silently rewrite an explicit CUDA request to HIP: on hybrid
+    // laptops (e.g. NVIDIA dGPU + AMD 780M iGPU) that would initialise an
+    // unintended HIP context instead of failing fast.
     case RenderDevicePreference::Cuda: return "cuda";
 #endif
     case RenderDevicePreference::OpenCl: return "opencl";
+    case RenderDevicePreference::Hip: return "hip";
     }
     return "auto";
 }
 
 int HostContext::slotFor(std::string_view name) noexcept {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kBackendSlotCount; ++i) {
         if (name == kBackendNames[i]) {
             return i;
         }

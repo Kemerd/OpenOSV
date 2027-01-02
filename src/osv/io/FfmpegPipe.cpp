@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <dxgi.h>
 #include <windows.h>
 #else
 // POSIX: the child is started with posix_spawnp and fed through a pipe.
@@ -249,21 +251,265 @@ constexpr double kMaxAudioSeekUs = 9.0e18;
     return std::format("{}.{:06}", us / 1000000, us % 1000000);
 }
 
-}  // namespace
+/// Read an environment variable as UTF-8, or empty string when unset.
+[[nodiscard]] std::string readEnvUtf8(const char* name) {
+    if (!name || !*name) {
+        return {};
+    }
+#if defined(_WIN32)
+    const std::wstring wname = widen(name);
+    if (const wchar_t* val = _wgetenv(wname.c_str()); val && *val) {
+        return narrow(val);
+    }
+#else
+    if (const char* val = std::getenv(name); val && *val) {
+        return std::string(val);
+    }
+#endif
+    return {};
+}
 
-/// Build the ffmpeg argument vector for the given codec (see the header).
-std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::string& codec,
-                                         const std::filesystem::path& out) {
+/// Split an optional space-separated flag string (e.g. OPENOSV_NVENC_EXTRA)
+/// into individual argv tokens, honouring simple single/double quotes.
+void appendSplitArgs(const std::string& raw, std::vector<std::string>& out) {
+    std::string cur;
+    bool inToken = false;
+    char quote = '\0';
+    for (const char ch : raw) {
+        if (quote != '\0') {
+            if (ch == quote) {
+                quote = '\0';
+            } else {
+                cur.push_back(ch);
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+            inToken = true;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (inToken) {
+                out.push_back(std::move(cur));
+                cur.clear();
+                inToken = false;
+            }
+            continue;
+        }
+        cur.push_back(ch);
+        inToken = true;
+    }
+    if (inToken) {
+        out.push_back(std::move(cur));
+    }
+}
+
+/// Trim ASCII whitespace from both ends of a string.
+[[nodiscard]] std::string trimAscii(const std::string& s) {
+    const std::size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const std::size_t last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+/// Parse an adapter/GPU index string (e.g. "0", "1", or "" / "auto").
+/// Returns nullopt if empty, "auto", or invalid; when non-empty and invalid,
+/// `*invalid` is set to true so open() can refuse it.
+[[nodiscard]] std::optional<int> parseAmfAdapter(const std::string& raw, bool* invalid = nullptr) {
+    if (invalid) {
+        *invalid = false;
+    }
+    const std::string trimmed = trimAscii(raw);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    std::string lower = trimmed;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "auto") {
+        return std::nullopt;
+    }
+    if (trimmed.size() > 6 || !std::all_of(trimmed.begin(), trimmed.end(),
+                                           [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+        if (invalid) {
+            *invalid = true;
+        }
+        return std::nullopt;
+    }
+    try {
+        const int idx = std::stoi(trimmed);
+        if (idx >= 0) {
+            return idx;
+        }
+    } catch (...) {
+    }
+    if (invalid) {
+        *invalid = true;
+    }
+    return std::nullopt;
+}
+
+#if defined(_WIN32)
+/// One graphics adapter as DXGI numbers it - the numbering ffmpeg's d3d11va
+/// device, and so --encoder-gpu for AMF and QSV, uses.
+struct DxgiAdapter {
+    int index = 0;
+    unsigned vendor = 0;
+    SIZE_T vram = 0;
+    bool software = false;
+    std::string name;
+};
+constexpr unsigned kVendorAmd = 0x1002u;
+constexpr unsigned kVendorIntel = 0x8086u;
+
+/// Every DXGI adapter (via dynamically loaded dxgi.dll); empty when DXGI
+/// cannot be asked.
+[[nodiscard]] std::vector<DxgiAdapter> listDxgiAdapters() {
+    std::vector<DxgiAdapter> out;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+    if (!dxgi) {
+        return out;
+    }
+    auto createFactory = reinterpret_cast<CreateFactoryFn>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (!createFactory || FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        ::FreeLibrary(dxgi);
+        return out;
+    }
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            out.push_back({static_cast<int>(i), desc.VendorId, desc.DedicatedVideoMemory,
+                           (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, narrow(desc.Description)});
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    ::FreeLibrary(dxgi);
+    return out;
+}
+
+/// The index of the AMD adapter with the largest DedicatedVideoMemory when
+/// multiple adapters exist so hybrid laptops (e.g. iGPU adapter 0 + discrete
+/// RX 6700S adapter 1) automatically encode on the discrete Radeon GPU
+/// instead of the iGPU.
+struct AmfAutoAdapter {
+    int index = -1;
+    std::string name;
+};
+
+[[nodiscard]] std::optional<AmfAutoAdapter> detectBestAmdAdapter() {
+    int hwAdapterCount = 0;
+    const std::vector<DxgiAdapter> adapters = listDxgiAdapters();
+    const DxgiAdapter* best = nullptr;
+    for (const DxgiAdapter& a : adapters) {
+        if (a.software) {
+            continue;
+        }
+        ++hwAdapterCount;
+        if (a.vendor == kVendorAmd && (best == nullptr || a.vram > best->vram)) {
+            best = &a;
+        }
+    }
+    // Only inject -init_hw_device automatically when the best AMD adapter is
+    // not already adapter 0 (single-GPU AMD machines already use adapter 0).
+    if (best != nullptr && best->index > 0 && hwAdapterCount > 1) {
+        return AmfAutoAdapter{best->index, best->name};
+    }
+    return std::nullopt;
+}
+
+/// Why `codec` (AMF or QSV) cannot run on adapter `index`, or empty when it
+/// can.  ffmpeg does not complain about an adapter that does not exist: it
+/// quietly encodes on the default one, so this has to be asked first.
+[[nodiscard]] std::string adapterProblem(const std::string& codec, int index) {
+    const std::vector<DxgiAdapter> adapters = listDxgiAdapters();
+    if (adapters.empty()) {
+        return {};  // DXGI gave no answer: nothing to judge by
+    }
+    const bool amf = codec.find("amf") != std::string::npos;
+    const DxgiAdapter* chosen = nullptr;
+    std::string known;
+    for (const DxgiAdapter& a : adapters) {
+        if (a.software) {
+            continue;
+        }
+        known += (known.empty() ? "" : ", ") + std::to_string(a.index) + " = " + a.name;
+        if (a.index == index) {
+            chosen = &a;
+        }
+    }
+    const std::string list = known.empty() ? std::string(" (this computer has none)") : " (GPUs here: " + known + ")";
+    if (chosen == nullptr) {
+        return "there is no GPU " + std::to_string(index) + " on this computer" + list;
+    }
+    if (chosen->vendor != (amf ? kVendorAmd : kVendorIntel)) {
+        return "GPU " + std::to_string(index) + " (" + chosen->name + ") cannot run " + codec + ", which needs an " +
+               (amf ? "AMD" : "Intel") + " GPU" + list;
+    }
+    return {};
+}
+#endif
+
+std::vector<std::string> buildFfmpegArgsImpl(const FfmpegPipeOptions& o, const std::string& codec,
+                                             const std::filesystem::path& out) {
+    const bool isNvenc = codec.find("nvenc") != std::string::npos;
+    const bool isAmf = codec.find("amf") != std::string::npos;
+    const bool isQsv = codec.find("qsv") != std::string::npos;
+
     std::vector<std::string> a;
     a.push_back("-hide_banner");
     a.push_back("-loglevel");
     a.push_back("error");
     a.push_back("-y");
+#if defined(_WIN32)
+    // Optional Windows DXGI / D3D11 adapter selector for AMF / QSV on hybrid laptops:
+    // explicit --encoder-gpu wins, then OPENOSV_AMF_ADAPTER, then automatic selection
+    // of the highest-VRAM AMD adapter when it is not adapter 0 (e.g. iGPU=0, RX 6700S=1).
+    if (isAmf || isQsv) {
+        std::optional<int> adapter = parseAmfAdapter(o.encoderGpu);
+        if (isAmf && !adapter.has_value()) {
+            adapter = parseAmfAdapter(readEnvUtf8("OPENOSV_AMF_ADAPTER"));
+        }
+        if (isAmf && !adapter.has_value()) {
+            if (const auto best = detectBestAmdAdapter(); best.has_value()) {
+                adapter = best->index;
+            }
+        }
+        if (adapter.has_value()) {
+            a.push_back("-init_hw_device");
+            a.push_back("d3d11va=dx11:" + std::to_string(*adapter));
+            if (isAmf) {
+                a.push_back("-init_hw_device");
+                a.push_back("amf=amf@dx11");
+                a.push_back("-filter_hw_device");
+                a.push_back("amf");
+            } else {
+                a.push_back("-init_hw_device");
+                a.push_back("qsv=qsv@dx11");
+                a.push_back("-filter_hw_device");
+                a.push_back("qsv");
+            }
+        }
+    }
+#else
+    (void)isQsv;
+#endif
     // Input 0: raw frames on stdin.
+    const std::string inputFmt = o.inputPixFmt.empty() ? std::string("rgb48le") : o.inputPixFmt;
+    const bool isP010Input = (inputFmt == "p010le");
     a.push_back("-f");
     a.push_back("rawvideo");
     a.push_back("-pix_fmt");
-    a.push_back("rgb48le");
+    a.push_back(inputFmt);
     a.push_back("-s");
     a.push_back(std::to_string(o.width) + "x" + std::to_string(o.height));
     a.push_back("-r");
@@ -304,11 +550,13 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
     a.push_back("-c:v");
     a.push_back(codec);
     a.push_back("-pix_fmt");
-    a.push_back(o.pixFmt);
+    // Hardware HEVC encoders (AMF / NVENC / QSV) ingest p010le natively with
+    // zero CPU swscale conversion; software libx265 expects yuv420p10le.
+    a.push_back((isP010Input && (isAmf || isNvenc || isQsv)) ? std::string("p010le") : o.pixFmt);
     // Quality knobs differ per encoder family.
-    if (codec.find("nvenc") != std::string::npos) {
+    if (isNvenc) {
         a.push_back("-preset");
-        a.push_back("p5");
+        a.push_back("p7");
         a.push_back("-rc");
         a.push_back("vbr");
         a.push_back("-cq");
@@ -317,29 +565,111 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
         a.push_back("0");
         a.push_back("-profile:v");
         a.push_back("main10");
-    } else if (codec.find("amf") != std::string::npos) {
+        a.push_back("-tune");
+        a.push_back("hq");
+        a.push_back("-multipass");
+        a.push_back("fullres");
+        a.push_back("-rc-lookahead");
+        a.push_back("32");
+        a.push_back("-spatial-aq");
+        a.push_back("1");
+        a.push_back("-aq-strength");
+        a.push_back("8");
+        // NVIDIA NVENC HEVC UHQ requires 4 B-frames (rejects -bf 0..3 with
+        // invalid param (8)).
+        bool nvencUhq = false;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_NVENC_EXTRA"); !envExtra.empty()) {
+            std::vector<std::string> envTokens;
+            appendSplitArgs(envExtra, envTokens);
+            for (std::size_t i = 0; i + 1 < envTokens.size(); ++i) {
+                if (envTokens[i] == "-tune" && envTokens[i + 1] == "uhq") {
+                    nvencUhq = true;
+                }
+            }
+        }
+        a.push_back("-g");
+        a.push_back("100");
+        a.push_back("-bf");
+        a.push_back(nvencUhq ? "4" : "2");
+        if (const auto gpuIdx = parseAmfAdapter(o.encoderGpu); gpuIdx.has_value()) {
+            a.push_back("-gpu");
+            a.push_back(std::to_string(*gpuIdx));
+        }
+    } else if (isAmf) {
         // AMD AMF encoders (hevc_amf, h264_amf, av1_amf) do not accept -crf and
         // silently fall back to a low default bitrate (~25 Mbps at 8K) unless
         // Constant QP rate control (-rc cqp) with explicit I/P quantizers is set.
-        const std::string qp = std::to_string(std::clamp(o.crf, 0, 51));
-        a.push_back("-rc");
-        a.push_back("cqp");
-        a.push_back("-qp_i");
-        a.push_back(qp);
-        a.push_back("-qp_p");
-        a.push_back(qp);
+        // If OPENOSV_AMF_EXTRA explicitly selects another rate control (-rc),
+        // let it own rate-control options without leaving conflicting -qp_i/-qp_p.
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_AMF_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const bool envSetsRc = std::find(envTokens.begin(), envTokens.end(), "-rc") != envTokens.end();
+        if (!envSetsRc) {
+            const std::string qp = std::to_string(std::clamp(o.crf, 0, 51));
+            a.push_back("-rc");
+            a.push_back("cqp");
+            a.push_back("-qp_i");
+            a.push_back(qp);
+            a.push_back("-qp_p");
+            a.push_back(qp);
+        }
+    } else if (isQsv) {
+        // Intel QSV HEVC uses -global_quality (ICQ) rather than -crf.
+        // If OPENOSV_QSV_EXTRA specifies its own rate control (-q, -b:v, or
+        // -global_quality) or -preset, let it own those without conflicts.
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_QSV_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const auto hasToken = [&](std::string_view flag) {
+            return std::find(envTokens.begin(), envTokens.end(), flag) != envTokens.end();
+        };
+        if (!hasToken("-preset")) {
+            a.push_back("-preset");
+            a.push_back("slow");
+        }
+        if (!hasToken("-profile:v") && !hasToken("-profile")) {
+            a.push_back("-profile:v");
+            a.push_back("main10");
+        }
+        if (!hasToken("-global_quality") && !hasToken("-q") && !hasToken("-q:v") && !hasToken("-b:v")) {
+            a.push_back("-global_quality");
+            a.push_back(std::to_string(std::clamp(o.crf, 1, 51)));
+        }
     } else if (codec == "libx265") {
-        a.push_back("-crf");
-        a.push_back(std::to_string(o.crf));
-        a.push_back("-preset");
-        a.push_back("medium");
-        a.push_back("-x265-params");
+        std::vector<std::string> envTokens;
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_X265_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, envTokens);
+        }
+        const auto hasToken = [&](std::string_view flag) {
+            return std::find(envTokens.begin(), envTokens.end(), flag) != envTokens.end();
+        };
+        if (!hasToken("-crf") && !hasToken("-qp") && !hasToken("-b:v")) {
+            a.push_back("-crf");
+            a.push_back(std::to_string(o.crf));
+        }
+        if (!hasToken("-preset")) {
+            a.push_back("-preset");
+            a.push_back("medium");
+        }
         std::string params = "profile=main10";
         if (o.transfer == PipeTransfer::HLG) {
             params += ":colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc";
         } else if (o.transfer == PipeTransfer::PQ) {
             params += ":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc";
         }
+        // Merge any user -x265-params from OPENOSV_X265_EXTRA so profile=main10
+        // and BT.2020/HLG/PQ VUI signalling are always preserved.
+        for (std::size_t i = 0; i + 1 < envTokens.size(); ++i) {
+            if (envTokens[i] == "-x265-params" && !envTokens[i + 1].empty()) {
+                params.push_back(':');
+                params.append(envTokens[i + 1]);
+                ++i;
+            }
+        }
+        a.push_back("-x265-params");
         a.push_back(params);
     } else {
         a.push_back("-crf");
@@ -348,12 +678,13 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
     // Colour signalling.  Some ffmpeg builds ignore -color_primaries /
     // -color_trc as plain output options, so the setparams filter stamps the
     // frames as well; both together give a correct VUI and colr box.
+    const std::string rangePrefix = isP010Input ? "range=tv:" : "";
     if (o.transfer == PipeTransfer::Rec709) {
         a.push_back("-vf");
-        a.push_back("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+        a.push_back("setparams=" + rangePrefix + "color_primaries=bt709:color_trc=bt709:colorspace=bt709");
     } else {
         a.push_back("-vf");
-        a.push_back(std::string("setparams=color_primaries=bt2020:color_trc=") +
+        a.push_back("setparams=" + rangePrefix + "color_primaries=bt2020:color_trc=" +
                     (o.transfer == PipeTransfer::HLG ? "arib-std-b67" : "smpte2084") + ":colorspace=bt2020nc");
     }
     if (o.transfer == PipeTransfer::Rec709) {
@@ -374,19 +705,68 @@ std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::
     a.push_back("-color_range");
     a.push_back("tv");
     a.push_back("-movflags");
-    a.push_back("+write_colr+faststart");
+    a.push_back(o.faststart ? "+write_colr+faststart" : "+write_colr");
     a.push_back("-tag:v");
     a.push_back("hvc1");
     for (const std::string& extra : o.extraArgs) {
         a.push_back(extra);
+    }
+    if (isNvenc) {
+        // Optional runtime override (e.g. "-multipass qres -rc-lookahead 16"):
+        // appended last before the output path so ffmpeg applies it over the
+        // defaults above without requiring a recompile.
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_NVENC_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+        // Apply caller-computed VRAM lookahead guard after OPENOSV_NVENC_EXTRA
+        // so pipe-fallback NVENC respects the same 8-12 GB VRAM cap as Direct NVENC.
+        if (o.nvencLookaheadCap.has_value() && *o.nvencLookaheadCap >= 0) {
+            a.push_back("-rc-lookahead");
+            a.push_back(std::to_string(*o.nvencLookaheadCap));
+        }
+    } else if (isAmf) {
+        // Optional runtime override for AMF (e.g. "-quality quality -vbaq true -g 60 -bf 0"):
+        // parsed cleanly into argv tokens with no shell/cmd.exe expansion.
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_AMF_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+    } else if (isQsv) {
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_QSV_EXTRA"); !envExtra.empty()) {
+            appendSplitArgs(envExtra, a);
+        }
+    } else if (codec == "libx265") {
+        if (const std::string envExtra = readEnvUtf8("OPENOSV_X265_EXTRA"); !envExtra.empty()) {
+            std::vector<std::string> envTokens;
+            appendSplitArgs(envExtra, envTokens);
+            // -x265-params pairs were already merged into the HDR -x265-params above.
+            for (std::size_t i = 0; i < envTokens.size(); ++i) {
+                if (envTokens[i] == "-x265-params") {
+                    if (i + 1 < envTokens.size()) {
+                        ++i;
+                    }
+                    continue;
+                }
+                a.push_back(envTokens[i]);
+            }
+        }
     }
     // Encode the output path as UTF-8 so non-ASCII filenames survive `widen()`.
     a.push_back(pathToUtf8(out));
     return a;
 }
 
+}  // namespace
+
+/// Build the ffmpeg argument vector for the given codec (see the header).
+std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& o, const std::string& codec,
+                                         const std::filesystem::path& out) {
+    return buildFfmpegArgsImpl(o, codec, out);
+}
+
 struct FfmpegPipeWriter::Impl {
     std::string commandLine;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
     std::uint64_t frames = 0;
     std::vector<std::uint8_t> rowBuffer;
     bool closed = false;
@@ -397,6 +777,15 @@ struct FfmpegPipeWriter::Impl {
     pid_t process = -1;   ///< The ffmpeg child, -1 when there is none.
     int stdinWrite = -1;  ///< Our end of its stdin pipe, -1 when closed.
 #endif
+
+    std::string codec;  ///< The encoder asked for, for the messages.
+
+    /// The end of a message about an ffmpeg that quit.  ffmpeg has printed the
+    /// real reason itself; this names the encoder and the usual way out.
+    [[nodiscard]] std::string encoderHint() const {
+        return " (encoder " + codec + "). If this computer cannot use that encoder, choose another one; "
+               "OpenOSV does not switch encoders by itself";
+    }
 
     /// True while the pipe into the child is open.
     [[nodiscard]] bool pipeOpen() const noexcept {
@@ -458,7 +847,8 @@ struct FfmpegPipeWriter::Impl {
         sa.bInheritHandle = TRUE;
         HANDLE readEnd = nullptr;
         HANDLE writeEnd = nullptr;
-        if (!CreatePipe(&readEnd, &writeEnd, &sa, 1 << 20)) {
+        // Larger pipe buffer (16 MiB) reduces write stalls on 8K rgb48le frames (~177 MiB/frame).
+        if (!CreatePipe(&readEnd, &writeEnd, &sa, 16u << 20)) {
             if (error) {
                 *error = "CreatePipe failed";
             }
@@ -499,7 +889,7 @@ struct FfmpegPipeWriter::Impl {
             CloseHandle(process);
             process = nullptr;
             if (error) {
-                *error = "ffmpeg exited early with code " + std::to_string(code);
+                *error = "ffmpeg exited early with code " + std::to_string(code) + encoderHint();
             }
             return false;
         }
@@ -573,7 +963,7 @@ struct FfmpegPipeWriter::Impl {
             stdinWrite = -1;
             process = -1;
             if (error) {
-                *error = "ffmpeg exited early with code " + std::to_string(exitCodeOf(status));
+                *error = "ffmpeg exited early with code " + std::to_string(exitCodeOf(status)) + encoderHint();
             }
             return false;
         }
@@ -585,7 +975,7 @@ struct FfmpegPipeWriter::Impl {
 #if defined(_WIN32)
         while (bytes > 0) {
             DWORD written = 0;
-            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, 1u << 20));
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, 4u << 20));
             if (!WriteFile(stdinWrite, data, chunk, &written, nullptr) || written == 0) {
                 return false;
             }
@@ -677,26 +1067,64 @@ Result<FfmpegPipeWriter> FfmpegPipeWriter::open(const FfmpegPipeOptions& options
     }
     // An audio start that is not a time (NaN, infinite, negative) must not
     // reach the command line: buildFfmpegArgs copies from the start instead,
-    // and this is the one place that says so (it builds twice on a fallback).
+    // and this is the one place that says so.
     if (!options.audioSource.empty() && audioSeekMicroseconds(options.audioStartSeconds) < 0) {
         log::warn("ffmpeg: audio start {} s is not a usable time; copying the audio from the start of the file",
                   options.audioStartSeconds);
     }
     const std::filesystem::path exe = resolveExecutable(options.ffmpegExe);
     FfmpegPipeWriter w;
+    w.m_impl->width = options.width;
+    w.m_impl->height = options.height;
+    w.m_impl->codec = options.codec;
     std::string error;
-    const auto args = buildFfmpegArgs(options, options.codec, out);
+    {
+        bool invalidEncoderGpu = false;
+        const auto parsedCliGpu = parseAmfAdapter(options.encoderGpu, &invalidEncoderGpu);
+        if (invalidEncoderGpu) {
+            return Error{ErrorCode::InvalidArgument, "encoder GPU '" + options.encoderGpu +
+                                                         "' is not a GPU number (use 0, 1, ... or auto)"};
+        }
+        if (parsedCliGpu.has_value()) {
+            if (options.codec.find("nvenc") != std::string::npos) {
+                log::info("ffmpeg: using explicit NVIDIA NVENC GPU {}", *parsedCliGpu);
+            }
+        }
+    }
+#if defined(_WIN32)
+    if (options.codec.find("amf") != std::string::npos || options.codec.find("qsv") != std::string::npos) {
+        const auto parsedCli = parseAmfAdapter(options.encoderGpu);
+        if (parsedCli.has_value()) {
+            if (const std::string why = adapterProblem(options.codec, *parsedCli); !why.empty()) {
+                return Error{ErrorCode::InvalidArgument, "encoder GPU: " + why};
+            }
+            log::info("ffmpeg: using explicit {} DXGI adapter {}", options.codec, *parsedCli);
+        } else if (options.codec.find("amf") != std::string::npos) {
+            const std::string rawAdapter = readEnvUtf8("OPENOSV_AMF_ADAPTER");
+            bool invalidAdapter = false;
+            const auto parsedAdapter = parseAmfAdapter(rawAdapter, &invalidAdapter);
+            if (invalidAdapter) {
+                return Error{ErrorCode::InvalidArgument,
+                             "OPENOSV_AMF_ADAPTER '" + rawAdapter + "' is not a GPU number (use 0, 1, ... or auto)"};
+            }
+            if (parsedAdapter.has_value()) {
+                if (const std::string why = adapterProblem(options.codec, *parsedAdapter); !why.empty()) {
+                    return Error{ErrorCode::InvalidArgument, "OPENOSV_AMF_ADAPTER: " + why};
+                }
+                log::info("ffmpeg: using OPENOSV_AMF_ADAPTER={}", *parsedAdapter);
+            } else if (const auto best = detectBestAmdAdapter(); best.has_value()) {
+                log::info("ffmpeg: auto-selecting discrete AMD AMF adapter {} ({})", best->index, best->name);
+            }
+        }
+    }
+#endif
+    // One attempt, with the encoder and GPU that were asked for.  Never another
+    // one: a render that quietly moved to a slower encoder or the wrong GPU
+    // could run for hours before anybody noticed, so it stops and says why.
+    const auto args = buildFfmpegArgsImpl(options, options.codec, out);
     if (w.m_impl->start(exe, args, 1500, &error)) {
         log::info("ffmpeg: {}", w.m_impl->commandLine);
         return w;
-    }
-    log::warn("ffmpeg with {} failed ({}), retrying with {}", options.codec, error, options.fallbackCodec);
-    if (!options.fallbackCodec.empty() && options.fallbackCodec != options.codec) {
-        const auto fallback = buildFfmpegArgs(options, options.fallbackCodec, out);
-        if (w.m_impl->start(exe, fallback, 1500, &error)) {
-            log::info("ffmpeg: {}", w.m_impl->commandLine);
-            return w;
-        }
     }
     return Error{ErrorCode::Io, "cannot start ffmpeg (" + pathToUtf8(exe) + "): " + error};
 }
@@ -709,26 +1137,83 @@ Status FfmpegPipeWriter::writeFrame(const render::ImageRGBAf& image) {
     if (!image.valid()) {
         return failStatus(ErrorCode::InvalidArgument, "writeFrame: invalid image");
     }
-    // Convert one row at a time to rgb48le (3 x uint16 little endian).
-    const std::size_t rowBytes = static_cast<std::size_t>(image.w) * 3 * 2;
-    impl.rowBuffer.resize(rowBytes);
-    for (std::uint32_t y = 0; y < image.h; ++y) {
-        const float* src = image.row(y);
-        std::uint8_t* dst = impl.rowBuffer.data();
-        for (std::uint32_t x = 0; x < image.w; ++x) {
-            for (int c = 0; c < 3; ++c) {
-                const float v = src[x * 4 + c];
-                std::uint32_t q = 0;
-                if (v > 0.0f) {
-                    q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+    // Convert in 64-row batches (~2.9 MiB at 8K) into rgb48le (3 x uint16 little endian)
+    // to cut WriteFile/write syscalls by 60x compared to one-row writes.
+    constexpr std::uint32_t kBatchRows = 64u;
+    const std::size_t rowBytes = static_cast<std::size_t>(image.w) * 3u * 2u;
+    const std::uint32_t batchCap = std::min<std::uint32_t>(kBatchRows, image.h);
+    impl.rowBuffer.resize(rowBytes * batchCap);
+    for (std::uint32_t y0 = 0; y0 < image.h; y0 += batchCap) {
+        const std::uint32_t rows = std::min<std::uint32_t>(batchCap, image.h - y0);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            const float* src = image.row(y0 + r);
+            std::uint8_t* dstRow = impl.rowBuffer.data() + static_cast<std::size_t>(r) * rowBytes;
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            auto* dst16 = reinterpret_cast<std::uint16_t*>(dstRow);
+            for (std::uint32_t x = 0; x < image.w; ++x) {
+                const float* p = src + static_cast<std::size_t>(x) * 4u;
+                std::uint16_t* o = dst16 + static_cast<std::size_t>(x) * 3u;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = p[c];
+                    std::uint32_t q = 0;
+                    if (v > 0.0f) {
+                        q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+                    }
+                    o[c] = static_cast<std::uint16_t>(q);
                 }
-                dst[(x * 3 + c) * 2] = static_cast<std::uint8_t>(q & 0xFF);
-                dst[(x * 3 + c) * 2 + 1] = static_cast<std::uint8_t>(q >> 8);
             }
+#else
+            for (std::uint32_t x = 0; x < image.w; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const float v = src[x * 4 + c];
+                    std::uint32_t q = 0;
+                    if (v > 0.0f) {
+                        q = v >= 1.0f ? 65535u : static_cast<std::uint32_t>(v * 65535.0f + 0.5f);
+                    }
+                    dstRow[(x * 3 + c) * 2] = static_cast<std::uint8_t>(q & 0xFF);
+                    dstRow[(x * 3 + c) * 2 + 1] = static_cast<std::uint8_t>(q >> 8);
+                }
+            }
+#endif
         }
-        if (!impl.writeAll(impl.rowBuffer.data(), rowBytes)) {
-            return failStatus(ErrorCode::Io, "ffmpeg pipe write failed (encoder exited?)");
+        if (!impl.writeAll(impl.rowBuffer.data(), rowBytes * rows)) {
+            return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
         }
+    }
+    ++impl.frames;
+    return okStatus();
+}
+
+Status FfmpegPipeWriter::writeFrameRgb48(const std::uint8_t* data, std::size_t bytes) {
+    Impl& impl = *m_impl;
+    if (!impl.pipeOpen()) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe is not open");
+    }
+    const std::size_t expected = static_cast<std::size_t>(impl.width) * static_cast<std::size_t>(impl.height) * 6u;
+    if (!data || bytes != expected) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameRgb48: buffer size mismatch");
+    }
+    if (!impl.writeAll(data, bytes)) {
+        return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
+    }
+    ++impl.frames;
+    return okStatus();
+}
+
+Status FfmpegPipeWriter::writeFrameP010(const std::uint8_t* data, std::size_t bytes) {
+    Impl& impl = *m_impl;
+    if (!impl.pipeOpen()) {
+        return failStatus(ErrorCode::Io, "ffmpeg pipe is not open");
+    }
+    if ((impl.width & 1u) != 0u || (impl.height & 1u) != 0u) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameP010: p010le requires even width and height");
+    }
+    const std::size_t expected = static_cast<std::size_t>(impl.width) * static_cast<std::size_t>(impl.height) * 3u;
+    if (!data || bytes != expected) {
+        return failStatus(ErrorCode::InvalidArgument, "writeFrameP010: buffer size mismatch");
+    }
+    if (!impl.writeAll(data, bytes)) {
+        return failStatus(ErrorCode::Io, "ffmpeg stopped taking frames (encoder " + impl.codec + ")");
     }
     ++impl.frames;
     return okStatus();
@@ -752,7 +1237,7 @@ Status FfmpegPipeWriter::close() {
         CloseHandle(impl.process);
         impl.process = nullptr;
         if (code != 0) {
-            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code));
+            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code) + impl.encoderHint());
         }
     }
 #else
@@ -771,7 +1256,7 @@ Status FfmpegPipeWriter::close() {
         impl.process = -1;
         const int code = r < 0 ? 0 : exitCodeOf(status);
         if (code != 0) {
-            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code));
+            return failStatus(ErrorCode::Io, "ffmpeg exited with code " + std::to_string(code) + impl.encoderHint());
         }
     }
 #endif

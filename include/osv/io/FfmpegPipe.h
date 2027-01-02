@@ -12,9 +12,11 @@
 #include "osv/core/Result.h"
 #include "osv/render/ImageRGBAf.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,8 +29,9 @@ struct FfmpegPipeOptions {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     double fps = 59.94;
-    std::string codec = "hevc_nvenc";      ///< First choice encoder.
-    std::string fallbackCodec = "libx265"; ///< Used when the first one fails to start.
+    std::string codec = "hevc_nvenc";      ///< The encoder.  Never replaced by another: the pipe fails instead.
+    std::string encoderGpu;                ///< Optional encoder GPU/adapter index ("0", "1", ...; empty/"auto" = automatic discrete GPU).
+    std::string inputPixFmt = "rgb48le";   ///< Raw stdin pixel format ("rgb48le" or "p010le").
     std::string pixFmt = "yuv420p10le";
     PipeTransfer transfer = PipeTransfer::PQ;
     int crf = 18;                          ///< Quality for software (-crf), nvenc (-cq), or amf (-rc cqp -qp_i/-qp_p).
@@ -53,7 +56,15 @@ struct FfmpegPipeOptions {
     /// 0 (FfmpegPipeWriter::open logs a warning).  Ignored without
     /// `audioSource`.
     double audioStartSeconds = 0.0;
+    /// Emit +faststart in -movflags (relocating 'moov' before 'mdat' inside
+    /// ffmpeg).  Callers that immediately run injectSphericalMetadata with
+    /// moveMoovToFront=true set this to false to avoid rewriting large MP4s twice.
+    bool faststart = true;
     std::vector<std::string> extraArgs;    ///< Appended verbatim before the output path.
+    /// Optional VRAM-aware cap for hevc_nvenc `-rc-lookahead` (appended after
+    /// `OPENOSV_NVENC_EXTRA` so piped NVENC respects the same VRAM guard as
+    /// DirectNvencWriter).  Ignored for non-NVENC codecs or when unset.
+    std::optional<int> nvencLookaheadCap;
 };
 
 /// The ffmpeg argument vector (WITHOUT the executable itself) that
@@ -61,12 +72,14 @@ struct FfmpegPipeOptions {
 ///
 /// Input 0 is the raw rgb48le frames on stdin; input 1, when
 /// `options.audioSource` is set, is that file, seeked to
-/// `options.audioStartSeconds` and its first audio stream copied.  Exposed
-/// so the exact command line can be checked without starting a process;
-/// open() uses nothing else.  Pure: no files, no environment, no logging.
+/// `options.audioStartSeconds` and its first audio stream copied.
+/// Optional codec-specific environment overrides (`OPENOSV_NVENC_EXTRA`,
+/// `OPENOSV_AMF_EXTRA`, `OPENOSV_QSV_EXTRA`, `OPENOSV_X265_EXTRA`, and
+/// Windows `OPENOSV_AMF_ADAPTER`) are parsed into verbatim argv tokens
+/// without shell expansion.
 ///
 /// @param options  The pipe's options (size, rate, codec knobs, audio).
-/// @param codec    The encoder to name after -c:v (options.codec or its fallback).
+/// @param codec    The encoder to name after -c:v (normally options.codec).
 /// @param out      The output file, passed through as the last argument.
 /// @return         Every argument in order, each one unquoted.
 [[nodiscard]] std::vector<std::string> buildFfmpegArgs(const FfmpegPipeOptions& options, const std::string& codec,
@@ -83,11 +96,21 @@ public:
     FfmpegPipeWriter& operator=(const FfmpegPipeWriter&) = delete;
 
     /// Start ffmpeg for `out`.  Fails with Io when the executable cannot be
-    /// started or exits immediately (the fallback codec is tried first).
+    /// started or exits immediately.  ffmpeg opens its encoder only once it has
+    /// frames, so an encoder this computer lacks usually shows up as a failed
+    /// writeFrame*() or close() within the first few frames instead.
     static Result<FfmpegPipeWriter> open(const FfmpegPipeOptions& options, const std::filesystem::path& out);
 
     /// Convert one frame to rgb48le and push it down the pipe.
     Status writeFrame(const render::ImageRGBAf& image);
+
+    /// Push a pre-packed rgb48le frame (`width * height * 6` bytes, 3 x uint16
+    /// little-endian per pixel) straight into the pipe with no CPU conversion.
+    Status writeFrameRgb48(const std::uint8_t* data, std::size_t bytes);
+
+    /// Push a pre-packed 10-bit 4:2:0 P010LE frame (`width * height * 3` bytes,
+    /// even width and height) straight into the pipe with no CPU conversion.
+    Status writeFrameP010(const std::uint8_t* data, std::size_t bytes);
 
     /// Close stdin, wait for ffmpeg and report a non-zero exit code as Io.
     Status close();

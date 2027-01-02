@@ -56,6 +56,7 @@
 #include "osv/meta/MetadataTrack.h"
 #include "osv/meta/Types.h"
 #include "osv/render/ImageRGBAf.h"
+#include "osv/render/Renderer.h"
 #include "osv/render/LensShading.h"  // [WP-VIGNETTE]
 #include "osv/render/MeshWarp.h"     // [WP-M] the one correction field
 #include "osv/render/ParallaxWarp.h"
@@ -66,6 +67,7 @@
 #include "osv/render/SceneLight.h"
 #include "osv/video/ClipTimeline.h"
 #include "osv/video/DualStreamReader.h"
+#include "osv/video/DecodeRetry.h"
 #include "osv/video/GpuClipDecoder.h"
 
 #include <array>
@@ -489,16 +491,72 @@ public:
     /// applyPrefsLocked() would be published to the direct-path engine as
     /// if the user had changed the clip, and would reset every analysis.
     ///
+    /// Turns the frame's stitch job into another OUTPUT before it is rendered.
+    using JobRetarget = std::function<Status(render::RenderJob&)>;
+
     /// The caller MUST hold lock() for the whole call and for its use of the
-    /// returned reference.
+    /// returned reference.  When `retarget` is non-empty, it rewrites the
+    /// built RenderJob's output fields (e.g. a direct-view virtual camera for
+    /// AMD HIP / OpenCL OpenFX Source) and bypasses the equirect frame cache.
     [[nodiscard]] Result<const render::ImageRGBAf*> renderFrame(std::uint32_t index, const OutputGeometry& geometry,
                                                                 bool draft,
                                                                 RenderPurpose purpose = RenderPurpose::Exact,
-                                                                int outputTransfer = -1);
+                                                                int outputTransfer = -1,
+                                                                const JobRetarget& retarget = {});
+
+    /// Render one frame directly into tightly-packed 16-bit little-endian RGB
+    /// (`width * height * 6` bytes, matching FfmpegPipeWriter's rgb48le layout)
+    /// when the active renderer supports GPU-side rgb48le packing (e.g. AMD HIP).
+    /// Returns `true` when `outRgb48` was written, or `false` when the active
+    /// renderer does not support rgb48le output (caller should use renderFrame()).
+    /// When `prefetchNextSample` is set, the next sequential frame's decode is
+    /// overlapped asynchronously with this frame's GPU stitch/readback.
+    ///
+    /// The caller MUST hold lock() for the whole call.
+    [[nodiscard]] Result<bool> renderFrameRgb48(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                RenderPurpose purpose, render::Rgb48Buffer& outRgb48,
+                                                int outputTransfer = -1,
+                                                std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
+
+    /// True when the active renderer for this clip supports GPU-side 10-bit
+    /// 4:2:0 P010LE packing (renderFrameP010).  Caller MUST hold lock().
+    [[nodiscard]] bool rendererSupportsP010();
+
+    /// Render one frame directly into tightly-packed 10-bit 4:2:0 P010LE
+    /// (`width * height * 3` bytes, even width and height, limited/TV range)
+    /// when the active renderer supports GPU-side P010 packing (e.g. AMD HIP).
+    /// Returns `true` when `outP010` was written, or `false` when unsupported.
+    ///
+    /// The caller MUST hold lock() for the whole call.
+    [[nodiscard]] Result<bool> renderFrameP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                               RenderPurpose purpose, render::Rgb48Buffer& outP010,
+                                               int outputTransfer = -1,
+                                               std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
+
+    /// Caller-owned CUDA device p010le planes (e.g. an FFmpeg AV_PIX_FMT_CUDA
+    /// NVENC surface) for zero-copy VRAM-to-NVENC export.
+    struct CudaP010Target {
+        std::uint16_t* y = nullptr;
+        std::size_t yPitchBytes = 0;
+        std::uint16_t* uv = nullptr;
+        std::size_t uvPitchBytes = 0;
+    };
+
+    /// Zero-copy NVDEC -> CUDA VRAM stitch directly into caller-owned CUDA
+    /// device p010le planes (no D2H readback).  Returns true when rendered on
+    /// CUDA, false if the active renderer is not CUDA or dimensions are odd.
+    /// Caller holds lock().
+    [[nodiscard]] Result<bool> renderFrameToCudaP010(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                     RenderPurpose purpose, const CudaP010Target& target,
+                                                     int outputTransfer = -1,
+                                                     std::optional<std::uint32_t> prefetchNextSample = std::nullopt);
 
     /// Backend that served the last renderFrame() ("cpu", "cuda", "opencl";
     /// empty before the first frame).
     [[nodiscard]] std::string rendererName() const;
+
+    /// Same as rendererName(), for callers that already hold lock().
+    [[nodiscard]] const std::string& rendererNameLocked() const noexcept { return m_rendererName; }
 
     // ---- [WP-IMPORTER] the importer's own frame, straight into the PPix ----
     /// How the importer's own frames reach the host (see renderFrameToHost).
@@ -552,6 +610,17 @@ public:
     /// mesh field lands.  The analysis caches are untouched.  The caller
     /// MUST hold lock().
     void dropRenderedFrame() noexcept { m_lastFrame.frameIndex = RenderedFrame::kNoFrame; }
+
+    /// Start an asynchronous 1-frame host decode prefetch for `nextSample`
+    /// when a plug-in detects sequential playback or export (e.g. DaVinci
+    /// Resolve Deliver on AMD HIP / OpenCL).  No-op when `nextSample` is out
+    /// of range or the host reader is not open.  Caller MUST hold lock().
+    void hintSequentialPrefetchLocked(std::uint32_t nextSample);
+
+    /// The last sample a sequential render will ask for, so its look-ahead
+    /// (startSequentialLookaheadLocked) decodes and measures nothing past it.
+    /// Default: the end of the clip.  Caller MUST hold lock().
+    void setSequentialEndLocked(std::uint32_t lastSample) noexcept { m_sequentialEnd = lastSample; }
 
     /// @brief The float frame the most recent renderFrameToHost() converted
     /// into the host's buffer, for the importer's delivery check.
@@ -607,24 +676,6 @@ public:
     /// and wait until that work has READ the frame - no readback, no host
     /// work it could do afterwards.  Its Status is returned as the render's.
     using DeviceFrameConsumer = std::function<Status(const DeviceFrame&)>;
-
-    /// Turns the frame's stitch job into another OUTPUT before it is rendered.
-    ///
-    /// It receives the job exactly as renderFrame() would render the
-    /// equirect - rig, colour, blend, every analysis, the stabilisation in
-    /// Rout, the seam / warp / blend-seam / photo tables - and may rewrite
-    /// `job.params` so the renderer draws something else from the same
-    /// stitch: the OpenFX generator's camera view, traced straight from the
-    /// fisheyes in the kernel's reframe mode, so no sphere is stitched and
-    /// resampled on the way (plugins/ofx/OfxGpuView.cpp).  It must leave a
-    /// block whose tables still match `job` (it may only REPLACE the output
-    /// fields: size, mode, projection, camera, Rout); the DeviceFrame handed
-    /// to the consumer then has the block's outW x outH.
-    ///
-    /// Runs on the host, before any GPU lock is taken.  A failure is
-    /// returned as the render's Error - not counted against NVDEC - and
-    /// nothing is rendered.
-    using JobRetarget = std::function<Status(render::RenderJob&)>;
 
     /// Decode + stitch frame `index` at `geometry` (an equirect: `view` must
     /// be unset) on the shared CUDA renderer and hand the device result to
@@ -693,6 +744,34 @@ public:
     /// Mark this instance as the engine's own (not one Premiere opened), so
     /// its prefs changes are not published back to the engine registry.
     void setEngineOwned(bool owned) noexcept { m_engineOwned = owned; }
+
+    // ---- sharing the card between a host's many clips ----------------------
+    // Premiere quiets the clips it is not reading; an OpenFX host never says
+    // so, and every generator keeps its engine - and its NVDEC decoders and
+    // frame cache, 1 GB or more - for as long as its timeline exists.
+
+    /// Called by renderFrameToDevice() when it needs a GPU decoder and the
+    /// card is short of memory: free what other clips hold, until `enough()`.
+    /// Runs with THIS clip's lock() held, so it may only try_lock others.
+    using DecoderRoomHook = std::function<void(const std::function<bool()>& enough)>;
+    void setDecoderRoomHook(DecoderRoomHook hook) { m_decoderRoomHook = std::move(hook); }
+
+    /// Note that the host just asked this clip for a frame.
+    void markUsed() noexcept { m_lastUse.store(std::chrono::steady_clock::now(), std::memory_order_relaxed); }
+    /// When it last did (the epoch for a clip never asked).
+    [[nodiscard]] std::chrono::steady_clock::time_point lastUse() const noexcept {
+        return m_lastUse.load(std::memory_order_relaxed);
+    }
+
+    /// Give back the video decoders and their frame caches; the next frame
+    /// reopens them.  The file, the analyses and the settings stay.  True when
+    /// there was a GPU decoder to release.  Caller holds lock().
+    bool releaseDecodersLocked() noexcept;
+    void setRenderDeviceOverride(std::string device) { m_renderDeviceOverride = std::move(device); }
+
+    /// Optional CLI hardware-decode override (`--hw none|d3d11va|cuda|auto`).
+    /// Unset keeps the plug-in engine's default preference order (D3D11VA -> CUDA -> CPU).
+    void setHwDecodeOverride(std::optional<video::HwAccel> hw) noexcept { m_hwDecodeOverride = hw; }
     [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned; }
 
     /// Record or query the opaque host prefs buffer address (`info->prefs` in
@@ -1079,6 +1158,13 @@ private:
     /// the last kMaxAnchorBands buckets.  m_mutex.
     std::map<std::uint32_t, std::shared_ptr<const render::LensBands>> m_anchorBands;
     static constexpr std::size_t kMaxAnchorBands = 4;
+    /// The band the last anchored seam search rendered, for the mesh prepared
+    /// right after it from the same frame: its raw bands are rows of this one
+    /// (render::cropLensBands), so they are not rendered twice.  Taken, and
+    /// emptied, by prepareMeshJobLocked().  m_mutex.
+    render::LensBands m_searchedBands;
+    std::uint32_t m_searchedBandsBucket = 0;
+    std::uint32_t m_searchedBandsFrame = 0;
     /// Exposure gains measured on a frame (Interactive, or a draft).  m_mutex.
     std::map<std::uint32_t, std::array<Vec3d, 2>> m_standInGains;
     static constexpr std::size_t kMaxStandInCache = 16;
@@ -1155,6 +1241,8 @@ private:
     /// opened afterwards is software.  Deliberately NOT reset by
     /// releaseHeavy() - a quiet / unquiet does not make a GPU that could not
     /// decode this stream able to, and retrying would pay the failure again.
+    /// Cleared only when renderFrameToDevice() gets the clip back on NVDEC,
+    /// which proves the hardware can (m_gpuDecodeRetry).
     bool m_hwDecodeFailed = false;
 
     // ---- heavy, dropped by releaseHeavy() ---------------------------------
@@ -1274,6 +1362,27 @@ private:
         /// null when the moment's own field renders as solved (Follows scene
         /// chosen, or the clip correction not measured).
         std::shared_ptr<const render::ParallaxWarpGrid> clipField;
+
+        /// Look-ahead: the bands are not cut yet - the worker does that too
+        /// (measureAheadBands), from this copy of what the render thread would
+        /// have read under m_mutex.  Null for a job whose bands are ready.
+        struct Ahead {
+            video::FramePair source;  ///< The bucket's anchor, host planes.
+            geom::LensRig rig;
+            geom::BlendParams blend;
+            bool wantSeam = false;
+        };
+        std::shared_ptr<const Ahead> ahead;
+    };
+
+    /// What a look-ahead measurement leaves for the caches m_mutex guards.  The
+    /// worker may not take m_mutex, so it parks them here and the render thread
+    /// collects them (collectAheadLocked).
+    struct AheadResult {
+        std::uint32_t bucket = 0;
+        std::uint64_t generation = 0;
+        std::optional<SeamTableEntry> table;
+        std::shared_ptr<const render::LensBands> bands;
     };
 
     /// The render-thread half of a mesh measurement of bucket `bucket` on
@@ -1287,6 +1396,27 @@ private:
     [[nodiscard]] Result<ParallaxJob> prepareMeshJobLocked(std::uint32_t bucket, const video::FramePair& source,
                                                            const std::vector<float>* table, bool standIn,
                                                            ThreadPool& pool);
+    /// The band half of prepareMeshJobLocked(), touching no member: `raw` when
+    /// the caller has the raw bands already (w == 0: rendered here), then the
+    /// table's lift and the bands through it.
+    [[nodiscard]] static Status cutMeshBands(ParallaxJob& job, const geom::LensRig& rig,
+                                             const geom::BlendParams& blend, const video::FramePair& source,
+                                             const std::vector<float>* table, render::LensBands raw,
+                                             const std::string& clipName, ThreadPool& pool);
+    /// Worker side of a look-ahead job: the seam search and the bands, exactly
+    /// as measureMeshOnAnchorLocked() does them.  False: nothing is stored and
+    /// the frame that needs the bucket measures it itself.
+    [[nodiscard]] bool measureAheadBands(ParallaxJob& job, AheadResult& result, ThreadPool& pool) const;
+    /// Move a finished look-ahead of `bucket` into m_seamTables and
+    /// m_anchorBands.  Caller holds m_mutex; takes m_parallaxMutex.
+    void collectAheadLocked(std::uint32_t bucket);
+    /// A sequential Exact host-decoded render, after frame `index`'s job is
+    /// built: decode the next frames ahead and, once the next bucket's anchor
+    /// is among them, measure that bucket's mesh on the worker while this
+    /// bucket's frames render.  HIP renders of hardware-decoded frames only;
+    /// any other decodes one frame ahead.  Caller holds m_mutex.
+    void startSequentialLookaheadLocked(std::uint32_t index, std::uint32_t nextSample, bool draft,
+                                        RenderPurpose purpose, bool onDevice);
 
     /// The expensive half: the lines, the flows and the solve of `job`, with
     /// `pool` (Exact) or none (the background worker).  Touches no member
@@ -1336,12 +1466,14 @@ private:
 
     mutable std::mutex m_parallaxMutex;
     std::condition_variable m_parallaxCv;
+    std::condition_variable m_parallaxDoneCv;
     std::thread m_parallaxWorker;  ///< Started lazily; joined by stopParallaxWorker().
     /// The next job.  A single slot, LATEST WINS: while scrubbing only the
     /// frame the user stopped on matters, so a newer request replaces an
     /// older one that has not started rather than queueing behind it.
     std::optional<ParallaxJob> m_parallaxPending;
     std::optional<std::uint32_t> m_parallaxBusyBucket;  ///< Bucket being measured right now.
+    std::optional<AheadResult> m_aheadResult;           ///< The last look-ahead, until collected.
     bool m_parallaxStop = false;
     /// Bumped whenever the measurements become invalid (prefs change, quiet),
     /// so a job that was already running for the old settings has its result
@@ -1511,6 +1643,8 @@ private:
 
     RenderedFrame m_lastFrame;
     std::string m_rendererName;
+    std::string m_renderDeviceOverride;
+    std::optional<video::HwAccel> m_hwDecodeOverride;
     // Atomic because both are touched by selectors that do NOT hold m_mutex
     // (imGetSourceVideo bumps the counter and reads the id before it takes
     // the lock), and Premiere runs those on several threads for one clip.
@@ -1550,6 +1684,22 @@ private:
                                                 RenderPurpose purpose, const pixelcopy::HostFrame& dst,
                                                 pixelcopy::HostPixelFormat format, int outputTransfer);
 
+    /// Zero-copy NVDEC -> CUDA VRAM decode + packed GPU output (p010le or rgb48le)
+    /// for renderFrameP010() / renderFrameRgb48() when running on CUDA.  Returns
+    /// true when served directly from VRAM, false when falling back to host decode.
+    /// Caller holds m_mutex.
+    [[nodiscard]] Result<bool> renderPackedOnCudaNvdec(std::uint32_t index, const OutputGeometry& geometry, bool draft,
+                                                       RenderPurpose purpose, render::Rgb48Buffer& outBuf,
+                                                       int transfer, bool p010, render::IRenderer* renderer,
+                                                       ThreadPool& pool, std::string_view backend,
+                                                       std::optional<std::uint32_t> prefetchNextSample);
+
+    /// Kick off the next bucket's mesh solve asynchronously on m_parallaxWorker
+    /// once the current bucket's temporal prior has settled, hiding ~65-75 ms
+    /// of bucket-boundary latency behind the remaining 7 frames of this bucket.
+    /// Caller holds m_mutex.
+    void prefetchNextBucketMeshLocked(std::uint32_t currentIndex, video::GpuClipDecoder* decoder, ThreadPool& pool);
+
     /// [WP-V-GPU] Count one failure of renderFrameToDevice()'s NVDEC path -
     /// three in a row move the clip to host decoding (renderFrameToHost()'s
     /// rule, on the same state) - and hand `error` back.  Caller holds m_mutex.
@@ -1559,9 +1709,16 @@ private:
     enum class GpuFrameState : std::uint8_t {
         Untried,   ///< Not attempted yet.
         Active,    ///< Serving frames.
-        Disabled,  ///< Refused for good (reason logged once): the host path serves every frame.
+        Disabled,  ///< Refused (reason logged once): the host path serves every frame.  For good,
+                   ///< unless renderFrameToDevice() has a retry pending (m_gpuDecodeRetry).
     };
     GpuFrameState m_gpuFrameState = GpuFrameState::Untried;
+    /// When renderFrameToDevice() may try NVDEC again after a passing failure.
+    video::DecodeRetry m_gpuDecodeRetry;
+    /// See setDecoderRoomHook().
+    DecoderRoomHook m_decoderRoomHook;
+    /// See markUsed().
+    std::atomic<std::chrono::steady_clock::time_point> m_lastUse{};
     /// Consecutive GPU-path failures; three switch the clip to the host path.
     std::uint32_t m_gpuFrameFailures = 0;
     /// Key of this path's decoder in m_gpuDecoders (the retained primary
@@ -1583,6 +1740,41 @@ private:
     video::FramePair m_deviceHostPair;
     /// FramePath of the last renderFrameToHost(), atomic for lastFramePath().
     std::atomic<int> m_lastFramePath{0};
+
+    // ---- Async decode-ahead (sequential video renders) ---------------------
+    // Overlaps the decode of the next frames with frame N's GPU stitch and
+    // readback: one frame ahead, or kLookaheadFrames when the next bucket is
+    // measured ahead too.  The worker never takes m_mutex and never replaces
+    // m_reader, and it owns m_reader while it runs: readPair() either takes a
+    // frame it decoded or stops it (takePrefetchedPairLocked) before reading.
+    /// Frames decoded ahead of the one being rendered.  Enough for a bucket's
+    /// measurement to finish before its first frame is due; each is one 8K
+    /// pair of host memory (~90 MB).
+    static constexpr std::uint32_t kLookaheadFrames = 6;
+    void decodePrefetchLoop();
+    /// Record whether m_reader decodes on hardware, after a read and on the
+    /// thread that made it: the decoder can drop to software inside a read, so
+    /// nobody else may ask it while the decode-ahead runs.
+    void noteReaderHardware() noexcept;
+    std::atomic<bool> m_readerHardware{false};
+    void startDecodePrefetchLocked(std::uint32_t nextIndex, std::uint32_t depth = 1);
+    /// The frame `index` if it is decoded and waiting; never waits.
+    [[nodiscard]] std::optional<video::FramePair> peekPrefetchedPair(std::uint32_t index);
+    [[nodiscard]] std::optional<video::FramePair> takePrefetchedPairLocked(std::uint32_t index);
+    void stopDecodePrefetch() noexcept;
+
+    std::mutex m_prefetchMutex;
+    std::condition_variable m_prefetchCv;
+    std::thread m_prefetchThread;
+    bool m_prefetchStop = false;
+    bool m_prefetchBusy = false;        ///< A read is running, with no lock held.
+    std::uint64_t m_prefetchEpoch = 0;  ///< Bumped when the run restarts: a read of the old run is dropped.
+    /// The run: frames [front of m_prefetched, m_prefetchNext) are decoded or
+    /// (the last one) being decoded; [m_prefetchNext, m_prefetchEnd) are asked for.
+    std::uint32_t m_prefetchNext = 0;
+    std::uint32_t m_prefetchEnd = 0;
+    std::map<std::uint32_t, video::FramePair> m_prefetched;
+    std::uint32_t m_sequentialEnd = kNoHostPair;  ///< setSequentialEndLocked().  m_mutex.
 
     // ---- [WP-STEADY] per-clip lens alignment and steady seam corrections -----
     // (SteadyStage.h, render/LensAlign.h, render/ClipSteady.h).  Guarded by

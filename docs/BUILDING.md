@@ -8,6 +8,7 @@
 | CMake | 3.28+ | Presets v6 |
 | vcpkg | any recent checkout | Set `VCPKG_ROOT`; the manifest pins a baseline, so the checkout only needs to be at least that new |
 | CUDA Toolkit | 12.8+ (12.9 recommended) | Optional. Required for the CUDA renderer and for RTX 50-series (`sm_120`) |
+| AMD HIP SDK | 6.4 | Only for the presets with HIP (`openosv-remix`, `windows-msvc-hip-release`): see [AMD_BUILD.md](AMD_BUILD.md) |
 | OpenCL runtime | any ICD (NVIDIA, AMD, Intel) | Optional at run time; headers come from vcpkg |
 | Python | 3.10+ with numpy | Only for regenerating golden data and fixtures |
 | ffmpeg.exe | any build | Only for `osvtool render --out *.mp4` (piped, never linked) |
@@ -27,10 +28,20 @@ scripts\vsdev.cmd ctest --preset all
 developer environment (it looks for `VSDEVCMD`, then the 2022 edition folders).
 `scripts\run_ci_local.ps1` chains the three steps exactly like GitHub Actions.
 
+With only the **Build Tools** installed, `vsdev.cmd` doesn't find them, because
+they go in `Program Files (x86)`. Tell it where they are first:
+
+```powershell
+$env:VSDEVCMD = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat"
+```
+
 Presets:
 
 | Preset | Generator | GPU backends |
 |---|---|---|
+| **`openosv-remix`** | Ninja | CUDA + HIP + OpenCL: [below](#openosv-remix-amd-and-nvidia-in-one-build) |
+| `openosv-cuda` | Ninja | CUDA + OpenCL: `osvtool` and Studio only, in a folder of its own beside the one above |
+| `windows-msvc-hip-release` | Ninja | HIP + OpenCL, `osvtool` only; `scripts\build_amd.ps1` runs it |
 | `windows-msvc-cuda-release` / `-debug` | Ninja | CUDA + OpenCL |
 | `windows-msvc-premiere-release` / `-debug` | Ninja | CUDA + OpenCL, plus the Premiere Pro plug-ins |
 | `windows-msvc-cpu-only` | Ninja | none |
@@ -40,6 +51,77 @@ Presets:
 The first configure runs `vcpkg install` from the manifest. FFmpeg takes about
 six minutes on a fast machine; a binary cache (`VCPKG_BINARY_SOURCES`) makes
 later builds instant.
+
+## OpenOSV Remix: AMD and NVIDIA in one build
+
+This fork's main build: `osvtool`, OpenOSV Studio and the Resolve / VEGAS
+bundle, with CUDA, AMD HIP and OpenCL together. It needs the CUDA Toolkit and
+the AMD HIP SDK **to build**, whichever card you have. The result runs on either
+make: it loads AMD's and NVIDIA's runtimes only when they're there.
+
+```powershell
+$env:VCPKG_ROOT = "C:\vcpkg"
+scripts\vsdev.cmd cmake --preset openosv-remix
+scripts\vsdev.cmd cmake --build --preset openosv-remix
+```
+
+| Output | Where |
+|---|---|
+| `osvtool.exe`, `osvgui.exe`, the `luts` folder | `build\openosv-remix\bin` |
+| `OpenOSV.ofx.bundle` | `build\openosv-remix\plugins\ofx` |
+
+**Missing one of the two SDKs?** Use `openosv-cuda` or
+`windows-msvc-cuda-release` for NVIDIA alone, or `windows-msvc-hip-release` for
+AMD alone.
+
+### Install it for Resolve
+
+The bundle carries its own `osvtool.exe`, which the preset build doesn't
+refresh. Build that target too, close Resolve, then install:
+
+```powershell
+scripts\vsdev.cmd cmake --build build\openosv-remix --target OpenOSVBundleTool
+scripts\install_ofx.ps1 -StageDir build\openosv-remix\plugins\ofx\OpenOSV.ofx.bundle
+```
+
+`-StageDir` makes sure it's this build that goes in. The script asks for admin
+rights once.
+
+### Test it
+
+The preset leaves the tests out. Build them in a second folder:
+
+```powershell
+scripts\vsdev.cmd cmake --preset openosv-remix -B build\remix-tests -DOSV_BUILD_TESTS=ON
+scripts\vsdev.cmd cmake --build build\remix-tests
+```
+
+If the build stops with `No .NET SDKs were found`, install the .NET SDK, or add
+`-DOSV_BUILD_VEGAS_EXTENSION=OFF` to the first command. That leaves out only the
+VEGAS menu extension and its own tests.
+
+Then run them from `build\remix-tests\bin`:
+
+```powershell
+.\osvtool.exe selfcheck
+.\osv_tests.exe
+.\osv_ofx_tests.exe "~[vegas]"
+$env:OSV_MOCK_OFX_PROFILE = "vegas"; $env:OPENOSV_OFX_GPU = "0"
+.\osv_ofx_tests.exe "[vegas]"
+Remove-Item Env:OSV_MOCK_OFX_PROFILE, Env:OPENOSV_OFX_GPU
+```
+
+The suites start without AMD's runtime, and tests whose hardware or sample clip
+is missing are skipped, not failed. To split `osv_tests` with `--shard-count`,
+give every shard the same `--rng-seed`: Catch2 shuffles the tests, so shards
+with different seeds repeat some and miss others.
+
+A change to the render path should leave the picture bit-identical. Compare the
+decoded video of two builds, not the files:
+
+```powershell
+ffmpeg -v error -i before.mp4 -map 0:v:0 -f md5 -
+```
 
 ## Premiere Pro plug-ins
 
@@ -104,6 +186,7 @@ Cache variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `OSV_BUILD_PREMIERE` | `OFF` | Build `plugins/`; the presets set it |
+| `OSV_ENABLE_HIP` | `OFF` | Build the AMD HIP backend; `openosv-remix` sets it. `OSV_HIP_ROOT` and `OSV_HIP_ARCHITECTURES` go with it ([AMD_BUILD.md](AMD_BUILD.md#build)) |
 | `OSV_PREMIERE_SDK_DIR` | preset | Premiere Pro C++ SDK root |
 | `OSV_AE_SDK_DIR` | preset | After Effects C++ SDK root |
 | `OSV_PREMIERE_IMPORTER` | `ON` | Build `OpenOSVImporter.prm` |
@@ -155,6 +238,9 @@ Premiere Pro launches - without that, the cached plug-in list in the registry
 means a new or replaced module is never noticed.
 
 ### Runtime switches
+
+`osvtool`'s own switches are in [`OSVTOOL.md`](OSVTOOL.md), and the OpenFX
+plug-ins' in [`RESOLVE.md`](RESOLVE.md#speed) and [`VEGAS.md`](VEGAS.md#speed).
 
 Two environment variables change how a plug-in behaves at run time. Both are
 read by the module itself, so they work the same in Premiere, in Media Encoder

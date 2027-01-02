@@ -707,9 +707,24 @@ SunBlob detectSun(const Gray& luma, const std::vector<std::uint8_t>& inside, con
     }
     // The scene's median from every other pixel both ways: a quarter of the
     // nth_element work (the per-frame sun check runs this on every frame).
-    const double med = medianOf(luma, [&](std::uint32_t x, std::uint32_t y) {
-        return ((x | y) & 1u) == 0u && inside[static_cast<std::size_t>(y) * luma.w + x] != 0;
-    });
+    std::vector<float> medVals;
+    medVals.reserve(((luma.w + 1u) / 2u) * ((luma.h + 1u) / 2u));
+    for (std::uint32_t y = 0; y < luma.h; y += 2u) {
+        const std::size_t rowOff = static_cast<std::size_t>(y) * luma.w;
+        const float* lumaRow = luma.v.data() + rowOff;
+        const std::uint8_t* inRow = inside.data() + rowOff;
+        for (std::uint32_t x = 0; x < luma.w; x += 2u) {
+            if (inRow[x] != 0) {
+                medVals.push_back(lumaRow[x]);
+            }
+        }
+    }
+    double med = 0.0;
+    if (!medVals.empty()) {
+        auto mid = medVals.begin() + static_cast<std::ptrdiff_t>(medVals.size() / 2);
+        std::nth_element(medVals.begin(), mid, medVals.end());
+        med = static_cast<double>(*mid);
+    }
     // The sun is several stops above the scene; a frame whose brightest
     // pixel is not is a frame without the sun in it.
     if (!(maxY > 0.0) || !(med > 0.0) || maxY < fp.sunMinRatioToMedian * med) {
@@ -1153,14 +1168,8 @@ SunScan scanForSun(const FlareImage& image, const geom::KannalaBrandt5& lens, co
     const double f = static_cast<double>(image.factor);
     const std::uint32_t W = image.w;
     const std::uint32_t H = image.h;
-    // ---- luma -----------------------------------------------------------------
+    // ---- luma + usable image circle in one cache-friendly pass ---------------
     s.luma = Gray(W, H);
-    for (std::size_t i = 0; i < s.luma.v.size(); ++i) {
-        const float* p = &image.rgb[i * 3u];
-        const double y = kLumaR * p[0] + kLumaG * p[1] + kLumaB * p[2];
-        s.luma.v[i] = std::isfinite(y) ? static_cast<float>(y) : 0.0f;
-    }
-    // ---- the usable image circle ------------------------------------------------
     s.ocx = lens.cx / f;
     s.ocy = lens.cy / f;
     double rMax = lens.rMaxPx;
@@ -1168,13 +1177,22 @@ SunScan scanForSun(const FlareImage& image, const geom::KannalaBrandt5& lens, co
         rMax = 0.5 * (lens.fx + lens.fy) * lens.thetaD(lens.thetaMaxRad);
     }
     s.rMax = rMax / f;
-    s.inside.assign(s.luma.v.size(), 0);
+    s.inside.resize(s.luma.v.size());
     const double r2Max = (0.97 * s.rMax) * (0.97 * s.rMax);
+    const float* rgb = image.rgb.data();
+    float* lumaOut = s.luma.v.data();
+    std::uint8_t* inOut = s.inside.data();
     for (std::uint32_t y = 0; y < H; ++y) {
         const double dy = y + 0.5 - s.ocy;
+        const double dy2 = dy * dy;
+        const std::size_t rowOff = static_cast<std::size_t>(y) * W;
         for (std::uint32_t x = 0; x < W; ++x) {
+            const std::size_t idx = rowOff + x;
+            const float* p = rgb + idx * 3u;
+            const double lv = kLumaR * p[0] + kLumaG * p[1] + kLumaB * p[2];
+            lumaOut[idx] = std::isfinite(lv) ? static_cast<float>(lv) : 0.0f;
             const double dx = x + 0.5 - s.ocx;
-            s.inside[static_cast<std::size_t>(y) * W + x] = dx * dx + dy * dy < r2Max ? 1 : 0;
+            inOut[idx] = (dx * dx + dy2 < r2Max) ? 1 : 0;
         }
     }
     // ---- the sun ------------------------------------------------------------------
@@ -1592,13 +1610,54 @@ FlareSunFix locateSun(const FlareImage& image, const geom::KannalaBrandt5& lens,
 Result<FlareSunFixes> locateSuns(const geom::LensRig& rig, const video::FramePair& frames, const OsvColorParams& color,
                                  const FlareParams& params, ThreadPool& pool) {
     FlareSunFixes fixes{};
+    const bool bothDevice = !frames.lens[0].valid() && frames.device[0].valid() &&
+                            !frames.lens[1].valid() && frames.device[1].valid();
+    if (bothDevice && pool.size() >= 2) {
+        // Device frames downsample on the GPU without using `pool`, so both
+        // lenses' GPU downsample + CPU sun scan can run concurrently.
+        std::array<std::optional<Error>, 2> errors;
+        const Status st = pool.parallelFor(0, 2, 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t li = begin; li < end; ++li) {
+                const std::uint32_t lensW = frames.device[li].width;
+                auto img = flareDownsampleLens(frames, static_cast<int>(li), color, flareSunCheckFactor(lensW), pool);
+                if (!img.ok()) {
+                    errors[li] = std::move(img).error();
+                    continue;
+                }
+                fixes[li] = locateSun(img.value(), rig.lens[li], params);
+            }
+        });
+        if (!st.ok()) {
+            return st.error();
+        }
+        for (std::size_t li = 0; li < 2; ++li) {
+            if (errors[li].has_value()) {
+                return *errors[li];
+            }
+        }
+        return resolveOneSun(rig, fixes, params);
+    }
+
+    // Host frames: downsample uses `pool.parallelRows` internally, then both
+    // CPU sun scans run concurrently.
+    std::array<FlareImage, 2> images;
     for (int i = 0; i < 2; ++i) {
         const std::size_t li = static_cast<std::size_t>(i);
-        // The lens's width decides the check's resolution.
         const std::uint32_t lensW = frames.lens[li].valid() ? frames.lens[li].width : frames.device[li].width;
-        OSV_TRY_ASSIGN(FlareImage image,
-                       flareDownsampleLens(frames, i, color, flareSunCheckFactor(lensW), pool));
-        fixes[li] = locateSun(image, rig.lens[li], params);
+        OSV_TRY_ASSIGN(images[li], flareDownsampleLens(frames, i, color, flareSunCheckFactor(lensW), pool));
+    }
+    if (pool.size() >= 2) {
+        const Status st = pool.parallelFor(0, 2, 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t li = begin; li < end; ++li) {
+                fixes[li] = locateSun(images[li], rig.lens[li], params);
+            }
+        });
+        if (!st.ok()) {
+            return st.error();
+        }
+    } else {
+        fixes[0] = locateSun(images[0], rig.lens[0], params);
+        fixes[1] = locateSun(images[1], rig.lens[1], params);
     }
     // Each lens looked on its own; there is one sun to agree on.
     return resolveOneSun(rig, fixes, params);

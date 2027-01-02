@@ -217,6 +217,41 @@ void sanitise(GuiSettings& s) noexcept {
         keepChoice(kLooks, s.look, "dji");
         keepChoice(kStabs, s.stab, "smooth-horizon");
         keepChoice(kCodecs, s.codec, "auto");
+        keepChoice(kGpuIndices, s.encoderGpu, "");
+        keepChoice(kDevices, s.device, "auto");
+        keepChoice(kGpuIndices, s.gpu, "");
+        keepChoice(kHwAccels, s.hwAccel, "auto");
+        keepChoice(kAmfAdapters, s.amfAdapter, "");
+        keepChoice(kNvencPresets, s.nvencPreset, "p7");
+        keepChoice(kNvencTunes, s.nvencTune, "hq");
+        keepChoice(kNvencRcs, s.nvencRc, "vbr");
+        keepChoice(kNvencMultipasses, s.nvencMultipass, "fullres");
+        keepChoice(kNvencSplitEncodeModes, s.nvencSplitEncode, "");
+        keepChoice(kNvencBFrames, s.nvencBFrames, "2");
+        keepChoice(kNvencBRefModes, s.nvencBRefMode, "");
+        keepChoice(kNvencGpus, s.nvencGpu, "");
+        keepChoice(kAmfQualities, s.amfQuality, "");
+        keepChoice(kAmfUsages, s.amfUsage, "");
+        keepChoice(kAmfRcs, s.amfRc, "cqp");
+        keepChoice(kTriState, s.amfVbaq, "");
+        keepChoice(kTriState, s.amfPreanalysis, "");
+        keepChoice(kTriState, s.amfHighMotionBoost, "");
+        keepChoice(kTriState, s.amfPreencode, "");
+        keepChoice(kAmfBFrames, s.amfBFrames, "");
+        keepChoice(kQsvPresets, s.qsvPreset, "slow");
+        keepChoice(kQsvRcs, s.qsvRc, "icq");
+        keepChoice(kTriState, s.qsvExtbrc, "");
+        keepChoice(kTriState, s.qsvMbbrc, "");
+        keepChoice(kTriState, s.qsvRdo, "");
+        keepChoice(kTriState, s.qsvLowPower, "");
+        keepChoice(kQsvBFrames, s.qsvBFrames, "");
+        keepChoice(kX265Presets, s.x265Preset, "medium");
+        keepChoice(kX265Tunes, s.x265Tune, "");
+        keepChoice(kX265Rcs, s.x265Rc, "crf");
+        keepChoice(kX265AqModes, s.x265AqMode, "");
+        keepChoice(kTriState, s.x265Sao, "");
+        keepChoice(kTriState, s.x265StrongIntra, "");
+        keepChoice(kX265BFrames, s.x265BFrames, "");
         keepChoice(kThemes, s.theme, "dark");
 
         // ---- numbers in the ranges osvtool and the sliders accept ----------------
@@ -227,6 +262,28 @@ void sanitise(GuiSettings& s) noexcept {
         s.pitch = clampFinite(s.pitch, -90.0, 90.0, 0.0);
         s.roll = clampFinite(s.roll, -180.0, 180.0, 0.0);
         s.crf = std::clamp(s.crf, 0, 51);
+        s.nvencBitrateMbps = std::clamp(s.nvencBitrateMbps, 0, 500);
+        s.nvencMaxrateMbps = std::clamp(s.nvencMaxrateMbps, 0, 500);
+        s.nvencBufsizeMbps = std::clamp(s.nvencBufsizeMbps, 0, 500);
+        s.nvencLookahead = std::clamp(s.nvencLookahead, 0, 32);
+        s.nvencAqStrength = std::clamp(s.nvencAqStrength, 1, 15);
+        s.nvencGop = std::clamp(s.nvencGop, 0, 300);
+        s.amfPaLookahead = std::clamp(s.amfPaLookahead, 0, 41);
+        s.amfBitrateMbps = std::clamp(s.amfBitrateMbps, 0, 500);
+        s.amfMaxrateMbps = std::clamp(s.amfMaxrateMbps, 0, 500);
+        s.amfBufsizeMbps = std::clamp(s.amfBufsizeMbps, 0, 500);
+        s.amfGop = std::clamp(s.amfGop, 0, 300);
+        s.qsvBitrateMbps = std::clamp(s.qsvBitrateMbps, 0, 500);
+        s.qsvMaxrateMbps = std::clamp(s.qsvMaxrateMbps, 0, 500);
+        s.qsvBufsizeMbps = std::clamp(s.qsvBufsizeMbps, 0, 500);
+        s.qsvLookahead = std::clamp(s.qsvLookahead, 0, 100);
+        s.qsvGop = std::clamp(s.qsvGop, 0, 300);
+        s.qsvAsyncDepth = std::clamp(s.qsvAsyncDepth, 0, 16);
+        s.x265BitrateMbps = std::clamp(s.x265BitrateMbps, 0, 500);
+        s.x265MaxrateMbps = std::clamp(s.x265MaxrateMbps, 0, 500);
+        s.x265BufsizeMbps = std::clamp(s.x265BufsizeMbps, 0, 500);
+        s.x265AqStrength = clampFinite(s.x265AqStrength, 0.0, 3.0, 1.0);
+        s.x265Gop = std::clamp(s.x265Gop, 0, 300);
 
         // ---- text ---------------------------------------------------------------------
         cleanText(s.outputFolder);
@@ -234,6 +291,11 @@ void sanitise(GuiSettings& s) noexcept {
         cleanText(s.reframePattern, 255);
         cleanText(s.ffmpegPath);
         cleanText(s.extraArgs);
+        cleanText(s.nvencExtra);
+        cleanText(s.amfExtra);
+        cleanText(s.qsvExtra);
+        cleanText(s.x265Params);
+        cleanText(s.x265Extra);
         cleanText(s.lastCommandLine, 64 * 1024);
         cleanText(s.encoderCache.ffmpegPath);
         cleanText(s.encoderCache.codec, 64);
@@ -288,9 +350,70 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
 
         Json& encoding = root["encoding"];
         encoding["codec"] = s.codec;
+        encoding["encoderGpu"] = s.encoderGpu;
         encoding["crf"] = s.crf;
         encoding["audio"] = s.audio;
         encoding["sphericalMetadata"] = s.sphericalMetadata;
+        encoding["nvencPreset"] = s.nvencPreset;
+        encoding["nvencTune"] = s.nvencTune;
+        encoding["nvencRc"] = s.nvencRc;
+        encoding["nvencBitrateMbps"] = s.nvencBitrateMbps;
+        encoding["nvencMaxrateMbps"] = s.nvencMaxrateMbps;
+        encoding["nvencBufsizeMbps"] = s.nvencBufsizeMbps;
+        encoding["nvencMultipass"] = s.nvencMultipass;
+        encoding["nvencSplitEncode"] = s.nvencSplitEncode;
+        encoding["nvencLookahead"] = s.nvencLookahead;
+        encoding["nvencSpatialAq"] = s.nvencSpatialAq;
+        encoding["nvencAqStrength"] = s.nvencAqStrength;
+        encoding["nvencTemporalAq"] = s.nvencTemporalAq;
+        encoding["nvencBFrames"] = s.nvencBFrames;
+        encoding["nvencBRefMode"] = s.nvencBRefMode;
+        encoding["nvencGop"] = s.nvencGop;
+        encoding["nvencGpu"] = s.nvencGpu;
+        encoding["nvencExtra"] = s.nvencExtra;
+        encoding["amfAdapter"] = s.amfAdapter;
+        encoding["amfQuality"] = s.amfQuality;
+        encoding["amfUsage"] = s.amfUsage;
+        encoding["amfRc"] = s.amfRc;
+        encoding["amfBitrateMbps"] = s.amfBitrateMbps;
+        encoding["amfMaxrateMbps"] = s.amfMaxrateMbps;
+        encoding["amfBufsizeMbps"] = s.amfBufsizeMbps;
+        encoding["amfVbaq"] = s.amfVbaq;
+        encoding["amfPreanalysis"] = s.amfPreanalysis;
+        encoding["amfPaLookahead"] = s.amfPaLookahead;
+        encoding["amfHighMotionBoost"] = s.amfHighMotionBoost;
+        encoding["amfPreencode"] = s.amfPreencode;
+        encoding["amfGop"] = s.amfGop;
+        encoding["amfBFrames"] = s.amfBFrames;
+        encoding["amfExtra"] = s.amfExtra;
+        encoding["qsvPreset"] = s.qsvPreset;
+        encoding["qsvRc"] = s.qsvRc;
+        encoding["qsvBitrateMbps"] = s.qsvBitrateMbps;
+        encoding["qsvMaxrateMbps"] = s.qsvMaxrateMbps;
+        encoding["qsvBufsizeMbps"] = s.qsvBufsizeMbps;
+        encoding["qsvExtbrc"] = s.qsvExtbrc;
+        encoding["qsvLookahead"] = s.qsvLookahead;
+        encoding["qsvMbbrc"] = s.qsvMbbrc;
+        encoding["qsvRdo"] = s.qsvRdo;
+        encoding["qsvLowPower"] = s.qsvLowPower;
+        encoding["qsvGop"] = s.qsvGop;
+        encoding["qsvBFrames"] = s.qsvBFrames;
+        encoding["qsvAsyncDepth"] = s.qsvAsyncDepth;
+        encoding["qsvExtra"] = s.qsvExtra;
+        encoding["x265Preset"] = s.x265Preset;
+        encoding["x265Tune"] = s.x265Tune;
+        encoding["x265Rc"] = s.x265Rc;
+        encoding["x265BitrateMbps"] = s.x265BitrateMbps;
+        encoding["x265MaxrateMbps"] = s.x265MaxrateMbps;
+        encoding["x265BufsizeMbps"] = s.x265BufsizeMbps;
+        encoding["x265AqMode"] = s.x265AqMode;
+        encoding["x265AqStrength"] = s.x265AqStrength;
+        encoding["x265Sao"] = s.x265Sao;
+        encoding["x265StrongIntra"] = s.x265StrongIntra;
+        encoding["x265Gop"] = s.x265Gop;
+        encoding["x265BFrames"] = s.x265BFrames;
+        encoding["x265Params"] = s.x265Params;
+        encoding["x265Extra"] = s.x265Extra;
 
         Json& destination = root["destination"];
         destination["folder"] = s.outputFolder;
@@ -299,6 +422,9 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         destination["skipExisting"] = s.skipExisting;
 
         Json& tools = root["tools"];
+        tools["device"] = s.device;
+        tools["gpu"] = s.gpu;
+        tools["hwAccel"] = s.hwAccel;
         tools["ffmpeg"] = s.ffmpegPath;
         tools["extraArgs"] = s.extraArgs;
 
@@ -307,6 +433,7 @@ std::string settingsToJsonText(const GuiSettings& s) noexcept {
         ui["showLog"] = s.showLog;
         ui["batchPreview"] = s.batchPreview;
         ui["advancedOpen"] = s.advancedOpen;
+        ui["encoderTuningOpen"] = s.encoderTuningOpen;
         Json& window = ui["window"];
         window["x"] = s.window.x;
         window["y"] = s.window.y;
@@ -365,9 +492,77 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
         }
         if (const Json* e = section(root, "encoding")) {
             readString(*e, "codec", out.codec);
+            readString(*e, "encoderGpu", out.encoderGpu);
             readInt(*e, "crf", out.crf);
             readBool(*e, "audio", out.audio);
             readBool(*e, "sphericalMetadata", out.sphericalMetadata);
+            readString(*e, "nvencPreset", out.nvencPreset);
+            readString(*e, "nvencTune", out.nvencTune);
+            readString(*e, "nvencRc", out.nvencRc);
+            readInt(*e, "nvencBitrateMbps", out.nvencBitrateMbps);
+            readInt(*e, "nvencMaxrateMbps", out.nvencMaxrateMbps);
+            readInt(*e, "nvencBufsizeMbps", out.nvencBufsizeMbps);
+            readString(*e, "nvencMultipass", out.nvencMultipass);
+            readString(*e, "nvencSplitEncode", out.nvencSplitEncode);
+            readInt(*e, "nvencLookahead", out.nvencLookahead);
+            readBool(*e, "nvencSpatialAq", out.nvencSpatialAq);
+            readInt(*e, "nvencAqStrength", out.nvencAqStrength);
+            readBool(*e, "nvencTemporalAq", out.nvencTemporalAq);
+            readString(*e, "nvencBFrames", out.nvencBFrames);
+            readString(*e, "nvencBRefMode", out.nvencBRefMode);
+            readInt(*e, "nvencGop", out.nvencGop);
+            readString(*e, "nvencGpu", out.nvencGpu);
+            readString(*e, "nvencExtra", out.nvencExtra);
+            readString(*e, "amfAdapter", out.amfAdapter);
+            if (out.encoderGpu.empty()) {
+                if (!out.amfAdapter.empty()) {
+                    out.encoderGpu = out.amfAdapter;
+                } else if (!out.nvencGpu.empty()) {
+                    out.encoderGpu = out.nvencGpu;
+                }
+            }
+            readString(*e, "amfQuality", out.amfQuality);
+            readString(*e, "amfUsage", out.amfUsage);
+            readString(*e, "amfRc", out.amfRc);
+            readInt(*e, "amfBitrateMbps", out.amfBitrateMbps);
+            readInt(*e, "amfMaxrateMbps", out.amfMaxrateMbps);
+            readInt(*e, "amfBufsizeMbps", out.amfBufsizeMbps);
+            readString(*e, "amfVbaq", out.amfVbaq);
+            readString(*e, "amfPreanalysis", out.amfPreanalysis);
+            readInt(*e, "amfPaLookahead", out.amfPaLookahead);
+            readString(*e, "amfHighMotionBoost", out.amfHighMotionBoost);
+            readString(*e, "amfPreencode", out.amfPreencode);
+            readInt(*e, "amfGop", out.amfGop);
+            readString(*e, "amfBFrames", out.amfBFrames);
+            readString(*e, "amfExtra", out.amfExtra);
+            readString(*e, "qsvPreset", out.qsvPreset);
+            readString(*e, "qsvRc", out.qsvRc);
+            readInt(*e, "qsvBitrateMbps", out.qsvBitrateMbps);
+            readInt(*e, "qsvMaxrateMbps", out.qsvMaxrateMbps);
+            readInt(*e, "qsvBufsizeMbps", out.qsvBufsizeMbps);
+            readString(*e, "qsvExtbrc", out.qsvExtbrc);
+            readInt(*e, "qsvLookahead", out.qsvLookahead);
+            readString(*e, "qsvMbbrc", out.qsvMbbrc);
+            readString(*e, "qsvRdo", out.qsvRdo);
+            readString(*e, "qsvLowPower", out.qsvLowPower);
+            readInt(*e, "qsvGop", out.qsvGop);
+            readString(*e, "qsvBFrames", out.qsvBFrames);
+            readInt(*e, "qsvAsyncDepth", out.qsvAsyncDepth);
+            readString(*e, "qsvExtra", out.qsvExtra);
+            readString(*e, "x265Preset", out.x265Preset);
+            readString(*e, "x265Tune", out.x265Tune);
+            readString(*e, "x265Rc", out.x265Rc);
+            readInt(*e, "x265BitrateMbps", out.x265BitrateMbps);
+            readInt(*e, "x265MaxrateMbps", out.x265MaxrateMbps);
+            readInt(*e, "x265BufsizeMbps", out.x265BufsizeMbps);
+            readString(*e, "x265AqMode", out.x265AqMode);
+            readDouble(*e, "x265AqStrength", out.x265AqStrength);
+            readString(*e, "x265Sao", out.x265Sao);
+            readString(*e, "x265StrongIntra", out.x265StrongIntra);
+            readInt(*e, "x265Gop", out.x265Gop);
+            readString(*e, "x265BFrames", out.x265BFrames);
+            readString(*e, "x265Params", out.x265Params);
+            readString(*e, "x265Extra", out.x265Extra);
         }
         if (const Json* d = section(root, "destination")) {
             readString(*d, "folder", out.outputFolder);
@@ -376,6 +571,9 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readBool(*d, "skipExisting", out.skipExisting);
         }
         if (const Json* t = section(root, "tools")) {
+            readString(*t, "device", out.device);
+            readString(*t, "gpu", out.gpu);
+            readString(*t, "hwAccel", out.hwAccel);
             readString(*t, "ffmpeg", out.ffmpegPath);
             readString(*t, "extraArgs", out.extraArgs);
         }
@@ -384,6 +582,7 @@ bool settingsFromJsonText(std::string_view text, GuiSettings& out, std::string* 
             readBool(*ui, "showLog", out.showLog);
             readBool(*ui, "batchPreview", out.batchPreview);
             readBool(*ui, "advancedOpen", out.advancedOpen);
+            readBool(*ui, "encoderTuningOpen", out.encoderTuningOpen);
             if (const Json* w = section(*ui, "window")) {
                 readInt(*w, "x", out.window.x);
                 readInt(*w, "y", out.window.y);

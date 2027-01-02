@@ -86,6 +86,11 @@ TEST_CASE("both plug-ins load and describe themselves", "[ofx][module]") {
     CHECK(r.getString(kOfxImageEffectPropCudaRenderSupported) == "true");
     CHECK(r.getString(kOfxImageEffectPropCudaStreamSupported) == "true");
 #endif
+#if defined(OSV_OFX_TEST_HAVE_OPENCL)
+    // OpenFX 1.5 OpenCL render (Buffers + Images) for AMD/Intel Resolve.
+    CHECK(r.getString(kOfxImageEffectPropOpenCLRenderSupported) == "true");
+    CHECK(r.getString(kOfxImageEffectPropOpenCLSupported) == "true");
+#endif
 
     const PropertySet& s = f.source.descriptor.props;
     CHECK(s.getString(kOfxPropLabel) == "OpenOSV Source");
@@ -93,8 +98,13 @@ TEST_CASE("both plug-ins load and describe themselves", "[ofx][module]") {
     CHECK(s.getStrings(kOfxImageEffectPropSupportedContexts) ==
           std::vector<std::string>{kOfxImageEffectContextGenerator});
     CHECK(s.getString(kOfxImageEffectPluginRenderThreadSafety) == kOfxImageEffectRenderInstanceSafe);
-    // The generator renders to host memory: no GPU render is claimed.
+#if defined(OSV_OFX_TEST_HAVE_CUDA)
+    // OpenFX 1.5 zero-copy CUDA output in DaVinci Resolve.
+    CHECK(s.getString(kOfxImageEffectPropCudaRenderSupported) == "true");
+    CHECK(s.getString(kOfxImageEffectPropCudaStreamSupported) == "true");
+#else
     CHECK_FALSE(s.has(kOfxImageEffectPropCudaRenderSupported));
+#endif
 }
 
 TEST_CASE("the reframe filter's context: clips and the camera controls", "[ofx][module]") {
@@ -176,7 +186,8 @@ TEST_CASE("the generator's context: output clip, clip controls, camera, stitch",
     CHECK(ctx->clipOrder == std::vector<std::string>{kOfxImageEffectOutputClipName});
 
     std::vector<std::string> expected = {osv::ofx::source::kFile, osv::ofx::source::kChooseFile,
-                                         osv::ofx::source::kClipInfo, osv::ofx::source::kOutput,
+                                         osv::ofx::source::kClipInfo, osv::ofx::source::kSaveAudio,
+                                         osv::ofx::source::kOutput,
                                          osv::ofx::source::kStartFrame};
     expected.insert(expected.end(), std::begin(osv::ofx::camera::kAllParams), std::end(osv::ofx::camera::kAllParams));
     expected.insert(expected.end(), std::begin(osv::ofx::source_params::kAllParams),
@@ -190,6 +201,10 @@ TEST_CASE("the generator's context: output clip, clip controls, camera, stitch",
     const Param* button = ctx->params.find(osv::ofx::source::kChooseFile);
     REQUIRE(button);
     CHECK(button->type == kOfxParamTypePushButton);
+    const Param* audio = ctx->params.find(osv::ofx::source::kSaveAudio);
+    REQUIRE(audio);
+    CHECK(audio->type == kOfxParamTypePushButton);
+    CHECK(audio->props.getString(kOfxPropLabel) == "Save Audio...");
     const Param* info = ctx->params.find(osv::ofx::source::kClipInfo);
     REQUIRE(info);
     CHECK(info->props.getString(kOfxParamPropStringMode) == kOfxParamStringIsLabel);

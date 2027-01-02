@@ -1,6 +1,6 @@
 # OpenOSV Studio (`osvgui`)
 
-A small desktop app in front of [`osvtool`](../README.md#the-command-line-tool):
+A small desktop app in front of [`osvtool`](OSVTOOL.md):
 drop `.OSV` clips or whole folders on it, pick the output, press **Start**.
 It renders the queue one clip at a time with the plug-ins' own engine, so a
 render is the frame Premiere shows.
@@ -9,8 +9,13 @@ render is the frame Premiere shows.
 
 ## Get it
 
-* **Windows:** `cli\osvgui.exe` in either release zip, beside `osvtool.exe`.
-  Unzip the `cli` folder somewhere permanent and double-click `osvgui.exe`.
+* **Windows, this fork:** build the `openosv-remix` preset
+  ([`BUILDING.md`](BUILDING.md#openosv-remix-amd-and-nvidia-in-one-build)) and
+  run `build\openosv-remix\bin\osvgui.exe`. The GPU choices, encoder tuning and
+  hints described here are only in this build.
+* **Windows, the original:** `cli\osvgui.exe` in either release zip, beside
+  `osvtool.exe`. Unzip the `cli` folder somewhere permanent and double-click
+  `osvgui.exe`.
 * **From source:** it builds with everything else when vcpkg provides the
   `imgui` (`glfw-binding`, `opengl3-binding`) and `glfw3` ports, which
   `vcpkg.json` asks for on Windows and macOS. `OSV_BUILD_GUI=OFF` leaves it
@@ -62,12 +67,22 @@ double-click opens a finished render (or shows the clip), right-click has
 | Remove sun ghosts | `--flare` / `--no-flare` |
 | Use my Premiere defaults | `--use-user-defaults`, and colour, stabilisation and sun ghosts are left to the saved defaults |
 | Encoder | `--codec`; Auto is the encoder the start-up test found working |
+| Encoder GPU | `--encoder-gpu`; Auto leaves it out (the discrete GPU). Shown for the GPU encoders |
+| Encoder tuning | FFmpeg flags for the encoder in use: [below](#encoder-tuning) |
 | Quality | `--crf` (18 looks like the source) |
 | Keep audio | off: `--no-audio` |
 | Tag as 360 video | off: `--no-spherical-metadata` (shown when osvtool has the option; equirect only) |
+| Render device (Advanced) | `--device cuda\|hip\|opencl\|cpu`; Auto leaves it out (CUDA, then AMD HIP, then OpenCL, then the CPU) |
+| Compute GPU (Advanced) | `--gpu`; Auto leaves it out (the discrete GPU) |
+| HW decode (Advanced) | `--hw d3d11va\|cuda\|none`; Auto leaves it out (the GPU's decoder when there is one) |
 | FFmpeg (Advanced) | `--ffmpeg` |
 | Destination, File name | `--out`: next to each clip or in one folder; `{name}`, `{mode}`, `{preset}`, `{size}`; `.mp4` when there is no extension |
 | Extra arguments (Advanced) | appended to every command |
+
+**Rest the pointer on any setting** for what it does and what to choose. A
+render device your `osvtool` was built without is marked *not in this
+osvtool*: picking it makes renders stop with an error, not quietly use another
+one.
 
 Every render gets `--all` unless the extra arguments pick frames
 themselves (`--range 0-299`, `--frame`). An option in the extra arguments
@@ -90,6 +105,42 @@ a **Locate** button.
 with `hevc_nvenc`, `hevc_amf`, `hevc_qsv`, `hevc_videotoolbox`, then
 `libx265`, with the options osvtool uses, and the first that works wins.
 The answer is remembered until the ffmpeg file changes.
+
+## Encoder tuning
+
+The drawer under **Quality** holds the settings of the encoder in use. The
+defaults are a good final export; **Reset** brings them back.
+
+| Drawer | Settings |
+|---|---|
+| **NVIDIA NVENC** | Preset, Tune, Rate control (with Target, Max and Buffer), Multipass, Split-frame encode, Lookahead, Spatial and Temporal AQ, B-frames, B-ref mode, GOP length |
+| **AMD AMF** | Quality preset, Usage, Rate control (with Target, Max and Buffer), VBAQ, High-motion boost, Pre-encode, Pre-analysis, GOP length, B-frames |
+| **Intel QSV** | Preset, Rate control (with Target, Max and Buffer), Extended BRC and its lookahead, Low-power mode, GOP length, B-frames, Async depth and more |
+| **Software x265** | Preset, Tune, Rate control (with Target, Max and Buffer), AQ mode and strength, SAO, Strong intra smoothing, GOP length, B-frames, x265 params |
+
+**Extra flags**, in every drawer, adds FFmpeg options of your own at the end.
+
+**Only what your card can do is offered.** At start-up, and when you change the
+encoder or its GPU, the app tries the 10-bit HEVC features on the card. It hides
+the ones that fail, lists them at the bottom of the drawer, and moves a saved
+setting your card can't use to one it can.
+
+Worth knowing:
+
+* **Split-frame encode** on *Forced* is the biggest speed-up on an NVIDIA card
+  with two or more encoders (RTX 4070 Ti and up). Leave it on *Auto* with one.
+* **A bitrate ceiling for VR headsets:** set **Max** to 150-200 Mbps and leave
+  **Target** at 0. The Quality slider still sets the quality.
+* **AMF on RX 6000 cards** ignores bitrate limits in QVBR and HQVBR, so those are
+  hidden there. Use *VBR Peak*, and set a **Target**: at 0, FFmpeg's own default
+  is low.
+* **Tune UHQ** needs an RTX 40 or 50 card and a lot of video memory at 8K. See
+  [Lookahead and video memory](OSVTOOL.md#lookahead-and-video-memory).
+
+The settings reach `osvtool` as environment variables (`OPENOSV_NVENC_EXTRA` and
+so on: [`OSVTOOL.md`](OSVTOOL.md#tuning-the-encoder)). The **Command** box puts
+them in front of the command, so a copied command does the same render. On
+Windows that's `cmd` syntax: paste it into Command Prompt, not PowerShell.
 
 ## Where things are kept
 

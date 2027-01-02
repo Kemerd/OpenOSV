@@ -41,10 +41,11 @@ namespace osv::premiere {
 /// Which backend a caller wants.  The numeric values are the ones stored in
 /// PrefsBlob::renderDevice.
 enum class RenderDevicePreference : std::uint8_t {
-    Auto = 0,    ///< cuda, then opencl, then cpu.
+    Auto = 0,    ///< cuda, then hip, then opencl, then cpu.
     Cpu = 1,     ///< Reference renderer only.
-    Cuda = 2,    ///< CUDA only (fails when unavailable).
+    Cuda = 2,    ///< CUDA only (Metal on macOS; HIP when HIP-only).
     OpenCl = 3,  ///< OpenCL only (fails when unavailable).
+    Hip = 4,     ///< AMD HIP only (fails when unavailable).
 };
 
 class HostContext {
@@ -53,7 +54,7 @@ public:
     struct RendererLease {
         std::shared_ptr<render::IRenderer> renderer;  ///< Never null on success.
         std::shared_ptr<ThreadPool> pool;             ///< The pool the renderer may reference.
-        std::string backend;                          ///< "cuda", "opencl" or "cpu".
+        std::string backend;                          ///< "cuda", "hip", "opencl" or "cpu".
     };
 
     /// The singleton, created on first call.
@@ -74,13 +75,13 @@ public:
     [[nodiscard]] ThreadPool& threadPool() noexcept { return *m_pool; }
     [[nodiscard]] std::shared_ptr<ThreadPool> threadPoolShared() noexcept { return m_pool; }
 
-    /// Obtain a renderer for `pref`.  "Auto" walks cuda -> opencl -> cpu and
-    /// returns the first that works; an explicit preference fails with Gpu /
-    /// Unsupported when that backend is unavailable.  The CPU backend can
+    /// Obtain a renderer for `pref`.  "Auto" walks cuda -> hip -> opencl -> cpu
+    /// and returns the first that works; an explicit preference fails with Gpu
+    /// / Unsupported when that backend is unavailable.  The CPU backend can
     /// only fail on allocation failure.
     Result<RendererLease> acquireRenderer(RenderDevicePreference pref);
 
-    /// Same, by backend name ("auto", "cuda", "opencl", "cpu").
+    /// Same, by backend name ("auto", "cuda", "hip", "opencl", "cpu").
     Result<RendererLease> acquireRenderer(std::string_view backend);
 
     /// State of a backend as far as this context knows: true after a
@@ -92,7 +93,7 @@ public:
     /// it never failed).
     [[nodiscard]] std::string backendFailure(std::string_view backend) const;
 
-    /// Canonical name for a preference ("auto", "cpu", "cuda", "opencl").
+    /// Canonical name for a preference ("auto", "cpu", "cuda", "hip", "opencl").
     [[nodiscard]] static const char* preferenceName(RenderDevicePreference pref) noexcept;
 
 private:
@@ -114,7 +115,12 @@ private:
 
     std::shared_ptr<ThreadPool> m_pool;
     mutable std::mutex m_mutex;
-    Backend m_backends[3];  ///< cuda, opencl, cpu.
+#if defined(__APPLE__)
+    static constexpr int kBackendSlotCount = 3;
+#else
+    static constexpr int kBackendSlotCount = 4;
+#endif
+    Backend m_backends[kBackendSlotCount];  ///< cuda, hip, opencl, cpu (or metal, opencl, cpu on macOS).
 };
 
 }  // namespace osv::premiere

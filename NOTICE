@@ -8,6 +8,7 @@ sponsored by SZ DJI Technology Co., Ltd. ("DJI"), Adobe Inc. or Blackmagic
 Design Pty. Ltd.  DJI, Osmo and Osmo 360 are trademarks of DJI; Adobe, Premiere
 Pro and After Effects are trademarks of Adobe; DaVinci Resolve is a trademark
 of Blackmagic Design; NVIDIA and CUDA are trademarks of NVIDIA Corporation;
+AMD, Radeon and ROCm are trademarks of Advanced Micro Devices, Inc.;
 Apple, macOS and Metal are trademarks of Apple Inc.; Windows is a trademark of
 Microsoft Corporation; OpenCL is a trademark of Apple Inc. used by permission
 by Khronos.  All other trademarks belong to their owners.  These names are
@@ -171,6 +172,13 @@ Third-party components
   plug-ins; the licence travels inside OpenOSV.ofx.bundle.
 * NVIDIA CUDA Runtime               NVIDIA EULA        (statically linked cudart in osvtool,
                                                         the Premiere importer and OpenOSV.ofx)
+* AMD HIP runtime (amdhip64)        MIT                https://github.com/ROCm/clr
+  Only in builds with OSV_ENABLE_HIP.  Loaded from the user's own AMD
+  installation at run time; not redistributed here.
+* ROCm device library               NCSA               https://github.com/ROCm/llvm-project
+  Copyright (c) 2014-2016 Advanced Micro Devices, Inc.  Compiled into the HIP
+  kernels, with parts of the HIP headers (MIT), in builds with OSV_ENABLE_HIP.
+  Its licence is in cmake/licenses/ROCm-Device-Libs.txt.
 
 The Premiere Pro plug-ins are built against the Adobe Premiere Pro and After
 Effects SDKs, which are not redistributable and are not in this repository;

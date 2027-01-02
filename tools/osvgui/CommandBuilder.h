@@ -30,9 +30,46 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace osvgui {
+
+/// One Windows DXGI hardware graphics adapter discovered at startup.
+struct DxgiAdapterInfo {
+    int index = 0;
+    std::string name;
+    std::uint32_t vendorId = 0;
+    std::uint64_t vramMB = 0;
+};
+
+/// One compute GPU device reported by `osvtool --version` for CUDA/HIP/OpenCL.
+struct GpuDeviceInfo {
+    int index = 0;
+    std::string name;
+};
+
+/// Hardware-verified encoder capabilities probed on the active GPU at startup
+/// (and whenever the user switches Encoder or Encoder GPU).
+struct EncoderCaps {
+    bool probedAmf = false;
+    bool amfUsageHq = true;      ///< -usage high_quality accepted on 10-bit p010le
+    bool amfPreanalysis = true;  ///< -preanalysis true accepted on 10-bit p010le
+    bool amfQvbr = true;         ///< -rc qvbr actually responds to -qvbr_quality_level (RDNA3+ / VCN 4.0+)
+    bool amfHqvbr = true;        ///< -rc hqvbr actually responds to -b:v (RDNA3+ / VCN 4.0+)
+    bool amfBFrames = true;      ///< -bf 2 accepted on hevc_amf
+
+    bool probedNvenc = false;
+    bool nvencTuneUhq = true;      ///< -tune uhq accepted (Ada / Blackwell, RTX 40/50)
+    bool nvencBFrames = true;      ///< -bf 2 + -b_ref_mode middle accepted (Turing+, RTX 20+)
+    bool nvencTemporalAq = true;   ///< -temporal-aq 1 accepted on HEVC
+    bool nvencSplitEncode = true;  ///< -split_encode_mode forced accepted (FFmpeg 7.1+ / NVENC SDK 12+)
+
+    bool probedQsv = false;
+    bool qsvLowPower = true;         ///< -low_power 1 accepted on 10-bit hevc_qsv
+    bool qsvExtbrcLookahead = true;  ///< -extbrc 1 -look_ahead_depth 20 accepted on 10-bit hevc_qsv
+    bool qsvBFrames = true;          ///< -bf 2 accepted on 10-bit hevc_qsv
+};
 
 /// What the osvtool (and ffmpeg) at hand can do - found by probing them
 /// once at start-up (Toolchain in the app).
@@ -40,6 +77,19 @@ struct ToolCaps {
     /// `osvtool render --help` mentions spherical-metadata: the 360 tag
     /// option exists (--no-spherical-metadata switches it off).
     bool sphericalMetadata = false;
+    /// Backends reported by `osvtool --version`'s `modules : ...` line.
+    bool probedBackends = false;
+    bool hasCuda = false;
+    bool hasHip = false;
+    bool hasOpenCl = false;
+    /// Compute GPU devices reported by `osvtool --version` per backend.
+    std::vector<GpuDeviceInfo> cudaDevices;
+    std::vector<GpuDeviceInfo> hipDevices;
+    std::vector<GpuDeviceInfo> openclDevices;
+    /// Windows DXGI hardware adapters in ordinal order (empty on non-Windows).
+    std::vector<DxgiAdapterInfo> dxgiAdapters;
+    /// Hardware-verified AMF / NVENC feature support for the active GPU.
+    EncoderCaps encoder;
     /// The encoder the probe found working with this ffmpeg ("" = unknown:
     /// --codec is then left to osvtool's default).
     std::string autoCodec;
@@ -114,6 +164,21 @@ enum class ShellStyle {
 /// One argument quoted for a POSIX shell: unchanged when it holds only
 /// safe characters, else in single quotes ('\'' for a quote inside).
 [[nodiscard]] std::string quotePosixArg(std::string_view arg);
+
+/// Environment variable overrides (KEY, VALUE) applied to the child osvtool
+/// process for codec-specific FFmpeg tuning (OPENOSV_NVENC_EXTRA,
+/// OPENOSV_AMF_EXTRA, OPENOSV_QSV_EXTRA, OPENOSV_X265_EXTRA,
+/// OPENOSV_AMF_ADAPTER).
+using EnvOverrides = std::vector<std::pair<std::string, std::string>>;
+
+/// The environment overrides active for `settings` and `caps` (empty when
+/// using all built-in defaults or writing stills).
+[[nodiscard]] EnvOverrides buildRenderEnv(const GuiSettings& settings, const ToolCaps& caps);
+
+/// `argv` (executable first) as one command line in `style`, prefixed with
+/// any `env` assignments so pasting into a terminal reproduces the exact run.
+[[nodiscard]] std::string formatCommandWithEnv(const EnvOverrides& env, const std::vector<std::string>& argv,
+                                               ShellStyle style);
 
 /// `argv` (executable first) as one command line in `style`.
 [[nodiscard]] std::string joinCommandLine(const std::vector<std::string>& argv, ShellStyle style);

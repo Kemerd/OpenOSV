@@ -1164,7 +1164,13 @@ void SteadyStage::runJob(const SteadyRequest& job, const std::string& key, std::
             // (bit-identical either way): the verdict is cached on disk and
             // must not depend on whether a neural model happens to be present.
             render::ParallaxWarpParams rp;
-            rp.backend = render::FlowBackendKind::ClassicalCuda;
+            if (render::cudaFlowBackendFactory() != nullptr) {
+                rp.backend = render::FlowBackendKind::ClassicalCuda;
+            } else if (render::hipFlowBackendFactory() != nullptr) {
+                rp.backend = render::FlowBackendKind::ClassicalHip;
+            } else {
+                rp.backend = render::FlowBackendKind::ClassicalCuda;
+            }
             // Always through the calibration's occlusion mask, whatever
             // Hide Mount says for the stitch: the rotation is a property of
             // the rig, its cache key (rotationKey) names the file and the rig

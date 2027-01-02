@@ -27,7 +27,7 @@ if(CMAKE_HOST_APPLE)
 endif()
 
 project(openosv
-        VERSION 0.6.5
+        VERSION 0.6.5.2
         DESCRIPTION "Independent open-source DJI Osmo 360 .OSV parser, stitcher, reframer and HDR colour pipeline"
         HOMEPAGE_URL "https://github.com/Kemerd/OpenOSV"
         LANGUAGES C CXX)
@@ -36,6 +36,7 @@ project(openosv
 #  Build options
 # -----------------------------------------------------------------------------
 option(OSV_ENABLE_CUDA     "Build the CUDA renderer backend"                    ON)
+option(OSV_ENABLE_HIP      "Build the AMD HIP renderer and GPU analysis backend" OFF)
 option(OSV_ENABLE_OPENCL   "Build the OpenCL renderer backend"                  ON)
 option(OSV_ENABLE_METAL    "Build the Metal renderer backend (macOS only)"      ON)
 option(OSV_BUILD_TESTS     "Build the Catch2 test-suite"                        ON)
@@ -84,6 +85,9 @@ include(EmbedKernel)
 
 if(OSV_ENABLE_CUDA)
   include(OsvCuda)
+endif()
+if(OSV_ENABLE_HIP)
+  include(OsvHip)
 endif()
 if(OSV_ENABLE_OPENCL)
   include(OsvOpenCL)
@@ -176,6 +180,7 @@ endif()
 # -----------------------------------------------------------------------------
 message(STATUS "OpenOSV ${PROJECT_VERSION}")
 message(STATUS "  CUDA backend   : ${OSV_ENABLE_CUDA}")
+message(STATUS "  HIP backend    : ${OSV_ENABLE_HIP}")
 message(STATUS "  OpenCL backend : ${OSV_ENABLE_OPENCL}")
 if(APPLE)
   message(STATUS "  Metal backend  : ${OSV_ENABLE_METAL}")

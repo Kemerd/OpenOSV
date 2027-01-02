@@ -15,6 +15,9 @@
 #if defined(OSV_HAVE_CUDA)
 #include "osv/render/CudaRenderer.h"
 #endif
+#if defined(OSV_HAVE_HIP)
+#include "osv/render/HipRenderer.h"
+#endif
 #if defined(OSV_HAVE_OPENCL)
 #include "osv/render/OpenClRenderer.h"
 #endif
@@ -79,6 +82,9 @@ int printVersion(CommandContext& ctx) {
 #if defined(OSV_HAVE_CUDA)
     std::printf(" render_cuda");
 #endif
+#if defined(OSV_HAVE_HIP)
+    std::printf(" render_hip");
+#endif
 #if defined(OSV_HAVE_OPENCL)
     std::printf(" render_opencl");
 #endif
@@ -107,6 +113,24 @@ void printBackendDiagnostics() {
             std::printf("  cuda    : %s\n", osv::render::CudaRenderer::deviceName(0).c_str());
         } else {
             std::printf("  cuda    : unavailable (%s)\n", reason.c_str());
+        }
+    }
+#endif
+#if defined(OSV_HAVE_HIP)
+    {
+        std::string reason;
+        if (osv::render::HipRenderer::available(&reason)) {
+            const int count = osv::render::HipRenderer::deviceCount();
+            for (int i = 0; i < count; ++i) {
+                if (count == 1) {
+                    std::printf("  hip     : %s\n", osv::log::safe(osv::render::HipRenderer::deviceName(i)).c_str());
+                } else {
+                    std::printf("  hip     : [%d] %s\n", i,
+                                osv::log::safe(osv::render::HipRenderer::deviceName(i)).c_str());
+                }
+            }
+        } else {
+            std::printf("  hip     : unavailable (%s)\n", osv::log::safe(reason).c_str());
         }
     }
 #endif

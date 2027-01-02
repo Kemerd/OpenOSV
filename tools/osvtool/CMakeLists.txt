@@ -41,6 +41,7 @@ target_sources(osvtool PRIVATE
   "${_osvtool_importer}/FlareStage.cpp"
   "${_osvtool_importer}/ProtectorGuard.cpp"
   "${_osvtool_importer}/ImporterAudio.cpp"
+  "${_osvtool_importer}/AudioExport.cpp"
   "${_osvtool_importer}/ImporterGpuFrame.cpp"
   # No direct GPU path outside Premiere (the Open 360 Reframe effect's).
   "${_osvtool_importer}/EngineNoDirect.cpp"
@@ -55,6 +56,7 @@ target_include_directories(osvtool PRIVATE "${_osvtool_importer}")
 target_compile_definitions(osvtool PRIVATE OSV_CLIP_ENGINE_WITHOUT_PREMIERE=1)
 if(TARGET osv_ffmpeg)
   target_link_libraries(osvtool PRIVATE osv_ffmpeg)  # the clip engine decodes its own audio track
+  target_compile_definitions(osvtool PRIVATE OSV_HAVE_FFMPEG=1)
 endif()
 if(WIN32 AND OSV_ENABLE_CUDA)
   # The clip engine drives NVDEC through the CUDA DRIVER API.  nvcuda.dll
@@ -64,6 +66,14 @@ if(WIN32 AND OSV_ENABLE_CUDA)
   # device first, as the plug-ins do) and renders with OpenCL or the CPU.
   target_link_libraries(osvtool PRIVATE CUDA::cuda_driver delayimp)
   target_link_options(osvtool PRIVATE "/DELAYLOAD:nvcuda.dll")
+endif()
+if(WIN32 AND OSV_ENABLE_HIP)
+  # Delay-load amdhip64_6.dll as well (paired with HipDelayLoad.cpp's failure
+  # hook for clang++ -x hip's static fatbin registration), so a combined
+  # openosv-remix binary starts cleanly on NVIDIA-only Windows PCs without
+  # an AMD ROCm / Adrenalin HIP runtime installed.
+  target_link_libraries(osvtool PRIVATE delayimp)
+  target_link_options(osvtool PRIVATE "/DELAYLOAD:amdhip64_6.dll")
 endif()
 
 set_target_properties(osvtool PROPERTIES FOLDER "tools")
@@ -76,4 +86,12 @@ if(WIN32)
   add_custom_command(TARGET osvtool POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:osvtool> $<TARGET_FILE_DIR:osvtool>
     COMMAND_EXPAND_LISTS)
+endif()
+
+# Copy the bundled .cube 3D LUTs next to the binaries so portable packages
+# include them automatically.
+if(EXISTS "${CMAKE_SOURCE_DIR}/luts")
+  add_custom_command(TARGET osvtool POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:osvtool>/luts"
+    COMMENT "Copying 3D LUTs to $<TARGET_FILE_DIR:osvtool>/luts")
 endif()

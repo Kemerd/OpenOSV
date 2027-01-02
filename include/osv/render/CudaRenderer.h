@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace osv::render {
 
@@ -27,6 +28,26 @@ public:
     /// Create a renderer on CUDA device `deviceIndex`.  Fails with Gpu when no
     /// usable device exists (the reason is in the error message).
     static Result<std::unique_ptr<CudaRenderer>> create(int deviceIndex = 0);
+
+    /// Create a renderer matching an explicit index ("0", "1", ...) or
+    /// case-insensitive name/arch substring (e.g. "4090", "rtx", "sm_89").
+    static Result<std::unique_ptr<CudaRenderer>> create(std::string_view deviceSelector);
+
+    /// Set the process-wide preferred CUDA device selector (from `--gpu`).
+    /// Empty or "auto" clears the override so `OSV_CUDA_DEVICE` or automatic
+    /// discrete/largest-VRAM selection is used.
+    static void setPreferredDevice(std::string deviceSelector);
+
+    /// Currently configured preferred CUDA device selector.
+    [[nodiscard]] static std::string preferredDevice();
+
+    /// Resolve a selector ("auto", ordinal, or name substring) to a valid
+    /// CUDA device ordinal, or return an error listing available CUDA devices.
+    static Result<int> resolveDeviceSelector(std::string_view deviceSelector);
+
+    /// Preferred CUDA device ordinal: honours `setPreferredDevice()` and
+    /// `OSV_CUDA_DEVICE`, otherwise favours discrete GPUs with largest VRAM.
+    static int preferredDeviceIndex();
 
     /// True when at least one CUDA device with compute capability >= 5.0 is
     /// present and the driver is new enough for the runtime.  `reason` (may
@@ -42,6 +63,10 @@ public:
     Result<ImageRGBAf> render(const RenderJob& job) override;
     /// Reuses `out`'s allocation across same-sized frames (IRenderer::renderInto).
     Status renderInto(const RenderJob& job, ImageRGBAf& out) override;
+    [[nodiscard]] bool supportsRgb48() const noexcept override { return true; }
+    Status renderIntoRgb48(const RenderJob& job, Rgb48Buffer& outRgb48) override;
+    [[nodiscard]] bool supportsP010() const noexcept override { return true; }
+    Status renderIntoP010(const RenderJob& job, Rgb48Buffer& outP010) override;
     [[nodiscard]] const char* name() const noexcept override { return "cuda"; }
 
     /// Render and leave the result on the device.  Returns the float4 buffer
@@ -49,6 +74,13 @@ public:
     /// renderer and stays valid until the next render call or destruction.
     /// This is the entry point the Premiere effect will use.
     Result<void*> renderToDevice(const RenderJob& job, std::size_t* pitchBytes);
+
+    /// Single-pass GPU stitch directly into caller-owned CUDA device p010le
+    /// planes (e.g. an FFmpeg AV_PIX_FMT_CUDA NVENC surface) with zero D2H copy.
+    /// Synchronises the renderer stream before returning so the planes are
+    /// immediately readable on any stream in the same CUDA context.
+    Status renderToDeviceP010(const RenderJob& job, std::uint16_t* dstY, std::size_t yPitchBytes, std::uint16_t* dstUV,
+                              std::size_t uvPitchBytes);
 
     /// CUDA device ordinal this renderer runs on.
     [[nodiscard]] int deviceIndex() const noexcept;

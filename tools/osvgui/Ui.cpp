@@ -97,6 +97,30 @@ std::string qualityLabel(float value) {
     return format("%d  \xC2\xB7  %s", crf, grade);
 }
 
+std::string framesOrOffLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Off") : format("%d frames", n);
+}
+
+std::string gopOrAutoLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Auto") : format("%d frames", n);
+}
+
+std::string intSliderLabel(float value) {
+    return std::to_string(static_cast<int>(std::lround(value)));
+}
+
+std::string intOrAutoLabel(float value) {
+    const int n = static_cast<int>(std::lround(value));
+    return n <= 0 ? std::string("Auto") : std::to_string(n);
+}
+
+std::string aqStrengthFloatLabel(float value) {
+    const double rounded = std::round(static_cast<double>(value) * 10.0) / 10.0;
+    return format("%.1f", rounded);
+}
+
 /// Draw text with the bold face at `size`.
 void boldText(const char* text, float size, const ImVec4& colour) {
     ImGui::PushFont(style::fonts().bold, size);
@@ -485,6 +509,64 @@ void App::pollToolchain() {
     if (!m_tools.encoderCache.ffmpegPath.empty()) {
         m_settings.encoderCache = m_tools.encoderCache;
     }
+    // Auto-clear any saved encoder options that the active GPU does not support.
+    const EncoderCaps& ec = m_tools.caps.encoder;
+    if (ec.probedAmf) {
+        if (!ec.amfUsageHq && m_settings.amfUsage == "high_quality") {
+            m_settings.amfUsage.clear();
+            appendLog("AMF: reset Usage from High Quality to Default (unsupported on this GPU for 10-bit HEVC).",
+                      kLogNote);
+        }
+        if (!ec.amfPreanalysis && m_settings.amfPreanalysis == "true") {
+            m_settings.amfPreanalysis.clear();
+            m_settings.amfPaLookahead = 0;
+            appendLog("AMF: disabled Pre-analysis (unsupported on this GPU for 10-bit HEVC).", kLogNote);
+        }
+        if ((!ec.amfQvbr && m_settings.amfRc == "qvbr") || (!ec.amfHqvbr && m_settings.amfRc == "hqvbr")) {
+            const std::string prev = m_settings.amfRc;
+            m_settings.amfRc = "vbr_peak";
+            appendLog("AMF: switched Rate control from " + prev +
+                          " to VBR Peak (this GPU ignores bitrate/quality caps in " + prev + ").",
+                      kLogNote);
+        }
+        if (!ec.amfBFrames && !m_settings.amfBFrames.empty() && m_settings.amfBFrames != "0") {
+            m_settings.amfBFrames = "0";
+            appendLog("AMF: set B-frames to 0 (unsupported on this GPU for HEVC).", kLogNote);
+        }
+    }
+    if (ec.probedNvenc) {
+        if (!ec.nvencTuneUhq && m_settings.nvencTune == "uhq") {
+            m_settings.nvencTune = "hq";
+            appendLog("NVENC: switched Tune from UHQ to HQ (UHQ requires RTX 40/50).", kLogNote);
+        }
+        if (!ec.nvencBFrames && m_settings.nvencBFrames != "0") {
+            m_settings.nvencBFrames = "0";
+            m_settings.nvencBRefMode.clear();
+            appendLog("NVENC: disabled HEVC B-frames (unsupported on this GPU).", kLogNote);
+        }
+        if (!ec.nvencTemporalAq && m_settings.nvencTemporalAq) {
+            m_settings.nvencTemporalAq = false;
+            appendLog("NVENC: disabled Temporal AQ (unsupported on this GPU for HEVC).", kLogNote);
+        }
+        if (!ec.nvencSplitEncode && !m_settings.nvencSplitEncode.empty()) {
+            m_settings.nvencSplitEncode.clear();
+            appendLog("NVENC: reset Split-frame encode to Auto (unsupported by this FFmpeg/driver).", kLogNote);
+        }
+    }
+    if (ec.probedQsv) {
+        if (!ec.qsvLowPower && m_settings.qsvLowPower == "true") {
+            m_settings.qsvLowPower.clear();
+            appendLog("QSV: reset Low-power mode to Auto (unsupported on this GPU for 10-bit HEVC).", kLogNote);
+        }
+        if (!ec.qsvExtbrcLookahead && m_settings.qsvLookahead > 0) {
+            m_settings.qsvLookahead = 0;
+            appendLog("QSV: disabled ExtBRC lookahead depth (unsupported on this GPU for 10-bit HEVC).", kLogNote);
+        }
+        if (!ec.qsvBFrames && !m_settings.qsvBFrames.empty() && m_settings.qsvBFrames != "0") {
+            m_settings.qsvBFrames = "0";
+            appendLog("QSV: set B-frames to 0 (unsupported on this GPU for 10-bit HEVC).", kLogNote);
+        }
+    }
     if (m_reprobe) {
         m_reprobe = false;
         m_toolchain.start(m_settings);
@@ -698,14 +780,15 @@ void App::startNextClip() {
     // ---- start osvtool ---------------------------------------------------------------------------
     const std::vector<std::string> args =
         buildRenderArgs(m_batch.settings, m_batch.caps, pathToUtf8(next->path), pathToUtf8(output));
+    const EnvOverrides env = buildRenderEnv(m_batch.settings, m_batch.caps);
     std::vector<std::string> argv{pathToUtf8(m_batch.osvtool)};
     argv.insert(argv.end(), args.begin(), args.end());
     appendLog(next->name, kLogHeading);
-    appendLog(joinCommandLine(argv, nativeShellStyle()), kLogNote);
+    appendLog(formatCommandWithEnv(env, argv, nativeShellStyle()), kLogNote);
 
     m_batch.outputExisted = fs::exists(output, ec);
     std::string error;
-    if (!m_runner.start(m_batch.osvtool, args, &error)) {
+    if (!m_runner.start(m_batch.osvtool, args, &error, env)) {
         next->status = ClipStatus::Failed;
         next->message = error;
         ++m_batch.finished;
@@ -848,7 +931,7 @@ std::string App::previewCommand() const {
                                                                     outputFileName(m_settings, fs::path("CLIP.OSV")))
                                                   : buildRenderArgs(m_settings, m_tools.caps, clip);
         argv.insert(argv.end(), args.begin(), args.end());
-        return joinCommandLine(argv, nativeShellStyle());
+        return formatCommandWithEnv(buildRenderEnv(m_settings, m_tools.caps), argv, nativeShellStyle());
     } catch (...) {
         return {};
     }
@@ -1446,33 +1529,67 @@ void App::drawOutputCard(float) {
     const bool editable = !m_batch.active;
     ui::sectionHeader("Output");
     ui::beginCard("##outputCard");
-    ui::segmentedChoice("##mode", kModes, s.mode, ImGui::GetContentRegionAvail().x, editable);
+    ui::segmentedChoice(
+        "##mode", kModes, s.mode, ImGui::GetContentRegionAvail().x, editable,
+        "Choose between a full 360-degree equirectangular video or a fixed flat (reframed) camera view.\n\n"
+        "Recommendations:\n"
+        "- 360 equirect: For YouTube 360, VR headsets, or further reframing in Premiere / Resolve.\n"
+        "- Reframed: For standard flat 16:9 or 9:16 social videos straight from the .OSV clip.");
 
     if (s.mode == "equirect") {
-        const float w = ui::rowLabel("Size", editable);
+        const float w = ui::rowLabel(
+            "Size", editable,
+            "Output resolution of the 2:1 equirectangular 360 stitch.\n\n"
+            "Recommendations:\n"
+            "- Native / 8K (7680x3840): Best sharpness for YouTube 8K 360, VR headsets, and archival.\n"
+            "- 6K / 4K: Much faster exports and smaller files for mobile viewing or drafts.");
         ui::comboChoice("##equirectSize", kEquirectSizes, s.equirectSize, w, editable);
         ui::caption(s.equirectSize == "native" ? "Native keeps the camera's own resolution."
                                                : "The whole sphere, 2:1. Every 360 player and editor takes it.");
     } else {
-        float w = ui::rowLabel("Size", editable);
+        float w = ui::rowLabel(
+            "Size", editable,
+            "Resolution and aspect ratio of the reframed flat video.\n\n"
+            "Recommendations:\n"
+            "- 4K UHD (3840x2160): Best detail for YouTube and TV playback.\n"
+            "- Full HD (1920x1080): Fast sharing and smaller files.\n"
+            "- Vertical (1080x1920): Ready for Shorts, Reels, and TikTok.");
         ui::comboChoice("##reframeSize", kReframeSizes, s.reframeSize, w, editable);
-        w = ui::rowLabel("View", editable);
+        w = ui::rowLabel(
+            "View", editable,
+            "Virtual lens projection preset for reframing.\n\n"
+            "Recommendations:\n"
+            "- Wide / Dewarping: Natural action-cam look with minimal straight-line bending.\n"
+            "- Ultra wide: Immersive POV for sports and tight interiors.\n"
+            "- Crystal ball / Asteroid: Creative tiny-planet effects.\n"
+            "- Custom field of view: Exact rectilinear FOV slider.");
         ui::comboChoice("##view", kViews, s.view, w, editable);
 
         // Angles, whole degrees (what the eye can tell apart in a view).
-        const auto angle = [&](const char* label, const char* id, double& target, float lo, float hi, float reset) {
-            const float width = ui::rowLabel(label, editable);
+        const auto angle = [&](const char* label, const char* id, double& target, float lo, float hi, float reset,
+                               const char* tip) {
+            const float width = ui::rowLabel(label, editable, tip);
             float value = static_cast<float>(target);
             if (ui::slider(id, &value, lo, hi, reset, width, &degrees, editable)) {
                 target = std::round(value);
             }
         };
         if (s.view == "custom") {
-            angle("Field of view", "##fov", s.fov, 20.0f, 170.0f, 90.0f);
+            angle("Field of view", "##fov", s.fov, 20.0f, 170.0f, 90.0f,
+                  "Horizontal rectilinear field of view in degrees (20-170). Double-click slider to reset.\n\n"
+                  "Recommendations:\n"
+                  "- Natural / cinematic framing: 70-95 deg.\n"
+                  "- Action POV: 100-120 deg.");
         }
-        angle("Pan", "##yaw", s.yaw, -180.0f, 180.0f, 0.0f);
-        angle("Tilt", "##pitch", s.pitch, -90.0f, 90.0f, 0.0f);
-        angle("Roll", "##roll", s.roll, -180.0f, 180.0f, 0.0f);
+        angle("Pan", "##yaw", s.yaw, -180.0f, 180.0f, 0.0f,
+              "Horizontal camera heading (yaw, -180 to +180 deg). Double-click slider to reset to 0.\n\n"
+              "Use to aim forward (0 deg), backward (+/-180 deg), or toward either side.");
+        angle("Tilt", "##pitch", s.pitch, -90.0f, 90.0f, 0.0f,
+              "Vertical camera pitch (-90 down to +90 up). Double-click slider to reset to 0.\n\n"
+              "Use to level the horizon or frame subjects above/below the camera.");
+        angle("Roll", "##roll", s.roll, -180.0f, 180.0f, 0.0f,
+              "Camera bank/roll rotation (-180 to +180 deg). Double-click slider to reset to 0.\n\n"
+              "Leave at 0 deg for a level horizon, or adjust for Dutch-angle framing.");
         if (s.yaw != 0.0 || s.pitch != 0.0 || s.roll != 0.0) {
             if (ui::button("Straighten up", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, editable)) {
                 s.yaw = 0.0;
@@ -1493,7 +1610,14 @@ void App::drawColourCard(float) {
     if (s.useUserDefaults) {
         ui::caption("From your Premiere defaults.");
     }
-    ui::segmentedChoice("##color", kColors, s.color, ImGui::GetContentRegionAvail().x, editable);
+    ui::segmentedChoice(
+        "##color", kColors, s.color, ImGui::GetContentRegionAvail().x, editable,
+        "Output colour space and HDR transfer function.\n\n"
+        "Recommendations:\n"
+        "- Auto: Outputs HDR10 (PQ) for D-Log M clips and SDR (Rec.709) for standard clips.\n"
+        "- HDR10 (PQ): Best for YouTube HDR, HDR TVs, and Apple Vision Pro.\n"
+        "- HLG: HDR that also looks natural on SDR monitors and VR headsets.\n"
+        "- SDR (Rec.709): Universal compatibility for social media and non-HDR screens.");
     const char* note = "D-Log M clips come out HDR10. SDR clips stay SDR.";
     if (s.color == "pq") {
         note = "Rec.2100 PQ: what YouTube HDR and HDR TVs expect.";
@@ -1504,11 +1628,22 @@ void App::drawColourCard(float) {
     }
     ui::caption(note);
     if (s.color != "709") {
-        const float w = ui::rowLabel("HDR style", editable);
+        const float w = ui::rowLabel(
+            "HDR style", editable,
+            "Tone-mapping curve used when rendering HDR10 (PQ) or HLG from D-Log M.\n\n"
+            "Recommendations:\n"
+            "- Sunny outdoor scenes: ACES 2 Bright (vibrant highlights).\n"
+            "- Indoor / high-contrast / night: ACES 2 Detailed (preserves highlight & shadow texture).\n"
+            "- Broadcast / neutral grading: BT.2408 Natural, Punchy, or Neutral.");
         ui::comboChoice("##tone", kTones, s.tone, w, editable);
     }
     if (s.color == "709" || s.color == "auto") {
-        const float w = ui::rowLabel("SDR look", editable);
+        const float w = ui::rowLabel(
+            "SDR look", editable,
+            "Colour rendering style for Rec.709 SDR outputs.\n\n"
+            "Recommendations:\n"
+            "- Ready-to-share punchy colour: DJI Studio.\n"
+            "- Neutral / balanced base for further grading: Standard.");
         ui::comboChoice("##look", kLooks, s.look, w, editable);
     }
     ui::endCard();
@@ -1520,11 +1655,29 @@ void App::drawMotionCard(float) {
     const bool own = editable && !s.useUserDefaults;
     ui::sectionHeader("Motion and stitch");
     ui::beginCard("##motionCard");
-    const float w = ui::rowLabel("Stabilisation", own);
+    const float w = ui::rowLabel(
+        "Stabilisation", own,
+        "Gyro-based camera stabilisation applied during stitching.\n\n"
+        "Recommendations:\n"
+        "- Smooth + horizon lock (default): Best all-rounder for walking, travel, and VR comfort.\n"
+        "- Horizon lock: Keeps the horizon level while following your turns immediately.\n"
+        "- Direction lock: Locks compass heading as well (great for vehicles or steady POV).\n"
+        "- Smooth: Softens jitter without forcing a flat horizon (aerial / rollercoasters).\n"
+        "- Off: Raw unstabilised tripod or locked-mount footage.");
     ui::comboChoice("##stab", kStabs, s.stab, w, own);
-    ui::toggleRow("Remove sun ghosts", &s.flare, own);
+    ui::toggleRow(
+        "Remove sun ghosts", &s.flare, own,
+        "Detects and suppresses internal lens flare / sun-ghost artifacts opposite bright light sources.\n\n"
+        "Recommendations:\n"
+        "- Outdoor sunny shoots: On (default).\n"
+        "- Indoor / night scenes or testing raw lens output: Off (slightly faster).");
     ui::hairline();
-    ui::toggleRow("Use my Premiere defaults", &s.useUserDefaults, editable);
+    ui::toggleRow(
+        "Use my Premiere defaults", &s.useUserDefaults, editable,
+        "Loads your saved Source Settings defaults from Premiere / Resolve (%APPDATA%\\OpenOSV\\defaults.json) via --use-user-defaults.\n\n"
+        "Recommendations:\n"
+        "- On: Guarantees batch renders match your NLE plug-in look, stabilisation, and Native size.\n"
+        "- Off: Uses the exact Colour and Motion controls configured in OpenOSV Studio.");
     ui::caption(s.useUserDefaults
                     ? "Colour, stabilisation and sun ghosts follow the Source Settings you saved as Premiere's "
                       "default. So does Native size."
@@ -1545,7 +1698,13 @@ void App::drawEncodingCard(float) {
     const bool on = editable && video;
 
     // ---- encoder: auto (what the probe found) or a fixed one -------------------------------------
-    float w = ui::rowLabel("Encoder", on);
+    float w = ui::rowLabel(
+        "Encoder", on,
+        "HEVC (10-bit H.265) video encoder used by FFmpeg.\n\n"
+        "Recommendations:\n"
+        "- Fast GPU exports: NVIDIA NVENC, AMD AMF, or Intel Quick Sync.\n"
+        "- Archival / smallest file at highest quality: CPU (x265) (much slower).\n"
+        "- Auto picks the best working hardware encoder found on this PC.");
     const auto labelFor = [&](const Choice& c) -> std::string {
         if (std::string_view(c.token) == "auto") {
             if (!m_haveTools || m_toolchain.probing()) {
@@ -1577,7 +1736,14 @@ void App::drawEncodingCard(float) {
             }
             ImGui::PushStyleColor(ImGuiCol_Text, listed ? p.text : p.text3);
             if (ImGui::Selectable(label.c_str(), selected)) {
-                s.codec = c.token;
+                if (s.codec != c.token) {
+                    s.codec = c.token;
+                    if (m_toolchain.probing()) {
+                        m_reprobe = true;
+                    } else {
+                        m_toolchain.start(s);
+                    }
+                }
             }
             ImGui::PopStyleColor();
             if (selected) {
@@ -1588,18 +1754,965 @@ void App::drawEncodingCard(float) {
     }
     ImGui::EndDisabled();
 
+    // ---- encoder GPU (for hardware encoders: AMF / NVENC / QSV) -----------------------------------
+    const std::string activeCodec = effectiveCodec(s, m_tools.caps);
+    const bool isAmf = activeCodec.find("amf") != std::string::npos;
+    const bool isNvenc = activeCodec.find("nvenc") != std::string::npos;
+    const bool isQsv = activeCodec.find("qsv") != std::string::npos;
+    const bool isX265 = activeCodec == "libx265";
+    if (isAmf || isNvenc || isQsv) {
+        const auto encGpuLabel = [&](const Choice& c) -> std::string {
+            if (c.token[0] == '\0') {
+                if (isAmf) {
+                    const DxgiAdapterInfo* bestAmd = nullptr;
+                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                        if (a.vendorId == 0x1002u && (!bestAmd || a.vramMB > bestAmd->vramMB)) {
+                            bestAmd = &a;
+                        }
+                    }
+                    if (bestAmd) {
+                        return format("Auto  \xC2\xB7  [%d] %s (%.1f GB)", bestAmd->index, bestAmd->name.c_str(),
+                                      static_cast<double>(bestAmd->vramMB) / 1024.0);
+                    }
+                    return "Auto (Discrete AMD GPU)";
+                }
+                if (isQsv) {
+                    for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                        if (a.vendorId == 0x8086u) {
+                            return format("Auto  \xC2\xB7  [%d] %s", a.index, a.name.c_str());
+                        }
+                    }
+                    return "Auto (Default QSV GPU)";
+                }
+                if (isNvenc && m_tools.caps.cudaDevices.size() == 1) {
+                    return format("Auto  \xC2\xB7  [%d] %s", m_tools.caps.cudaDevices.front().index,
+                                  m_tools.caps.cudaDevices.front().name.c_str());
+                }
+                return "Auto (Default NVENC GPU)";
+            }
+            const int idx = std::atoi(c.token);
+            if (isNvenc) {
+                for (const GpuDeviceInfo& g : m_tools.caps.cudaDevices) {
+                    if (g.index == idx) {
+                        return format("[%d] %s", g.index, g.name.c_str());
+                    }
+                }
+                return c.label;
+            }
+            for (const DxgiAdapterInfo& a : m_tools.caps.dxgiAdapters) {
+                if (a.index == idx) {
+                    return format("[%d] %s (%.1f GB)", a.index, a.name.c_str(),
+                                  static_cast<double>(a.vramMB) / 1024.0);
+                }
+            }
+            return c.label;
+        };
+        const Choice* curEncGpu = &kGpuIndices[0];
+        for (const Choice& c : kGpuIndices) {
+            if (s.encoderGpu == c.token) {
+                curEncGpu = &c;
+            }
+        }
+        const float egw = ui::rowLabel(
+            "Encoder GPU", on,
+            "Selects which GPU hardware encoder handles compression on multi-GPU or hybrid-laptop systems.\n\n"
+            "Recommendations:\n"
+            "- Leave on Auto to prefer your discrete GPU automatically.\n"
+            "- Pick a specific GPU if you want to offload encoding to an iGPU or second card.");
+        ImGui::BeginDisabled(!on);
+        if (ui::beginCombo("##encoderGpu", encGpuLabel(*curEncGpu).c_str(), egw, on)) {
+            for (const Choice& c : kGpuIndices) {
+                if (c.token[0] != '\0') {
+                    const int idx = std::atoi(c.token);
+                    if (isNvenc && !m_tools.caps.cudaDevices.empty()) {
+                        const bool exists = std::any_of(
+                            m_tools.caps.cudaDevices.begin(), m_tools.caps.cudaDevices.end(),
+                            [idx](const GpuDeviceInfo& g) { return g.index == idx; });
+                        if (!exists) {
+                            continue;
+                        }
+                    } else if ((isAmf || isQsv) && !m_tools.caps.dxgiAdapters.empty()) {
+                        const bool exists = std::any_of(
+                            m_tools.caps.dxgiAdapters.begin(), m_tools.caps.dxgiAdapters.end(),
+                            [idx](const DxgiAdapterInfo& a) { return a.index == idx; });
+                        if (!exists) {
+                            continue;
+                        }
+                    } else if (idx > 3) {
+                        continue;
+                    }
+                }
+                const bool selected = s.encoderGpu == c.token;
+                if (ImGui::Selectable(encGpuLabel(c).c_str(), selected)) {
+                    const bool changed = (s.encoderGpu != c.token);
+                    s.encoderGpu = c.token;
+                    // Clear legacy fields so the unified selector is the single source of truth.
+                    s.amfAdapter.clear();
+                    s.nvencGpu.clear();
+                    if (changed) {
+                        if (m_toolchain.probing()) {
+                            m_reprobe = true;
+                        } else {
+                            m_toolchain.start(s);
+                        }
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
+
     // ---- quality ----------------------------------------------------------------------------------
-    w = ui::rowLabel("Quality", on);
+    w = ui::rowLabel(
+        "Quality", on,
+        "Target visual quality passed to the encoder (NVENC CQ, AMF CQP/QVBR, QSV Global Quality, x265 CRF). Lower values preserve more detail at higher bitrates.\n\n"
+        "Recommendations:\n"
+        "- Archival / re-editing master: 14-16\n"
+        "- High-quality 8K 360 / YouTube HDR: 18-20\n"
+        "- Balanced VR / sharing: 21-24\n"
+        "- Compact files / quick previews: 25-28");
     float crf = static_cast<float>(s.crf);
     if (ui::slider("##crf", &crf, 10.0f, 35.0f, 18.0f, w, &qualityLabel, on)) {
         s.crf = static_cast<int>(std::lround(crf));
     }
     ui::caption("Lower is better and bigger. 18 looks like the source.");
 
-    ui::toggleRow("Keep audio", &s.audio, on);
+    // ---- codec-specific FFmpeg tuning (passed via env vars, no cmd.exe quoting) -------------------
+    const auto comboRow = [&](const char* label, const char* id, std::span<const Choice> choices, std::string& val,
+                              bool enabled, const char* tip = nullptr) {
+        const float cw = ui::rowLabel(label, enabled, tip);
+        ImGui::BeginDisabled(!enabled);
+        if (ui::beginCombo(id, choiceLabel(choices, val), cw, enabled)) {
+            for (const Choice& c : choices) {
+                const bool selected = val == c.token;
+                if (ImGui::Selectable(c.label, selected)) {
+                    val = c.token;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    };
+
+    if (isAmf || isNvenc || isQsv || isX265) {
+        ui::hairline();
+        const ImVec2 hPos = ImGui::GetCursorScreenPos();
+        const float hAvail = ImGui::GetContentRegionAvail().x;
+        const float hHeight = ImGui::GetFrameHeight();
+        if (ImGui::InvisibleButton("##encoderTuningHeader", ImVec2(hAvail, hHeight))) {
+            s.encoderTuningOpen = !s.encoderTuningOpen;
+        }
+        const bool hHovered = ImGui::IsItemHovered();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ui::drawIcon(dl, s.encoderTuningOpen ? ui::Icon::ChevronDown : ui::Icon::ChevronRight,
+                     ImVec2(hPos.x + px(8.0f), hPos.y + hHeight * 0.5f), px(11.0f),
+                     style::u32(hHovered ? p.text : p.text2));
+        const char* tuningTitle = isAmf     ? "AMD AMF tuning"
+                                  : isNvenc ? "NVIDIA NVENC tuning"
+                                  : isQsv   ? "Intel QSV tuning"
+                                            : "Software x265 tuning";
+        ImGui::PushFont(style::fonts().bold, style::kSmallSize);
+        const ImVec2 titleSz = ImGui::CalcTextSize(tuningTitle);
+        dl->AddText(ImVec2(hPos.x + px(20.0f), hPos.y + (hHeight - titleSz.y) * 0.5f),
+                    style::u32(hHovered ? p.text : p.text2), tuningTitle);
+        ImGui::PopFont();
+
+        const EncoderCaps& ec = m_tools.caps.encoder;
+        if (s.encoderTuningOpen && isAmf) {
+            const bool allowUsageHq = !ec.probedAmf || ec.amfUsageHq;
+            const bool allowPa = !ec.probedAmf || ec.amfPreanalysis;
+            const bool allowQvbr = !ec.probedAmf || ec.amfQvbr;
+            const bool allowHqvbr = !ec.probedAmf || ec.amfHqvbr;
+            const bool allowBf = !ec.probedAmf || ec.amfBFrames;
+
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.encoderGpu.clear();
+                s.amfAdapter.clear();
+                s.amfQuality.clear();
+                s.amfUsage.clear();
+                s.amfRc = "cqp";
+                s.amfBitrateMbps = 0;
+                s.amfMaxrateMbps = 0;
+                s.amfBufsizeMbps = 0;
+                s.amfVbaq.clear();
+                s.amfPreanalysis.clear();
+                s.amfPaLookahead = 0;
+                s.amfHighMotionBoost.clear();
+                s.amfPreencode.clear();
+                s.amfGop = 0;
+                s.amfBFrames.clear();
+                s.amfExtra.clear();
+            }
+
+            comboRow("Quality preset", "##amfQuality", kAmfQualities, s.amfQuality, on,
+                     "Controls AMF motion-search depth and compression effort.\n\n"
+                     "Recommendations:\n"
+                     "- Final 8K 360 / YouTube / archival: High Quality or Quality.\n"
+                     "- Balanced speed and quality: Balanced.\n"
+                     "- Fast drafts or previews: Speed.");
+            // Filtered Usage combo (hides High Quality on GPUs that reject it for 10-bit HEVC).
+            {
+                const float uw = ui::rowLabel(
+                    "Usage", on,
+                    "Hardware tuning profile for AMF's internal encoding pipeline.\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360 exports: Default or Transcoding (most reliable across RDNA generations).\n"
+                    "- Maximum quality (RDNA 3/4 where supported): High Quality.\n"
+                    "- Low-latency workflows: Low Latency HQ.");
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##amfUsage", choiceLabel(kAmfUsages, s.amfUsage), uw, on)) {
+                    for (const Choice& c : kAmfUsages) {
+                        if (!allowUsageHq && std::string_view(c.token) == "high_quality") {
+                            continue;
+                        }
+                        const bool selected = s.amfUsage == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.amfUsage = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
+            // Filtered Rate control combo (only exposes modes verified to work on this GPU).
+            {
+                const float rw = ui::rowLabel(
+                    "Rate control", on,
+                    "Determines how AMF distributes bitrate across frames.\n\n"
+                    "Recommendations:\n"
+                    "- CQP: Consistent frame quality driven by the Quality slider (no bitrate cap; great for mastering).\n"
+                    "- VBR Peak: Obeys Target/Max Mbps caps cleanly (best for controlled 8K 360 file sizes, especially on RX 6000 / RDNA 2).\n"
+                    "- QVBR / HQVBR (RDNA 3/4): Quality-targeted VBR with adaptive bitrate limits.");
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##amfRc", choiceLabel(kAmfRcs, s.amfRc), rw, on)) {
+                    for (const Choice& c : kAmfRcs) {
+                        if (!allowQvbr && std::string_view(c.token) == "qvbr") {
+                            continue;
+                        }
+                        if (!allowHqvbr && std::string_view(c.token) == "hqvbr") {
+                            continue;
+                        }
+                        const bool selected = s.amfRc == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.amfRc = c.token;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
+            if (s.amfRc == "hqvbr" || s.amfRc == "vbr_peak") {
+                const float bw = ui::rowLabel(
+                    "Target (Mbps)", on,
+                    "Average target bitrate (-b:v) in megabits per second.\n\n"
+                    "Recommendations:\n"
+                    "- 8K 360 HLG/PQ final export: 120-150 Mbps.\n"
+                    "- 8K 360 archival / high-motion: 160-220 Mbps.\n"
+                    "- 4K 360 or reframed 4K: 45-80 Mbps.\n"
+                    "- 1080p reframed: 15-25 Mbps.");
+                ImGui::SetNextItemWidth(bw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##amfBitrate", &s.amfBitrateMbps, 0, 0)) {
+                    s.amfBitrateMbps = std::clamp(s.amfBitrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                if (s.amfBitrateMbps == 0) {
+                    ui::caption("0 = Auto. Set Target (e.g. 120\xE2\x80\x93" "200 Mbps for 8K 360) or FFmpeg uses a low default.");
+                }
+            }
+            if (s.amfRc == "hqvbr" || s.amfRc == "vbr_peak" || s.amfRc == "qvbr") {
+                const float mw = ui::rowLabel(
+                    "Max (Mbps)", on,
+                    "Peak bitrate ceiling (-maxrate) allowed during complex or fast-motion scenes.\n\n"
+                    "Recommendations:\n"
+                    "- Set ~1.3x-1.6x Target so action scenes do not starve (e.g. 200 Mbps Max for 120-150 Mbps Target at 8K 360).\n"
+                    "- For strict VR headset playback limits: 150-200 Mbps.");
+                ImGui::SetNextItemWidth(mw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##amfMaxrate", &s.amfMaxrateMbps, 0, 0)) {
+                    s.amfMaxrateMbps = std::clamp(s.amfMaxrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float bfw = ui::rowLabel(
+                    "Buffer (Mbps)", on,
+                    "VBV decoder buffer size (-bufsize) controlling how long bitrate spikes may last.\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360: 1.0x-1.5x Max (e.g. 200-300 Mbps).\n"
+                    "- Tighter bitrate control for streaming/VR players: equal to Max.");
+                ImGui::SetNextItemWidth(bfw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##amfBufsize", &s.amfBufsizeMbps, 0, 0)) {
+                    s.amfBufsizeMbps = std::clamp(s.amfBufsizeMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                ui::caption("Bitrates in Mbps (0 = Auto, max 500).");
+            }
+            if (s.amfRc != "cqp") {
+                comboRow("VBAQ", "##amfVbaq", kTriState, s.amfVbaq, on,
+                         "Variance-Based Adaptive Quantization allocates extra bits to smooth gradients and dark shadows.\n\n"
+                         "Recommendations:\n"
+                         "- HDR, skies, and night/low-light 360: On (reduces banding).\n"
+                         "- Fast drafts or strict bitrate testing: Auto or Off.");
+                comboRow("High-motion boost", "##amfHighMotion", kTriState, s.amfHighMotionBoost, on,
+                         "Dynamically increases bit allocation during rapid camera movement or high-action motion.\n\n"
+                         "Recommendations:\n"
+                         "- Sports, walking, vehicles, and handheld 360: On.\n"
+                         "- Static tripod shots: Auto or Off.");
+                comboRow("Pre-encode", "##amfPreencode", kTriState, s.amfPreencode, on,
+                         "Runs a quick pre-pass before encoding to improve bitrate distribution and scene-cut handling.\n\n"
+                         "Recommendations:\n"
+                         "- Final exports (VBR Peak / QVBR / HQVBR): On.\n"
+                         "- Maximum encode speed: Off.");
+            }
+            if (allowPa) {
+                comboRow("Pre-analysis", "##amfPreanalysis", kTriState, s.amfPreanalysis, on,
+                         "Multi-frame lookahead analysis on RDNA 3/4 GPUs for smarter bit allocation and scene-change detection.\n\n"
+                         "Recommendations:\n"
+                         "- Final 8K 360 / archival exports: On.\n"
+                         "- Maximum speed / lower VRAM usage: Off.");
+                if (s.amfPreanalysis == "true") {
+                    const float pw = ui::rowLabel(
+                        "PA lookahead", on,
+                        "Number of future frames analyzed by Pre-analysis (-pa_lookahead_buffer_depth).\n\n"
+                        "Recommendations:\n"
+                        "- Final quality exports: 16-32 frames.\n"
+                        "- Faster turnaround / lower VRAM: 8-16 frames.");
+                    float pa = static_cast<float>(s.amfPaLookahead);
+                    if (ui::slider("##amfPaLookahead", &pa, 0.0f, 41.0f, 16.0f, pw, &gopOrAutoLabel, on)) {
+                        s.amfPaLookahead = static_cast<int>(std::lround(pa));
+                    }
+                }
+            }
+            {
+                const float gw = ui::rowLabel(
+                    "GOP length", on,
+                    "Frames between keyframes (-g). Longer GOPs compress better; shorter GOPs scrub and seek faster.\n\n"
+                    "Recommendations:\n"
+                    "- YouTube / VR players (30 or 60 fps): 60 frames.\n"
+                    "- Heavy NLE timeline editing: 30 frames (or 1x fps).\n"
+                    "- Smaller archival files: 120-240 frames (or Auto).");
+                float gop = static_cast<float>(s.amfGop);
+                if (ui::slider("##amfGop", &gop, 0.0f, 300.0f, 60.0f, gw, &gopOrAutoLabel, on)) {
+                    s.amfGop = static_cast<int>(std::lround(gop));
+                }
+            }
+            if (allowBf) {
+                comboRow("B-frames", "##amfBf", kAmfBFrames, s.amfBFrames, on,
+                         "Consecutive bidirectional frames (-bf) that improve compression efficiency.\n\n"
+                         "Recommendations:\n"
+                         "- Maximum compatibility / fast NLE scrubbing: 0.\n"
+                         "- Smaller YouTube / archival files (RDNA 3/4): 2.");
+            }
+
+            const float fw = ui::rowLabel(
+                "Extra flags", on,
+                "Additional raw FFmpeg encoder options appended via OPENOSV_AMF_EXTRA.\n\n"
+                "Leave empty unless overriding specific hevc_amf flags.");
+            ImGui::SetNextItemWidth(fw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##amfExtra", "-pix_fmt p010le", &s.amfExtra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            if (ec.probedAmf) {
+                std::string hidden;
+                const auto addHidden = [&](const char* name) {
+                    if (!hidden.empty()) {
+                        hidden += ", ";
+                    }
+                    hidden += name;
+                };
+                if (!ec.amfQvbr) addHidden("QVBR");
+                if (!ec.amfHqvbr) addHidden("HQVBR");
+                if (!ec.amfPreanalysis) addHidden("Pre-analysis");
+                if (!ec.amfUsageHq) addHidden("Usage HQ");
+                if (!ec.amfBFrames) addHidden("B-frames");
+                if (hidden.empty()) {
+                    ui::caption("All 10-bit AMF features supported on this GPU.");
+                } else {
+                    ui::caption(("Hidden (unsupported on this GPU for 10-bit HEVC): " + hidden + ".").c_str());
+                }
+            } else {
+                ui::caption("Appended after the controls above via OPENOSV_AMF_EXTRA (no cmd.exe quoting).");
+            }
+        } else if (s.encoderTuningOpen && isNvenc) {
+            const bool allowUhq = !ec.probedNvenc || ec.nvencTuneUhq;
+            const bool allowBf = !ec.probedNvenc || ec.nvencBFrames;
+            const bool allowTaq = !ec.probedNvenc || ec.nvencTemporalAq;
+            const bool allowSplit = !ec.probedNvenc || ec.nvencSplitEncode;
+
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.nvencPreset = "p7";
+                s.nvencTune = "hq";
+                s.nvencRc = "vbr";
+                s.nvencBitrateMbps = 0;
+                s.nvencMaxrateMbps = 0;
+                s.nvencBufsizeMbps = 0;
+                s.nvencMultipass = "fullres";
+                s.nvencSplitEncode.clear();
+                s.nvencLookahead = 32;
+                s.nvencSpatialAq = true;
+                s.nvencAqStrength = 8;
+                s.nvencTemporalAq = false;
+                s.nvencBFrames = allowBf ? "2" : "0";
+                s.nvencBRefMode.clear();
+                s.nvencGop = 100;
+                s.encoderGpu.clear();
+                s.nvencGpu.clear();
+                s.nvencExtra.clear();
+            }
+
+            comboRow("Preset", "##nvencPreset", kNvencPresets, s.nvencPreset, on,
+                     "Controls NVENC search depth and quality-vs-speed trade-off (p1 fastest to p7 best).\n\n"
+                     "Recommendations:\n"
+                     "- Final 8K 360 / YouTube HDR / archival: p7 (default).\n"
+                     "- Faster daily exports with minimal loss: p5 or p6.\n"
+                     "- Quick rough previews: p3 or p4.");
+            // Filtered Tune combo (hides UHQ on pre-RTX 40 GPUs).
+            {
+                const float tw = ui::rowLabel(
+                    "Tune", on,
+                    "Optimizes NVENC's internal encoding strategy for quality, latency, or lossless output.\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360 exports: HQ (default; fastest and lowest VRAM, stays 100% in VRAM on 8 GB GPUs).\n"
+                    "- Maximum compression efficiency & fine detail (RTX 40/50, 10-12+ GB VRAM at 8K): UHQ (requires 4 B-frames and ~9-10 GB VRAM at 8K; on 12 GB GPUs osvtool auto-caps Lookahead, while on 8 GB GPUs HQ is ~15% faster with zero paging and UHQ auto-disables Lookahead).\n"
+                    "- Lossless intermediate master: Lossless (very large files).");
+                ImGui::BeginDisabled(!on);
+                if (ui::beginCombo("##nvencTune", choiceLabel(kNvencTunes, s.nvencTune), tw, on)) {
+                    for (const Choice& c : kNvencTunes) {
+                        if (!allowUhq && std::string_view(c.token) == "uhq") {
+                            continue;
+                        }
+                        const bool selected = s.nvencTune == c.token;
+                        if (ImGui::Selectable(c.label, selected)) {
+                            s.nvencTune = c.token;
+                            if (s.nvencTune == "uhq") {
+                                s.nvencBFrames = "4";
+                            }
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+            }
+            if (s.nvencTune == "uhq" && s.nvencBFrames != "4") {
+                s.nvencBFrames = "4";
+            }
+            comboRow("Rate control", "##nvencRc", kNvencRcs, s.nvencRc, on,
+                     "Controls how NVENC targets visual quality across scenes.\n\n"
+                     "Recommendations:\n"
+                     "- VBR (CQ quality): Adapts bitrate to motion and detail using the Quality slider (recommended for almost all renders). Leave Target at 0 for pure CQ, or set Max/Buffer for capped CQ.\n"
+                     "- ConstQP: Locks a fixed quantizer on every frame (predictable quality for testing or mastering, larger files).");
+            if (s.nvencRc == "vbr") {
+                const float bw = ui::rowLabel(
+                    "Target (Mbps)", on,
+                    "Average target bitrate (-b:v) in megabits per second. Leave at 0 for quality-driven CQ (-b:v 0).\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360 / HDR (CQ quality): 0 (recommended — lets NVENC follow the Quality slider).\n"
+                    "- Fixed-budget 8K 360 VBR: 120-150 Mbps (with Max ~200 Mbps).\n"
+                    "- 4K 360 or reframed 4K: 45-80 Mbps.");
+                ImGui::SetNextItemWidth(bw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencBitrate", &s.nvencBitrateMbps, 0, 0)) {
+                    s.nvencBitrateMbps = std::clamp(s.nvencBitrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float mw = ui::rowLabel(
+                    "Max (Mbps)", on,
+                    "Peak bitrate ceiling (-maxrate) allowed during noisy, complex, or fast-motion scenes.\n\n"
+                    "Recommendations:\n"
+                    "- Uncapped archival CQ: 0 (no ceiling; noisy 8K scenes can spike >200 Mbps).\n"
+                    "- Capped CQ for VR headsets (Quest / Vision Pro) & predictable sizes: 150-200 Mbps (keep Target at 0).\n"
+                    "- Target VBR: ~1.3x-1.6x Target.");
+                ImGui::SetNextItemWidth(mw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencMaxrate", &s.nvencMaxrateMbps, 0, 0)) {
+                    s.nvencMaxrateMbps = std::clamp(s.nvencMaxrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float bfw = ui::rowLabel(
+                    "Buffer (Mbps)", on,
+                    "VBV decoder buffer size (-bufsize) controlling how long peak bitrate bursts may last.\n\n"
+                    "Recommendations:\n"
+                    "- Uncapped CQ: 0 (Auto).\n"
+                    "- Capped CQ / general 8K 360: 1.0x-1.5x Max (e.g. 200-300 Mbps for 200 Mbps Max).\n"
+                    "- Strict VR headset playback limits: equal to Max.");
+                ImGui::SetNextItemWidth(bfw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##nvencBufsize", &s.nvencBufsizeMbps, 0, 0)) {
+                    s.nvencBufsizeMbps = std::clamp(s.nvencBufsizeMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                ui::caption("Bitrates in Mbps (0 = Uncapped / Auto, max 500). Leave Target at 0 for CQ quality.");
+            }
+            comboRow("Multipass", "##nvencMultipass", kNvencMultipasses, s.nvencMultipass, on,
+                     "Performs a second frame pass to refine bitrate and macroblock allocation.\n\n"
+                     "Recommendations:\n"
+                     "- Final 8K 360 / archival exports: Full-res (2-pass).\n"
+                     "- Balanced speed and quality: Quarter-res (2-pass).\n"
+                     "- Fastest draft encodes: Disabled (1-pass).");
+            if (allowSplit) {
+                comboRow("Split-frame encode", "##nvencSplitEncode", kNvencSplitEncodeModes, s.nvencSplitEncode, on,
+                         "Splits each 4K/8K frame horizontally across multiple hardware NVENC engines simultaneously (-split_encode_mode).\n\n"
+                         "Recommendations:\n"
+                         "- Dual/Triple-NVENC GPUs (RTX 4070 Ti / 4080 / 4090 / 5070 Ti / 5080 / 5090): Forced (All NVENCs) — unlocks ~60%+ faster 8K p7 / fullres encodes because Auto leaves extra NVENC engines idle on p7 fullres.\n"
+                         "- Single-NVENC GPUs (RTX 30xx, 4060, 4070, 5070): Auto.\n"
+                         "- Troubleshooting or strict single-tile compatibility: Disabled.");
+            }
+            {
+                const float lw = ui::rowLabel(
+                    "Lookahead", on,
+                    "Buffers future frames (-rc-lookahead) to improve scene-cut detection, adaptive B-frames, and rate control.\n\n"
+                    "Recommendations:\n"
+                    "- Final exports & high-motion 360 (Tune HQ): 24-32 frames on 12+ GB GPUs, 12-16 frames on 8 GB GPUs (osvtool auto-caps Lookahead from free VRAM).\n"
+                    "- 8K Tune UHQ on 12 GB GPUs (RTX 4070 Ti / 4070 Super): 12-16 frames (auto-capped to 0 on 8 GB GPUs).\n"
+                    "- Off (0): Lowest VRAM and latency.");
+                float la = static_cast<float>(s.nvencLookahead);
+                if (ui::slider("##nvencLookahead", &la, 0.0f, 32.0f, 32.0f, lw, &framesOrOffLabel, on)) {
+                    s.nvencLookahead = static_cast<int>(std::lround(la));
+                }
+            }
+            ui::toggleRow(
+                "Spatial AQ", &s.nvencSpatialAq, on,
+                "Redistributes bits within each frame toward smooth regions (skies, dark shadows) to prevent banding and blocking.\n\n"
+                "Recommendations:\n"
+                "- 360 skies, HDR, and night footage: On (default).\n"
+                "- Disable only when matching strict PSNR/metric tests.");
+            if (s.nvencSpatialAq) {
+                const float aqw = ui::rowLabel(
+                    "AQ strength", on,
+                    "How aggressively Spatial AQ shifts bits from complex texture to smooth areas (1-15).\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360 / HDR: 8 (balanced default).\n"
+                    "- Night / dark skies with banding: 10-12.\n"
+                    "- Bright daytime foliage / fine detail priority: 5-7.");
+                float aq = static_cast<float>(s.nvencAqStrength);
+                if (ui::slider("##nvencAqStrength", &aq, 1.0f, 15.0f, 8.0f, aqw, &intSliderLabel, on)) {
+                    s.nvencAqStrength = static_cast<int>(std::lround(aq));
+                }
+            }
+            if (allowTaq) {
+                ui::toggleRow(
+                    "Temporal AQ", &s.nvencTemporalAq, on,
+                    "Shifts bits across frames toward static or slow-moving details (requires Lookahead > 0).\n\n"
+                    "Recommendations:\n"
+                    "- Tripod 360, slow pans, talking-head reframes: On.\n"
+                    "- Fast handheld action / sports: Off (avoids starving moving subjects).");
+            }
+            if (allowBf) {
+                const bool bfEditable = on && s.nvencTune != "uhq";
+                comboRow("B-frames", "##nvencBf", kNvencBFrames, s.nvencBFrames, bfEditable,
+                         "Consecutive bidirectional frames (-bf) that significantly reduce file size at equal quality.\n\n"
+                         "Recommendations:\n"
+                         "- YouTube / VR / general exports: 2 (default).\n"
+                         "- Tune UHQ (RTX 40/50): locked to 4 (required by NVIDIA NVENC UHQ hardware).\n"
+                         "- Ultra-snappy NLE timeline scrubbing: 0 (with Tune HQ).");
+                comboRow("B-ref mode", "##nvencBRef", kNvencBRefModes, s.nvencBRefMode, on,
+                         "Allows B-frames to be used as references for other frames, improving compression efficiency.\n\n"
+                         "Recommendations:\n"
+                         "- YouTube / VR / archival: Middle (or Auto).\n"
+                         "- Maximum playback compatibility on older devices: Disabled.");
+            }
+            {
+                const float gw = ui::rowLabel(
+                    "GOP length", on,
+                    "Frames between keyframes (-g). Longer GOPs shrink files; shorter GOPs improve seeking and editing.\n\n"
+                    "Recommendations:\n"
+                    "- YouTube / VR playback: 60-100 frames (default 100).\n"
+                    "- NLE editing (Premiere / Resolve): 30-60 frames.\n"
+                    "- Compact archival files: 120-240 frames.");
+                float gop = static_cast<float>(s.nvencGop);
+                if (ui::slider("##nvencGop", &gop, 0.0f, 300.0f, 100.0f, gw, &gopOrAutoLabel, on)) {
+                    s.nvencGop = static_cast<int>(std::lround(gop));
+                }
+            }
+
+            const float nw = ui::rowLabel(
+                "Extra flags", on,
+                "Additional raw FFmpeg encoder options appended via OPENOSV_NVENC_EXTRA (e.g. -tf_level 4 for RTX 40/50 temporal filtering).\n\n"
+                "Leave empty for normal renders.");
+            ImGui::SetNextItemWidth(nw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##nvencExtra", "-nonref_p 1 -tf_level 4", &s.nvencExtra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            if (ec.probedNvenc) {
+                std::string hidden;
+                const auto addHidden = [&](const char* name) {
+                    if (!hidden.empty()) {
+                        hidden += ", ";
+                    }
+                    hidden += name;
+                };
+                if (!ec.nvencTuneUhq) addHidden("Tune UHQ");
+                if (!ec.nvencBFrames) addHidden("B-frames");
+                if (!ec.nvencTemporalAq) addHidden("Temporal AQ");
+                if (!ec.nvencSplitEncode) addHidden("Split-frame encode");
+                if (hidden.empty()) {
+                    ui::caption("All 10-bit NVENC features supported on this GPU.");
+                } else {
+                    ui::caption(("Hidden (unsupported on this GPU for 10-bit HEVC): " + hidden + ".").c_str());
+                }
+            } else {
+                ui::caption("Appended after the controls above via OPENOSV_NVENC_EXTRA (no cmd.exe quoting).");
+            }
+        } else if (s.encoderTuningOpen && isQsv) {
+            const bool allowLowPower = !ec.probedQsv || ec.qsvLowPower;
+            const bool allowLookahead = !ec.probedQsv || ec.qsvExtbrcLookahead;
+            const bool allowBf = !ec.probedQsv || ec.qsvBFrames;
+
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.encoderGpu.clear();
+                s.qsvPreset = "slow";
+                s.qsvRc = "icq";
+                s.qsvBitrateMbps = 0;
+                s.qsvMaxrateMbps = 0;
+                s.qsvBufsizeMbps = 0;
+                s.qsvExtbrc.clear();
+                s.qsvLookahead = 0;
+                s.qsvMbbrc.clear();
+                s.qsvRdo.clear();
+                s.qsvLowPower.clear();
+                s.qsvGop = 0;
+                s.qsvBFrames.clear();
+                s.qsvAsyncDepth = 0;
+                s.qsvExtra.clear();
+            }
+
+            comboRow("Preset", "##qsvPreset", kQsvPresets, s.qsvPreset, on,
+                     "Controls Intel Quick Sync search effort and quality-vs-speed trade-off.\n\n"
+                     "Recommendations:\n"
+                     "- Final 8K 360 / archival exports: Slow or Slower (Very Slow for max quality).\n"
+                     "- Balanced everyday exports: Medium.\n"
+                     "- Fast previews: Fast or Very Fast.");
+            comboRow("Rate control", "##qsvRc", kQsvRcs, s.qsvRc, on,
+                     "Controls how Intel QSV allocates bits across frames.\n\n"
+                     "Recommendations:\n"
+                     "- ICQ (Global Quality): Adapts bitrate to scene complexity using the Quality slider (recommended for most renders).\n"
+                     "- CQP: Fixed quantizer per frame (consistent quality, larger files).\n"
+                     "- VBR: Targets a specific Mbps budget with optional peak limits.");
+            if (s.qsvRc == "vbr") {
+                const float bw = ui::rowLabel(
+                    "Target (Mbps)", on,
+                    "Average target bitrate (-b:v) in Mbps for VBR mode.\n\n"
+                    "Recommendations:\n"
+                    "- 8K 360 HLG/PQ: 120-150 Mbps.\n"
+                    "- 4K 360 or reframed 4K: 45-80 Mbps.\n"
+                    "- 1080p reframed: 15-25 Mbps.");
+                ImGui::SetNextItemWidth(bw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##qsvBitrate", &s.qsvBitrateMbps, 0, 0)) {
+                    s.qsvBitrateMbps = std::clamp(s.qsvBitrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float mw = ui::rowLabel(
+                    "Max (Mbps)", on,
+                    "Peak bitrate ceiling (-maxrate) during complex scenes.\n\n"
+                    "Recommendations:\n"
+                    "- Set ~1.3x-1.6x Target (e.g. 200 Mbps for 120-150 Mbps 8K 360).\n"
+                    "- Leave at 0 for uncapped VBR spikes.");
+                ImGui::SetNextItemWidth(mw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##qsvMaxrate", &s.qsvMaxrateMbps, 0, 0)) {
+                    s.qsvMaxrateMbps = std::clamp(s.qsvMaxrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float bfw = ui::rowLabel(
+                    "Buffer (Mbps)", on,
+                    "VBV buffer size (-bufsize) controlling how long peak bitrate bursts may last.\n\n"
+                    "Recommendations:\n"
+                    "- General 8K 360: 1.0x-1.5x Max (e.g. 200-300 Mbps).\n"
+                    "- Strict VR player compatibility: equal to Max.");
+                ImGui::SetNextItemWidth(bfw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##qsvBufsize", &s.qsvBufsizeMbps, 0, 0)) {
+                    s.qsvBufsizeMbps = std::clamp(s.qsvBufsizeMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                ui::caption("Bitrates in Mbps (0 = Auto / 150M default Target, max 500).");
+            }
+            comboRow("Extended BRC", "##qsvExtbrc", kTriState, s.qsvExtbrc, on,
+                     "Enables Intel's enhanced bitrate control (-extbrc) for better scene-cut and gradient handling; also unlocks Lookahead depth.\n\n"
+                     "Recommendations:\n"
+                     "- Final 8K 360 / HDR exports: On.\n"
+                     "- Simple/fast encodes: Auto.");
+            if (s.qsvExtbrc == "true" && allowLookahead) {
+                const float lw = ui::rowLabel(
+                    "Lookahead depth", on,
+                    "Future frames analyzed by Extended BRC (-look_ahead_depth, 0-100).\n\n"
+                    "Recommendations:\n"
+                    "- Final exports & action 360: 20-40 frames.\n"
+                    "- Lower VRAM / faster startup: 10-20 frames or Off (0).");
+                float la = static_cast<float>(s.qsvLookahead);
+                if (ui::slider("##qsvLookahead", &la, 0.0f, 100.0f, 20.0f, lw, &framesOrOffLabel, on)) {
+                    s.qsvLookahead = static_cast<int>(std::lround(la));
+                }
+            }
+            comboRow("MB-level BRC", "##qsvMbbrc", kTriState, s.qsvMbbrc, on,
+                     "Macroblock-level bitrate control (-mbbrc) adjusts quantizers locally inside each frame.\n\n"
+                     "Recommendations:\n"
+                     "- Detailed 360 scenes, HDR skies, and VBR/ICQ: On.\n"
+                     "- Leave Auto if unsure.");
+            comboRow("RDO", "##qsvRdo", kTriState, s.qsvRdo, on,
+                     "Rate-Distortion Optimization (-rdo) evaluates extra block coding modes to preserve fine detail.\n\n"
+                     "Recommendations:\n"
+                     "- Final quality exports: On.\n"
+                     "- Maximum encode speed: Off.");
+            if (allowLowPower) {
+                comboRow("Low-power mode", "##qsvLowPower", kTriState, s.qsvLowPower, on,
+                         "Uses Intel's fixed-function VDENC hardware path (-low_power) instead of shader-assisted encoding.\n\n"
+                         "Recommendations:\n"
+                         "- Intel Arc & modern Core Ultra iGPUs: Auto or On (fast and power-efficient).\n"
+                         "- Set Off only if a driver/feature requires the legacy full-shader path.");
+            }
+            {
+                const float gw = ui::rowLabel(
+                    "GOP length", on,
+                    "Frames between keyframes (-g).\n\n"
+                    "Recommendations:\n"
+                    "- YouTube / VR playback: 60-100 frames.\n"
+                    "- NLE timeline editing: 30 frames.\n"
+                    "- Smaller archival files: 120-240 frames (or Auto).");
+                float gop = static_cast<float>(s.qsvGop);
+                if (ui::slider("##qsvGop", &gop, 0.0f, 300.0f, 60.0f, gw, &gopOrAutoLabel, on)) {
+                    s.qsvGop = static_cast<int>(std::lround(gop));
+                }
+            }
+            if (allowBf) {
+                comboRow("B-frames", "##qsvBf", kQsvBFrames, s.qsvBFrames, on,
+                         "Consecutive bidirectional frames (-bf) for higher compression efficiency.\n\n"
+                         "Recommendations:\n"
+                         "- YouTube / archival: 2-3 (or Auto).\n"
+                         "- Fast NLE scrubbing / low latency: 0.");
+            }
+            {
+                const float aw = ui::rowLabel(
+                    "Async depth", on,
+                    "Maximum frames processed concurrently inside the QSV hardware queue (-async_depth).\n\n"
+                    "Recommendations:\n"
+                    "- Default (Auto = 4): Best for most GPUs.\n"
+                    "- Intel Arc dGPUs for higher throughput: 4-8.\n"
+                    "- Tight VRAM laptops: 1-2.");
+                float ad = static_cast<float>(s.qsvAsyncDepth);
+                if (ui::slider("##qsvAsyncDepth", &ad, 0.0f, 16.0f, 4.0f, aw, &intOrAutoLabel, on)) {
+                    s.qsvAsyncDepth = static_cast<int>(std::lround(ad));
+                }
+            }
+
+            const float qw = ui::rowLabel(
+                "Extra flags", on,
+                "Additional raw FFmpeg encoder options appended via OPENOSV_QSV_EXTRA (e.g. -adaptive_i 1 -adaptive_b 1).\n\n"
+                "Leave empty for normal renders.");
+            ImGui::SetNextItemWidth(qw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##qsvExtra", "-adaptive_i 1 -adaptive_b 1", &s.qsvExtra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            if (ec.probedQsv) {
+                std::string hidden;
+                const auto addHidden = [&](const char* name) {
+                    if (!hidden.empty()) {
+                        hidden += ", ";
+                    }
+                    hidden += name;
+                };
+                if (!ec.qsvLowPower) addHidden("Low-power mode");
+                if (!ec.qsvExtbrcLookahead) addHidden("ExtBRC lookahead");
+                if (!ec.qsvBFrames) addHidden("B-frames");
+                if (hidden.empty()) {
+                    ui::caption("All 10-bit QSV features supported on this GPU.");
+                } else {
+                    ui::caption(("Hidden (unsupported on this GPU for 10-bit HEVC): " + hidden + ".").c_str());
+                }
+            } else {
+                ui::caption("Appended after the controls above via OPENOSV_QSV_EXTRA (no cmd.exe quoting).");
+            }
+        } else if (s.encoderTuningOpen && isX265) {
+            if (ui::button("Reset", ui::Icon::Retry, ui::ButtonKind::Plain, 0.0f, 0.0f, on)) {
+                s.x265Preset = "medium";
+                s.x265Tune.clear();
+                s.x265Rc = "crf";
+                s.x265BitrateMbps = 0;
+                s.x265MaxrateMbps = 0;
+                s.x265BufsizeMbps = 0;
+                s.x265AqMode.clear();
+                s.x265AqStrength = 1.0;
+                s.x265Sao.clear();
+                s.x265StrongIntra.clear();
+                s.x265Gop = 0;
+                s.x265BFrames.clear();
+                s.x265Params.clear();
+                s.x265Extra.clear();
+            }
+
+            comboRow("Preset", "##x265Preset", kX265Presets, s.x265Preset, on,
+                     "Controls CPU encoding effort and compression efficiency. Slower presets produce smaller files at the same quality.\n\n"
+                     "Recommendations:\n"
+                     "- Best balance at 8K 360: Medium (default) or Slow.\n"
+                     "- Archival mastering (overnight): Slow or Slower.\n"
+                     "- Quick CPU tests / previews: Fast or Very Fast.\n"
+                     "- Avoid Placebo (negligible gain for extreme render time).");
+            comboRow("Tune", "##x265Tune", kX265Tunes, s.x265Tune, on,
+                     "Adjusts x265 psycho-visual and filter heuristics for specific content types.\n\n"
+                     "Recommendations:\n"
+                     "- General daytime 360: Default (None).\n"
+                     "- Night / noisy high-ISO 360: Grain (preserves natural texture instead of smearing).\n"
+                     "- Older VR headsets struggling with 8K decode: Fast Decode.");
+            comboRow("Rate control", "##x265Rc", kX265Rcs, s.x265Rc, on,
+                     "Controls how x265 allocates bits across the video.\n\n"
+                     "Recommendations:\n"
+                     "- CRF: Constant visual quality driven by the Quality slider (best choice for almost everything).\n"
+                     "- VBR: Aims for a target Mbps budget (useful for strict file-size limits).\n"
+                     "- CQP: Fixed quantizer on every frame (for testing or mastering).");
+            if (s.x265Rc == "vbr") {
+                const float bw = ui::rowLabel(
+                    "Target (Mbps)", on,
+                    "Average target bitrate (-b:v) in Mbps for VBR mode.\n\n"
+                    "Recommendations:\n"
+                    "- 8K 360 HLG/PQ (x265 is more efficient than HW encoders): 80-120 Mbps.\n"
+                    "- 4K 360 or reframed 4K: 30-60 Mbps.\n"
+                    "- 1080p reframed: 10-20 Mbps.");
+                ImGui::SetNextItemWidth(bw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##x265Bitrate", &s.x265BitrateMbps, 0, 0)) {
+                    s.x265BitrateMbps = std::clamp(s.x265BitrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+            }
+            if (s.x265Rc != "cqp") {
+                const float mw = ui::rowLabel(
+                    "Max (Mbps)", on,
+                    "Optional VBV peak bitrate ceiling (-maxrate). Works in both VBR and CRF mode to cap playback spikes.\n\n"
+                    "Recommendations:\n"
+                    "- Uncapped archival CRF: 0 (Auto).\n"
+                    "- VR headsets with bitrate limits (8K 360): 150-200 Mbps.");
+                ImGui::SetNextItemWidth(mw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##x265Maxrate", &s.x265MaxrateMbps, 0, 0)) {
+                    s.x265MaxrateMbps = std::clamp(s.x265MaxrateMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                const float bfw = ui::rowLabel(
+                    "Buffer (Mbps)", on,
+                    "Optional VBV decoder buffer size (-bufsize) paired with Max (Mbps).\n\n"
+                    "Recommendations:\n"
+                    "- Leave 0 when Max is 0.\n"
+                    "- When capping bitrate: 1.0x-1.5x Max (e.g. 200-250 Mbps).");
+                ImGui::SetNextItemWidth(bfw);
+                ImGui::BeginDisabled(!on);
+                if (ImGui::InputInt("##x265Bufsize", &s.x265BufsizeMbps, 0, 0)) {
+                    s.x265BufsizeMbps = std::clamp(s.x265BufsizeMbps, 0, 500);
+                }
+                ImGui::EndDisabled();
+                ui::caption("Optional VBV caps in Mbps (0 = uncapped, max 500).");
+            }
+            comboRow("AQ mode", "##x265AqMode", kX265AqModes, s.x265AqMode, on,
+                     "Adaptive Quantization strategy (aq-mode) controlling how bits move between textured, flat, and dark regions.\n\n"
+                     "Recommendations:\n"
+                     "- General daytime 360: 2 (Auto-variance) or Auto.\n"
+                     "- Night / low-light HDR 360: 3 (Dark-scene bias, protects shadow gradients).\n"
+                     "- Sharp high-detail architecture/foliage: 4 (Auto-variance + edge).");
+            if (s.x265AqMode != "0") {
+                const float aqw = ui::rowLabel(
+                    "AQ strength", on,
+                    "Intensity of Adaptive Quantization (aq-strength, 0.0-3.0; default 1.0).\n\n"
+                    "Recommendations:\n"
+                    "- General footage: 0.8-1.0.\n"
+                    "- Dark skies / gradient banding prevention: 1.1-1.3.\n"
+                    "- Maximum sharpness on bright high-texture scenes: 0.6-0.8.");
+                float aq = static_cast<float>(s.x265AqStrength);
+                if (ui::slider("##x265AqStrength", &aq, 0.0f, 3.0f, 1.0f, aqw, &aqStrengthFloatLabel, on)) {
+                    s.x265AqStrength = std::round(static_cast<double>(aq) * 10.0) / 10.0;
+                }
+            }
+            comboRow("SAO filter", "##x265Sao", kTriState, s.x265Sao, on,
+                     "Sample Adaptive Offset in-loop smoothing filter (sao=1/0).\n\n"
+                     "Recommendations:\n"
+                     "- High-quality 8K 360 (CRF <= 20): Off preserves razor-sharp foliage, skin, and fine grain.\n"
+                     "- Lower bitrates (CRF >= 24): On or Auto helps suppress compression ringing and blocking.");
+            comboRow("Strong intra smooth", "##x265StrongIntra", kTriState, s.x265StrongIntra, on,
+                     "Applies bilinear smoothing across large 32x32 intra blocks (strong-intra-smoothing).\n\n"
+                     "Recommendations:\n"
+                     "- High-bitrate 8K mastering: Off keeps sharp high-contrast edges and text cleaner.\n"
+                     "- Lower bitrates / smooth skies: Auto or On reduces blocky transitions.");
+            {
+                const float gw = ui::rowLabel(
+                    "GOP length", on,
+                    "Maximum frames between keyframes (-g / keyint).\n\n"
+                    "Recommendations:\n"
+                    "- YouTube / VR seeking: 60-120 frames.\n"
+                    "- Maximum archival compression: Auto (x265 default 250).\n"
+                    "- NLE timeline editing: 30-60 frames.");
+                float gop = static_cast<float>(s.x265Gop);
+                if (ui::slider("##x265Gop", &gop, 0.0f, 300.0f, 60.0f, gw, &gopOrAutoLabel, on)) {
+                    s.x265Gop = static_cast<int>(std::lround(gop));
+                }
+            }
+            comboRow("B-frames", "##x265Bf", kX265BFrames, s.x265BFrames, on,
+                     "Maximum consecutive B-frames (-bf) for higher compression.\n\n"
+                     "Recommendations:\n"
+                     "- General exports: Auto (4).\n"
+                     "- Maximum archival compression (Slow/Slower presets): 6-8.\n"
+                     "- Fast NLE editing: 0.");
+
+            const float pw = ui::rowLabel(
+                "x265 params", on,
+                "Extra colon-separated libx265 options merged safely with OpenOSV's HDR VUI tags (profile=main10, BT.2020, HLG/PQ).\n\n"
+                "Examples:\n"
+                "- Crisp mastering: deblock=-1,-1:psy-rd=2.0:psy-rdoq=1.0\n"
+                "- Multi-core limit: pools=8");
+            ImGui::SetNextItemWidth(pw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##x265Params", "deblock=-1,-1:psy-rd=2.0", &s.x265Params);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+
+            const float xw = ui::rowLabel(
+                "Extra flags", on,
+                "Additional raw FFmpeg options appended via OPENOSV_X265_EXTRA.\n\n"
+                "Leave empty for normal renders.");
+            ImGui::SetNextItemWidth(xw);
+            ImGui::BeginDisabled(!on);
+            ImGui::PushFont(style::fonts().mono, style::kMonoSize);
+            ImGui::InputTextWithHint("##x265Extra", "-threads 0", &s.x265Extra);
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            ui::caption("x265 params are merged with HDR VUI tags (BT.2020/HLG/PQ) via OPENOSV_X265_EXTRA.");
+        }
+    }
+
+    ui::hairline();
+    ui::toggleRow(
+        "Keep audio", &s.audio, on,
+        "Copies the source clip's original audio stream directly into the MP4 with zero re-encoding.\n\n"
+        "Recommendations:\n"
+        "- Leave On for normal exports; turn Off for silent B-roll or time-lapses.");
     // The 360 tag: only for an equirect video, only when osvtool has it.
     if (s.mode == "equirect" && m_tools.caps.sphericalMetadata) {
-        ui::toggleRow("Tag as 360 video (YouTube, VR players)", &s.sphericalMetadata, on);
+        ui::toggleRow(
+            "Tag as 360 video (YouTube, VR players)", &s.sphericalMetadata, on,
+            "Injects Spherical Video V1 + V2 metadata into the finished equirectangular MP4.\n\n"
+            "Recommendations:\n"
+            "- Leave On for YouTube, Meta Quest, Apple Vision Pro, and 360 players.");
     }
     ui::endCard();
 }
@@ -1614,7 +2727,12 @@ void App::drawDestinationCard(float) {
     // ---- where: next to each clip, or one folder ----------------------------------------------------
     static const char* const kWhere[] = {"Next to each clip", "One folder"};
     int where = s.outputFolder.empty() ? 0 : 1;
-    if (ui::segmented("##where", kWhere, 2, &where, ImGui::GetContentRegionAvail().x, editable)) {
+    if (ui::segmented(
+            "##where", kWhere, 2, &where, ImGui::GetContentRegionAvail().x, editable,
+            "Where finished renders are saved.\n\n"
+            "Recommendations:\n"
+            "- Next to each clip: Keeps exports alongside their original .OSV files.\n"
+            "- One folder: Sends every batch export to a single drive or SSD (great when reading off an SD card).")) {
         if (where == 1) {
             // Choosing "One folder" asks which, at once; cancelling keeps
             // the renders next to their clips.
@@ -1647,7 +2765,12 @@ void App::drawDestinationCard(float) {
     // ---- the file name ------------------------------------------------------------------------------
     std::string& pattern = s.mode == "reframe" ? s.reframePattern : s.equirectPattern;
     const char* hint = s.mode == "reframe" ? "{name}_reframe.mp4" : "{name}_360.mp4";
-    const float w = ui::rowLabel("File name", editable);
+    const float w = ui::rowLabel(
+        "File name", editable,
+        "Output filename template using tokens: {name}, {mode}, {preset}, {size}.\n\n"
+        "Recommendations:\n"
+        "- Video: End with .mp4 or .mov (e.g. {name}_360.mp4).\n"
+        "- Still frames: End with .png, .tif, or .exr (bypasses FFmpeg).");
     ImGui::SetNextItemWidth(w);
     ImGui::BeginDisabled(!editable);
     ImGui::InputTextWithHint("##pattern", hint, &pattern);
@@ -1655,7 +2778,12 @@ void App::drawDestinationCard(float) {
     const fs::path example = previewClip();
     const std::string exampleName = outputFileName(s, example.empty() ? fs::path("CAM_0001.OSV") : example);
     ui::caption(("{name} {mode} {preset} {size}  \xE2\x86\x92  " + exampleName).c_str());
-    ui::toggleRow("Skip clips already rendered", &s.skipExisting, editable);
+    ui::toggleRow(
+        "Skip clips already rendered", &s.skipExisting, editable,
+        "Skips any queued clip whose output file already exists and is non-empty.\n\n"
+        "Recommendations:\n"
+        "- On: Safe for resuming interrupted overnight batches or re-running a folder.\n"
+        "- Off: Overwrites existing renders when testing new settings.");
     ui::endCard();
 }
 
@@ -1686,6 +2814,155 @@ void App::drawAdvancedCard(float) {
     }
 
     ui::beginCard("##advancedCard");
+    // ---- render backend & hardware decode --------------------------------------------------------------
+    const auto deviceSupported = [&](std::string_view token) -> bool {
+        if (!m_haveTools || !m_tools.caps.probedBackends) {
+            return true;
+        }
+        if (token == "cuda") {
+            return m_tools.caps.hasCuda;
+        }
+        if (token == "hip") {
+            return m_tools.caps.hasHip;
+        }
+        if (token == "opencl") {
+            return m_tools.caps.hasOpenCl;
+        }
+        return true;
+    };
+    const float dw = ui::rowLabel(
+        "Render device", editable,
+        "Compute backend used for dual-fisheye stitching, colour pipeline, and optical flow (--device).\n\n"
+        "Recommendations:\n"
+        "- Auto: Picks NVIDIA CUDA -> AMD HIP -> OpenCL -> CPU automatically.\n"
+        "- NVIDIA GPUs: NVIDIA CUDA (fastest, enables zero-copy NVDEC).\n"
+        "- AMD Radeon GPUs: AMD HIP (native ROCm + GPU rgb48le path).\n"
+        "- Intel GPUs / fallback: OpenCL.\n"
+        "- Debugging / reference check: CPU (very slow).");
+    ImGui::BeginDisabled(!editable);
+    if (ui::beginCombo("##renderDevice", choiceLabel(kDevices, s.device), dw, editable)) {
+        for (const Choice& c : kDevices) {
+            const bool selected = s.device == c.token;
+            const bool supported = deviceSupported(c.token);
+            std::string label = c.label;
+            if (!supported) {
+                label += "  (not in this osvtool)";
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, supported ? p.text : p.text3);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                s.device = c.token;
+            }
+            ImGui::PopStyleColor();
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (!deviceSupported(s.device)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, p.warning);
+        ImGui::TextWrapped("This osvtool build does not include %s; rendering will fail fast instead of falling back.",
+                           choiceLabel(kDevices, s.device));
+        ImGui::PopStyleColor();
+    }
+
+    if (s.device != "cpu") {
+        const std::vector<GpuDeviceInfo>* gpus = nullptr;
+        if (s.device == "cuda") {
+            gpus = &m_tools.caps.cudaDevices;
+        } else if (s.device == "hip") {
+            gpus = &m_tools.caps.hipDevices;
+        } else if (s.device == "opencl") {
+            gpus = &m_tools.caps.openclDevices;
+        } else {
+            // Auto order matches HostContext: cuda -> hip -> opencl.
+            if (!m_tools.caps.cudaDevices.empty()) {
+                gpus = &m_tools.caps.cudaDevices;
+            } else if (!m_tools.caps.hipDevices.empty()) {
+                gpus = &m_tools.caps.hipDevices;
+            } else if (!m_tools.caps.openclDevices.empty()) {
+                gpus = &m_tools.caps.openclDevices;
+            }
+        }
+        const auto gpuLabel = [&](const Choice& c) -> std::string {
+            if (c.token[0] == '\0') {
+                if (gpus && gpus->size() == 1) {
+                    return format("Auto  \xC2\xB7  [%d] %s", gpus->front().index, gpus->front().name.c_str());
+                }
+                return c.label;
+            }
+            const int idx = std::atoi(c.token);
+            if (gpus) {
+                for (const GpuDeviceInfo& g : *gpus) {
+                    if (g.index == idx) {
+                        return format("[%d] %s", g.index, g.name.c_str());
+                    }
+                }
+            }
+            return c.label;
+        };
+        const Choice* curGpu = &kGpuIndices[0];
+        for (const Choice& c : kGpuIndices) {
+            if (s.gpu == c.token) {
+                curGpu = &c;
+            }
+        }
+        const float gw = ui::rowLabel(
+            "Compute GPU", editable,
+            "Selects which GPU runs stitching, DIS optical flow, and flare removal (--gpu).\n\n"
+            "Recommendations:\n"
+            "- Auto (default): Automatically chooses the discrete / highest-VRAM GPU over an iGPU.\n"
+            "- Multi-GPU rigs: Pick a specific GPU index to split work or isolate a card.");
+        ImGui::BeginDisabled(!editable);
+        if (ui::beginCombo("##renderGpu", gpuLabel(*curGpu).c_str(), gw, editable)) {
+            for (const Choice& c : kGpuIndices) {
+                if (c.token[0] != '\0' && gpus && !gpus->empty()) {
+                    const int idx = std::atoi(c.token);
+                    const bool exists = std::any_of(gpus->begin(), gpus->end(),
+                                                    [idx](const GpuDeviceInfo& g) { return g.index == idx; });
+                    if (!exists) {
+                        continue;
+                    }
+                }
+                const bool selected = s.gpu == c.token;
+                if (ImGui::Selectable(gpuLabel(c).c_str(), selected)) {
+                    s.gpu = c.token;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
+
+    const float hwW = ui::rowLabel(
+        "HW decode", editable,
+        "Hardware decoder used to unpack the camera's dual 10-bit HEVC lens streams (--hw).\n\n"
+        "Recommendations:\n"
+        "- Auto (default): Uses GPU hardware decode automatically (D3D11VA / NVDEC).\n"
+        "- NVDEC (CUDA): Best on NVIDIA GPUs for zero-copy VRAM decode.\n"
+        "- D3D11VA (Windows GPU): Best on AMD and Intel GPUs.\n"
+        "- Software (CPU): Fallback only if a damaged clip fails hardware decode.");
+    ImGui::BeginDisabled(!editable);
+    if (ui::beginCombo("##hwDecode", choiceLabel(kHwAccels, s.hwAccel), hwW, editable)) {
+        for (const Choice& c : kHwAccels) {
+            const bool selected = s.hwAccel == c.token;
+            if (ImGui::Selectable(c.label, selected)) {
+                s.hwAccel = c.token;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    ui::caption("Compute GPU selects --gpu for stitching & optical flow; Auto picks the discrete GPU.");
+    ui::hairline();
+
     // ---- FFmpeg ----------------------------------------------------------------------------------------
     std::string where;
     if (!m_haveTools) {
@@ -1695,7 +2972,11 @@ void App::drawAdvancedCard(float) {
     } else {
         where = pathToUtf8(m_tools.ffmpeg);
     }
-    const float w = ui::rowLabel("FFmpeg", editable);
+    const float w = ui::rowLabel(
+        "FFmpeg", editable,
+        "External ffmpeg.exe binary used to encode 10-bit HEVC video and copy source audio.\n\n"
+        "Recommendations:\n"
+        "- Leave on PATH if FFmpeg is installed system-wide, or use Locate... to point at a specific build.");
     ImGui::PushStyleColor(ImGuiCol_Text, m_tools.ffmpeg.empty() && m_haveTools ? p.warning : p.text2);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ui::ellipsize(where, w, true).c_str());
@@ -1725,7 +3006,13 @@ void App::drawAdvancedCard(float) {
     ui::hairline();
 
     // ---- extra arguments -----------------------------------------------------------------------------------
-    const float ew = ui::rowLabel("Extra arguments", editable);
+    const float ew = ui::rowLabel(
+        "Extra arguments", editable,
+        "Additional osvtool render CLI flags appended verbatim to every command. Any option given here overrides the matching GUI control.\n\n"
+        "Examples:\n"
+        "- Test a short slice: --range 0-299\n"
+        "- Single frame check: --frame 120\n"
+        "- Disable parallax warp: --no-parallax");
     ImGui::SetNextItemWidth(ew);
     ImGui::BeginDisabled(!editable);
     ImGui::PushFont(style::fonts().mono, style::kMonoSize);

@@ -57,6 +57,7 @@ add_executable(osv_ofx_tests
   OfxTestSupport.h
   test_ofx_module.cpp
   test_ofx_reframe.cpp
+  test_ofx_interact.cpp
   test_ofx_source.cpp
   test_ofx_bundle.cpp
   test_ofx_snapshot.cpp
@@ -81,6 +82,9 @@ endif()
 if(_osv_ofx_test_cuda)
   target_sources(osv_ofx_tests PRIVATE test_ofx_cuda.cpp)
 endif()
+if(OSV_ENABLE_OPENCL)
+  target_sources(osv_ofx_tests PRIVATE test_ofx_opencl.cpp)
+endif()
 
 target_include_directories(osv_ofx_tests PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -95,7 +99,7 @@ target_include_directories(osv_ofx_tests PRIVATE
 
 target_link_libraries(osv_ofx_tests PRIVATE
   osv_warnings
-  osv_render            # ReframeCpu.cpp and the library chain
+  osv_render_cpu        # CPU reference & library chain (keeps GPU fatbins strictly inside OpenOSV.ofx)
   Catch2::Catch2
 )
 if(_osv_ofx_test_cuda)
@@ -109,6 +113,18 @@ if(WIN32 AND OSV_ENABLE_CUDA)
   # SKIP the [cuda] ones (OfxTestSupport.h, cudaDriverLoadable()).
   target_link_options(osv_ofx_tests PRIVATE "/DELAYLOAD:nvcuda.dll")
   target_link_libraries(osv_ofx_tests PRIVATE delayimp)
+endif()
+if(WIN32 AND OSV_ENABLE_HIP)
+  target_link_options(osv_ofx_tests PRIVATE "/DELAYLOAD:amdhip64_6.dll")
+  target_link_libraries(osv_ofx_tests PRIVATE delayimp)
+endif()
+if(OSV_ENABLE_OPENCL)
+  target_link_libraries(osv_ofx_tests PRIVATE OpenCL::OpenCL)
+  target_compile_definitions(osv_ofx_tests PRIVATE OSV_OFX_TEST_HAVE_OPENCL=1)
+  if(WIN32)
+    target_link_options(osv_ofx_tests PRIVATE "/DELAYLOAD:OpenCL.dll")
+    target_link_libraries(osv_ofx_tests PRIVATE delayimp)
+  endif()
 endif()
 if(WIN32)
   # [VFR] The [vfr-sample] case reads its clip with the library itself, whose

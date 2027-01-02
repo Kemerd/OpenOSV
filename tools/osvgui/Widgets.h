@@ -101,8 +101,9 @@ bool iconButton(const char* id, Icon icon, const char* tooltip, bool enabled = t
 bool toggleSwitch(const char* id, bool* value, bool enabled = true);
 
 /// A settings row: `label` on the left, a switch on the right, the whole
-/// row clickable.  Returns true when it changed.
-bool toggleRow(const char* label, bool* value, bool enabled = true);
+/// row clickable.  Returns true when it changed.  Optional `tip` shows as a
+/// wrapped hover prompt.
+bool toggleRow(const char* label, bool* value, bool enabled = true, const char* tip = nullptr);
 
 /// A macOS-style slider: a thin track, a round knob, the value on the
 /// right.  A range that spans zero fills from the centre (pan, tilt, roll).
@@ -113,11 +114,12 @@ bool slider(const char* id, float* value, float min, float max, float resetTo, f
 
 /// A segmented control over `labels`; the selection slides between them.
 /// Returns true when the selection changed.
-bool segmented(const char* id, const char* const* labels, int count, int* index, float width, bool enabled = true);
+bool segmented(const char* id, const char* const* labels, int count, int* index, float width, bool enabled = true,
+               const char* tip = nullptr);
 
 /// A segmented control over choice tokens.
 bool segmentedChoice(const char* id, std::span<const Choice> choices, std::string& token, float width,
-                     bool enabled = true);
+                     bool enabled = true, const char* tip = nullptr);
 
 /// A drop-down over choice tokens.
 bool comboChoice(const char* id, std::span<const Choice> choices, std::string& token, float width, bool enabled = true);
@@ -155,7 +157,8 @@ void endCard();
 
 /// A settings row's label.  Returns the width left for the control, which
 /// the caller draws next (on the same line, or below on narrow cards).
-float rowLabel(const char* label, bool enabled = true);
+/// Optional `tip` pops up as a wrapped prompt when hovering over the label.
+float rowLabel(const char* label, bool enabled = true, const char* tip = nullptr);
 
 /// Secondary explanatory text, wrapped to the available width.
 void caption(const char* text);

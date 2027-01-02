@@ -32,6 +32,12 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+// NOTE: Do NOT export AmdPowerXpressRequestHighPerformance here.  On Windows
+// hybrid laptops, exporting it reorders DXGI adapters inside osvtool.exe (so
+// the dGPU becomes adapter 0) without reordering them inside child ffmpeg.exe
+// (where the iGPU stays adapter 0), causing AMF auto-selection to target the
+// wrong adapter.  OpenOSV selects discrete GPUs explicitly in HIP, CUDA,
+// OpenCL, D3D11VA, and AMF instead.
 #endif
 
 namespace {

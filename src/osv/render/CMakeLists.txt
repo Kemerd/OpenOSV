@@ -103,6 +103,38 @@ if(OSV_ENABLE_METAL AND APPLE AND TARGET osv_metal AND EXISTS "${CMAKE_CURRENT_S
 endif()
 
 # ---------------------------------------------------------------------------
+#  AMD HIP backend (ROCm / HIP SDK, e.g. gfx1032 on Windows & Linux)
+# ---------------------------------------------------------------------------
+if(OSV_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipKernel.hip")
+  osv_compile_hip_kernels(OSV_RENDER_HIP_OBJECTS
+    SOURCES
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipKernel.hip"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipBandKernel.hip"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipDisKernel.hip"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/FlareHipKernel.hip"
+    INCLUDE_DIRS
+      "${CMAKE_SOURCE_DIR}/include"
+      "${CMAKE_BINARY_DIR}/generated"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip"
+    DEPENDS
+      "${CMAKE_SOURCE_DIR}/include/osv/render/osv_kernel.h"
+      "${CMAKE_SOURCE_DIR}/include/osv/color/ColorMath.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipLaunch.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/HipAnalysisLaunch.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hip/FlareHipLaunch.h"
+  )
+  file(GLOB OSV_RENDER_HIP_HOST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/*.cpp")
+  add_library(osv_render_hip STATIC ${OSV_RENDER_HIP_HOST_SOURCES} ${OSV_RENDER_HIP_OBJECTS})
+  add_library(osv::render_hip ALIAS osv_render_hip)
+  # Keep ROCm headers and __HIP_PLATFORM_AMD__ private to osv_render_hip so
+  # public headers (HipRenderer.h / HipAnalysis.h / FlareHip.h) stay SDK-free
+  # and never collide with CUDA headers or macros in downstream targets.
+  target_link_libraries(osv_render_hip PUBLIC osv_render_cpu PRIVATE osv_hip_host)
+  target_compile_definitions(osv_render_hip PUBLIC OSV_HAVE_HIP=1)
+  set_target_properties(osv_render_hip PROPERTIES FOLDER "osv")
+endif()
+
+# ---------------------------------------------------------------------------
 #  Umbrella target: RendererFactory (makeRenderer) links every backend that
 #  was built.  Tools and tests link osv_render only.
 # ---------------------------------------------------------------------------
@@ -111,6 +143,9 @@ add_library(osv::render ALIAS osv_render)
 target_link_libraries(osv_render PUBLIC osv_render_cpu)
 if(TARGET osv_render_cuda)
   target_link_libraries(osv_render PUBLIC osv_render_cuda)
+endif()
+if(TARGET osv_render_hip)
+  target_link_libraries(osv_render PUBLIC osv_render_hip)
 endif()
 if(TARGET osv_render_opencl)
   target_link_libraries(osv_render PUBLIC osv_render_opencl)
