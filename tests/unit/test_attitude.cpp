@@ -9,13 +9,17 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "SynthOsmo360II.h"
 #include "TestSample.h"
 
 #include "osv/container/OsvFile.h"
 #include "osv/core/Math.h"
 #include "osv/geom/AttitudeTrack.h"
 #include "osv/geom/ConventionProbe.h"
+#include "osv/geom/LensRig.h"
 #include "osv/geom/Stabilization.h"
+#include "osv/geom/StreamScaling.h"
+#include "osv/meta/CalibrationSelector.h"
 #include "osv/meta/MetadataTrack.h"
 #include "osv/meta/Types.h"
 
@@ -26,6 +30,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -948,11 +953,271 @@ TEST_CASE("A lens-up / lens-down rig levels with a steady heading", "[attitude][
     // attitude is read, while the Osmo 360's is the identity.
     REQUIRE(flippedMount.distance(productMount(meta::DjmdSchema::Avata360)) < 1e-12);
     REQUIRE(productMount(meta::DjmdSchema::Osmo360).distance(Mat3d::identity()) == 0.0);
-    // Both the Osmo 360 and the Avata 360 share the verified rigAxes IMU reading;
-    // an unknown schema remains unverified.
+    // The Osmo 360 II's lenses are level like the Osmo 360's, and its view
+    // faces out of the other one: half a turn about the vertical.
+    const Mat3d halfTurn = productMount(meta::DjmdSchema::Osmo360II);
+    REQUIRE((halfTurn.col(0) - Vec3d{-1.0, 0.0, 0.0}).norm() == 0.0);
+    REQUIRE((halfTurn.col(1) - Vec3d{0.0, -1.0, 0.0}).norm() == 0.0);
+    REQUIRE((halfTurn.col(2) - Vec3d{0.0, 0.0, 1.0}).norm() == 0.0);
+    REQUIRE(halfTurn.determinant() == 1.0);
+    // All three products are levelled by the rigAxes IMU reading; an unknown
+    // schema is not.  Only the Osmo 360's has been checked on footage, and
+    // nothing may report more than that.
     REQUIRE(attitudeReadingVerified(meta::DjmdSchema::Osmo360));
     REQUIRE(attitudeReadingVerified(meta::DjmdSchema::Avata360));
+    REQUIRE(attitudeReadingVerified(meta::DjmdSchema::Osmo360II));
     REQUIRE_FALSE(attitudeReadingVerified(static_cast<meta::DjmdSchema>(99)));
+    REQUIRE(attitudeReadingSeenOnFootage(meta::DjmdSchema::Osmo360));
+    REQUIRE_FALSE(attitudeReadingSeenOnFootage(meta::DjmdSchema::Avata360));
+    REQUIRE_FALSE(attitudeReadingSeenOnFootage(meta::DjmdSchema::Osmo360II));
+    REQUIRE_FALSE(attitudeReadingSeenOnFootage(static_cast<meta::DjmdSchema>(99)));
+}
+
+TEST_CASE("The levelling mount of a known product", "[attitude][stab]") {
+    const Vec3d worldUp{0.0, 0.0, 1.0};
+    // A handheld, lenses-level clip: headings all round, up to 30 degrees of
+    // tilt, every pose followed by `turn` in the body.
+    const auto handheld = [](const Quatd& turn) {
+        std::mt19937_64 rng(31u);
+        std::uniform_real_distribution<double> heading(-180.0, 180.0);
+        std::uniform_real_distribution<double> tilt(-30.0, 30.0);
+        std::vector<Quatd> clip;
+        for (int i = 0; i < 64; ++i) {
+            const double yaw = deg2rad(heading(rng));
+            const double pitch = deg2rad(tilt(rng));
+            const double roll = deg2rad(tilt(rng));
+            clip.push_back(Quatd::fromMatrix(Mat3d::rotZ(yaw) * Mat3d::rotX(pitch) * Mat3d::rotY(roll)) * turn);
+        }
+        return clip;
+    };
+    const auto about = [](const Vec3d& axis, double deg) { return Quatd::fromAxisAngle(axis, deg2rad(deg)); };
+    const std::vector<Quatd> upright = handheld(Quatd::identity());
+    const std::vector<Quatd> upsideDown = handheld(about(Vec3d{0.0, 1.0, 0.0}, 180.0));
+    const std::vector<Quatd> onItsSide = handheld(about(Vec3d{0.0, 1.0, 0.0}, 90.0));
+    const std::vector<Quatd> lensUp = handheld(about(Vec3d{1.0, 0.0, 0.0}, 90.0));
+    const std::vector<Quatd> lensDown = handheld(about(Vec3d{1.0, 0.0, 0.0}, -90.0));
+
+    // The Osmo 360 and the Avata 360 measure what they always measured, to
+    // the last bit, however the camera is held.
+    for (const meta::DjmdSchema schema : {meta::DjmdSchema::Osmo360, meta::DjmdSchema::Avata360}) {
+        for (const std::vector<Quatd>* clip : {&upright, &upsideDown, &onItsSide, &lensUp, &lensDown}) {
+            const Mat3d known = levellingMount(*clip, worldUp, schema);
+            const Mat3d plain = levellingMount(*clip, worldUp);
+            for (int i = 0; i < 9; ++i) {
+                REQUIRE(known.m[i] == plain.m[i]);
+            }
+        }
+    }
+
+    // The Osmo 360 II: upright it is the product's own mount, so switching
+    // stabilisation on does not turn the view round ...
+    const meta::DjmdSchema ii = meta::DjmdSchema::Osmo360II;
+    REQUIRE(levellingMount(upright, worldUp, ii).distance(productMount(ii)) < 1e-12);
+    // ... upside down the same forward with the other side up ...
+    const Mat3d down = levellingMount(upsideDown, worldUp, ii);
+    REQUIRE((down.col(1) - Vec3d{0.0, -1.0, 0.0}).norm() < 1e-12);
+    REQUIRE((down.col(2) - Vec3d{0.0, 0.0, -1.0}).norm() < 1e-12);
+    REQUIRE_THAT(down.determinant(), Catch::Matchers::WithinAbs(1.0, 1e-12));
+    // ... and with no side of it vertical, the frame of its attitude reading.
+    const Mat3d neither = Mat3d::fromColumns(Vec3d{1.0, 0.0, 0.0}, Vec3d{0.0, 0.0, -1.0}, Vec3d{0.0, 1.0, 0.0});
+    for (const std::vector<Quatd>* clip : {&onItsSide, &lensUp, &lensDown}) {
+        REQUIRE(levellingMount(*clip, worldUp, ii).distance(neither) < 1e-12);
+    }
+    // Nothing to measure (no samples, garbage, no up): a proper rotation
+    // still, and non-finite samples do not sway the good ones.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    REQUIRE(levellingMount({}, worldUp, ii).distance(neither) < 1e-12);
+    REQUIRE(levellingMount({Quatd{nan, 0.0, 0.0, 0.0}}, worldUp, ii).distance(neither) < 1e-12);
+    REQUIRE(levellingMount(upright, Vec3d{0.0, 0.0, 0.0}, ii).distance(neither) < 1e-12);
+    std::vector<Quatd> withGarbage = upright;
+    withGarbage.push_back(Quatd{nan, nan, nan, nan});
+    REQUIRE(levellingMount(withGarbage, worldUp, ii).distance(productMount(ii)) < 1e-12);
+}
+
+namespace {
+
+/// A clip opened the way the engines open one, from bytes in memory: the
+/// metadata track, the lens rig of its selected calibration at its own
+/// stream scale, and the stabilisation correction of every frame
+/// (ImporterInstance::rebuildStabilization and stabilizationFor, step by
+/// step, and osvtool's Pipeline alike).
+struct OpenedClip {
+    SampleMeta meta;
+    LensRig rig;
+    std::vector<Quatd> perFrame;  ///< body -> world per frame (empty with stabilisation off).
+
+    /// view -> body of every frame under `mode`.
+    std::vector<Mat3d> corrections(StabilizationMode mode) {
+        const std::uint32_t frames = meta.track.frameCount();
+        StabilizationParams params;
+        params.mode = mode;
+        params.mount = productMount(meta.track.schema());
+        if (mode == StabilizationMode::Off) {
+            return std::vector<Mat3d>(frames, params.mount);
+        }
+        AttitudeTrack::Options options;
+        ConventionProbe::autoDetect(meta.track).applyTo(options);
+        options.vibrationCutoffHz = captureMatchedCutoffHz(meta.track.clip(), kStabilisationVibrationCutoffHz);
+        auto built = AttitudeTrack::build(meta.track, options);
+        REQUIRE(built.ok());
+        REQUIRE(built.value().sampleCount() == frames);
+        const Vec3d up = built.value().worldUp();
+        const Quatd reference = built.value().worldFromBody(built.value().beginUs());
+        perFrame = built.value().perFrame(meta.track);
+        params.mount = levellingMount(perFrame, up, meta.track.schema());
+        std::vector<Quatd> smoothed;
+        if (stabilizationUsesSmoothing(mode)) {
+            smoothed = Smoother(params.smoothSigmaFrames).smooth(perFrame);
+        }
+        std::vector<Mat3d> out;
+        for (std::uint32_t i = 0; i < frames; ++i) {
+            std::optional<Quatd> s;
+            if (!smoothed.empty()) {
+                s = smoothed[i];
+            }
+            out.push_back(stabilizationBodyFromWorld(perFrame[i], params, reference, up, s));
+        }
+        return out;
+    }
+};
+
+/// Open an Osmo 360 II clip whose schema is spelled `proto`, one attitude per
+/// frame.  On the heap: the track keeps a pointer to its file.
+std::unique_ptr<OpenedClip> openOsmo360II(const std::string& proto, const std::vector<meta::Quaternion>& attitudes) {
+    auto c = std::make_unique<OpenedClip>();
+    auto file = OsvFile::fromBuffer(osvtest::osmo360ii::clip(proto, attitudes));
+    REQUIRE(file.ok());
+    c->meta.file = std::move(file).value();
+    auto track = meta::MetadataTrack::load(c->meta.file);
+    REQUIRE(track.ok());
+    c->meta.track = std::move(track).value();
+    REQUIRE(c->meta.track.frameCount() == attitudes.size());
+    // ---- the rig, from the clip's own calibration and its own scale ------------
+    auto calibration = meta::CalibrationSelector::select(c->meta.track.stream(), {}, nullptr);
+    REQUIRE(calibration.ok());
+    REQUIRE(calibration.value().sourceMaster == "native_refine_master");
+    const meta::ClipMeta& clip = c->meta.track.clip();
+    const double fx = 0.5 * (calibration.value().slave.fx + calibration.value().master.fx);
+    auto scaling = StreamScaling::derive(3000, 3000, static_cast<int>(clip.sensorW), static_cast<int>(clip.sensorH),
+                                         clip.digitalFocalLength, fx);
+    REQUIRE(scaling.ok());
+    REQUIRE(scaling.value().scale == 3000.0 / 3840.0);
+    auto rig = LensRig::build(calibration.value(), scaling.value(), FocalSource::DigitalFocalLength,
+                              clip.digitalFocalLength, ExtrinsicConvention{});
+    REQUIRE(rig.ok());
+    c->rig = std::move(rig).value();
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("The Osmo 360 II keeps the view and the horizon it had as an Avata 360", "[attitude][stab]") {
+    // Before the camera was known its clips were read as an Avata 360's: the
+    // stored quaternion, relative to the master lens, as body -> lens, and the
+    // aircraft's mount.  The very same bytes under a name nobody knows still
+    // are, so that is the old reading, run through the same code.  The new one
+    // takes the lens extrinsics from the Euler angles and turns the mount with
+    // the body.  Every view ray must land where it did, on the same lens; what
+    // may differ is the camera's own roll, pitch and yaw in the body, 1.1 deg
+    // in all, which the old reading did not have.
+    const Vec3d worldUp{0.0, 0.0, 1.0};
+    const AttitudeConvention conv{};
+
+    // ---- the poses -----------------------------------------------------------------
+    // The recorded first frame, then a handheld stretch around it: headings
+    // that turn and tilts of up to 20 degrees.
+    std::vector<Quatd> poses{worldFromBodyQuat(osvtest::osmo360ii::kFirstAttitude, conv)};
+    std::mt19937_64 rng(1702u);
+    std::uniform_real_distribution<double> tilt(-20.0, 20.0);
+    for (int i = 1; i < 40; ++i) {
+        poses.push_back(Quatd::fromMatrix(Mat3d::rotZ(deg2rad(9.0 * i)) * Mat3d::rotX(deg2rad(tilt(rng))) *
+                                          Mat3d::rotY(deg2rad(tilt(rng)))));
+    }
+    // encode() is the inverse of the reading, the recorded floats included.
+    REQUIRE(std::fabs(encode(poses[0], conv).x - osvtest::osmo360ii::kFirstAttitude.x) < 1e-6);
+
+    // ---- the view directions: the whole sphere -------------------------------------
+    std::vector<Vec3d> views{Vec3d{0.0, 1.0, 0.0}, Vec3d{0.0, 0.0, 1.0}, Vec3d{1.0, 0.0, 0.0}};
+    std::normal_distribution<double> gauss(0.0, 1.0);
+    for (int i = 0; i < 200; ++i) {
+        views.push_back(Vec3d{gauss(rng), gauss(rng), gauss(rng)}.normalized());
+    }
+
+    struct Hold {
+        const char* name;
+        double rollDeg;  ///< Turn about the camera's own forward.
+        double pitchDeg; ///< Turn about its right.
+    };
+    const Hold holds[] = {{"upright", 0.0, 0.0},
+                          {"upside down", 180.0, 0.0},
+                          {"on its side", 90.0, 0.0},
+                          {"a lens up", 0.0, 90.0},
+                          {"the other lens up", 0.0, -90.0}};
+    for (const Hold& hold : holds) {
+        const Quatd turn = Quatd::fromMatrix(Mat3d::rotX(deg2rad(hold.pitchDeg)) * Mat3d::rotY(deg2rad(hold.rollDeg)));
+        std::vector<meta::Quaternion> attitudes;
+        for (const Quatd& pose : poses) {
+            attitudes.push_back(encode(pose * turn, conv));
+        }
+        const auto before = openOsmo360II("dvtm_unknown.proto", attitudes);
+        const auto now = openOsmo360II(meta::kOsmo360IIProtoFile, attitudes);
+        REQUIRE(before->meta.track.schema() == meta::DjmdSchema::Avata360);
+        REQUIRE(now->meta.track.schema() == meta::DjmdSchema::Osmo360II);
+
+        // The bodies differ as the two readings say: the old one is the master
+        // lens itself, the new one the Osmo 360's, whose seam plane every
+        // stage of the stitch is built around.
+        REQUIRE(rad2deg(before->rig.opticalAxisBody(kMasterLens).angleTo(Vec3d{0.0, 0.0, 1.0})) < 1e-3);
+        REQUIRE(rad2deg(now->rig.opticalAxisBody(kMasterLens).angleTo(Vec3d{0.0, 1.0, 0.0})) < 0.5);
+        REQUIRE(rad2deg(now->rig.opticalAxisBody(kSlaveLens).angleTo(Vec3d{0.0, -1.0, 0.0})) < 0.5);
+        REQUIRE(rad2deg(now->rig.imageDownBody(kMasterLens).angleTo(Vec3d{0.0, 0.0, -1.0})) < 1.5);
+
+        for (const StabilizationMode mode : {StabilizationMode::Off, StabilizationMode::HorizonLock,
+                                             StabilizationMode::Full, StabilizationMode::Smooth,
+                                             StabilizationMode::SmoothLevel}) {
+            const std::vector<Mat3d> c0 = before->corrections(mode);
+            const std::vector<Mat3d> c1 = now->corrections(mode);
+            REQUIRE(c0.size() == c1.size());
+            double worstDeg = 0.0;
+            double worstTiltDeg = 0.0;
+            std::size_t otherLens = 0;
+            for (std::size_t f = 0; f < c0.size(); ++f) {
+                for (const Vec3d& view : views) {
+                    Vec3d was[kLensCount];
+                    Vec3d is[kLensCount];
+                    for (int lens = 0; lens < kLensCount; ++lens) {
+                        const auto l = static_cast<std::size_t>(lens);
+                        was[lens] = before->rig.bodyToLens[l] * (c0[f] * view);
+                        is[lens] = now->rig.bodyToLens[l] * (c1[f] * view);
+                        worstDeg = std::max(worstDeg, rad2deg(was[lens].angleTo(is[lens])));
+                    }
+                    // The lens that sees the ray nearer its axis.  Within 1.5
+                    // degrees of the seam the two are as good as equal.
+                    const bool wasMaster = was[kMasterLens].z > was[kSlaveLens].z;
+                    const bool isMaster = is[kMasterLens].z > is[kSlaveLens].z;
+                    if (std::fabs(was[kMasterLens].z) > std::sin(deg2rad(1.5)) && wasMaster != isMaster) {
+                        ++otherLens;
+                    }
+                }
+                // Both levelled modes put the view's up on the world's.
+                if (mode == StabilizationMode::HorizonLock || mode == StabilizationMode::SmoothLevel) {
+                    const Vec3d up = now->perFrame[f].toMatrix() * (c1[f] * Vec3d{0.0, 0.0, 1.0});
+                    worstTiltDeg = std::max(worstTiltDeg, rad2deg(up.angleTo(worldUp)));
+                }
+            }
+            INFO(hold.name << ", " << stabilizationModeName(mode) << ": worst ray " << worstDeg << " deg, "
+                           << otherLens << " on the other lens, horizon " << worstTiltDeg << " deg");
+            REQUIRE(worstDeg < 1.5);
+            REQUIRE(worstDeg > 0.5);  // the camera's own 1.07 deg of roll is in it now
+            REQUIRE(otherLens == 0);
+            REQUIRE(worstTiltDeg < 1e-4);
+            // And the view looks out of the slave lens where nothing moves it.
+            if (mode == StabilizationMode::Off) {
+                const Vec3d forward = c1[0] * Vec3d{0.0, 1.0, 0.0};
+                REQUIRE(rad2deg(forward.angleTo(now->rig.opticalAxisBody(kSlaveLens))) < 1.0);
+            }
+        }
+    }
 }
 
 TEST_CASE("A lenses-level rig keeps the unmounted levelling exactly", "[attitude][stab]") {

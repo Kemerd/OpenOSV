@@ -80,6 +80,11 @@ json toJson(const DewarpParams& d) {
     j["camImuExtriQ"] = toJson(d.camImuExtriQ);
     j["tangentCoeff"] = floatArray(d.tangentCoeff);
     j["camExtriQ"] = toJson(d.camExtriQ);
+    // Only where the Euler angles replaced it (the Osmo 360 II): what the
+    // camera wrote, so a report still shows its own convention.
+    if (d.camExtriQRecorded.present) {
+        j["camExtriQRecorded"] = toJson(d.camExtriQRecorded);
+    }
     j["camImuCaliEnable"] = d.camImuCaliEnable;
     j["tempCompenEnable"] = d.tempCompenEnable;
     j["tempCompenK"] = static_cast<double>(d.tempCompenK);

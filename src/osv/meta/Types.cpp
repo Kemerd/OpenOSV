@@ -50,6 +50,9 @@ DjmdSchema djmdSchemaForProto(std::string_view protoFileName) noexcept {
     if (protoFileName == kOsmo360ProtoFile) {
         return DjmdSchema::Osmo360;
     }
+    if (protoFileName == kOsmo360IIProtoFile) {
+        return DjmdSchema::Osmo360II;
+    }
     // Then the product's token, whatever its case and whatever surrounds it
     // ("dvtm_avata360.proto", "DVTM_Avata360_v2.proto"): a firmware that
     // spells the name differently still numbers its fields the same way.
@@ -58,6 +61,9 @@ DjmdSchema djmdSchemaForProto(std::string_view protoFileName) noexcept {
     if (containsFolded(protoFileName, "avata360")) {
         return DjmdSchema::Avata360;
     }
+    if (containsFolded(protoFileName, "oq102")) {
+        return DjmdSchema::Osmo360II;
+    }
     return DjmdSchema::Osmo360;
 }
 
@@ -65,6 +71,7 @@ const char* djmdSchemaName(DjmdSchema schema) noexcept {
     switch (schema) {
     case DjmdSchema::Osmo360: return "Osmo 360";
     case DjmdSchema::Avata360: return "Avata 360";
+    case DjmdSchema::Osmo360II: return "Osmo 360 II";
     }
     return "Unknown";
 }

@@ -307,10 +307,13 @@ Result<AttitudeTrack> AttitudeTrack::build(const meta::MetadataTrack& track, con
     // Under the default rigAxes reading, worldFromBodyQuat() maps from the
     // product's IMU-mounted RFU frame (right, forward, up) into the +Z-up
     // world.  On the Osmo 360 that frame IS the camera body frame
-    // (productMount == identity).  On the Avata 360 the IMU lives in the
-    // aircraft frame while the lens extrinsics place the master lens (+Y)
+    // (productMount == identity), measured on footage.  On the other two
+    // products it is taken to be the product's mounted frame: the aircraft's
+    // on the Avata 360, whose lens extrinsics place the master lens (+Y)
     // down and the nose at -Z (productMount: right -X, forward -Z, up -Y),
-    // so post-multiplying by productMount^T maps body -> mounted -> world.
+    // and half a turn about the vertical on the Osmo 360 II.  Neither has
+    // been confirmed on footage yet (attitudeReadingSeenOnFootage).  With
+    // that, post-multiplying by productMount^T maps body -> mounted -> world.
     const Quatd mountedFromBody =
         options.conv.rigAxes ? Quatd::fromMatrix(productMount(track.schema()).transposed()).normalized()
                              : Quatd::identity();

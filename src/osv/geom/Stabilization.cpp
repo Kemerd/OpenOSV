@@ -160,8 +160,8 @@ Mat3d stabilizationBodyFromWorld(const Quatd& worldFromBody, const Stabilization
                                  const Quatd& reference, const Vec3d& worldUp,
                                  const std::optional<Quatd>& smoothed) noexcept {
     // A mount that is not a proper rotation (a corrupt caller) is ignored;
-    // on the Osmo 360 this is the identity, and on the Avata 360 it is the
-    // nose-forward, sky-up product frame.
+    // on the Osmo 360 this is the identity, on the Avata 360 the
+    // nose-forward, sky-up product frame, on the Osmo 360 II half a turn.
     const Mat3d mount = isRotation(params.mount) ? params.mount : Mat3d::identity();
     if (!worldFromBody.isFinite() || !reference.isFinite()) {
         return Mat3d::identity();
@@ -266,12 +266,38 @@ Mat3d levellingMount(const std::vector<Quatd>& worldFromBody, const Vec3d& world
     return Mat3d::fromColumns(Vec3d{-1.0, 0.0, 0.0}, Vec3d{0.0, 0.0, -1.0}, Vec3d{0.0, -1.0, 0.0});
 }
 
+Mat3d levellingMount(const std::vector<Quatd>& worldFromBody, const Vec3d& worldUp, meta::DjmdSchema schema) {
+    if (schema != meta::DjmdSchema::Osmo360II) {
+        return levellingMount(worldFromBody, worldUp);
+    }
+    // The quarter turn about +X whose columns are the turned frame's axes in
+    // the body: X stays, its Y is the body's -Z, its Z the body's +Y.  Held
+    // upright the camera has that Y pointing down, held upside down it points
+    // up, which is the pair of cases the plain measurement tells apart.
+    const Mat3d bodyFromTurned =
+        Mat3d::fromColumns(Vec3d{1.0, 0.0, 0.0}, Vec3d{0.0, 0.0, -1.0}, Vec3d{0.0, 1.0, 0.0});
+    const Quatd turn = Quatd::fromMatrix(bodyFromTurned);
+    std::vector<Quatd> turned;
+    turned.reserve(worldFromBody.size());
+    for (const Quatd& q : worldFromBody) {
+        // A non-finite sample stays non-finite and is skipped as always.
+        turned.push_back(q * turn);
+    }
+    return bodyFromTurned * levellingMount(turned, worldUp);
+}
+
 Mat3d productMount(meta::DjmdSchema schema) noexcept {
     switch (schema) {
     case meta::DjmdSchema::Avata360:
         // Master lens (+Y) down, nose at -Z: the frame levellingMount
         // returns for every clip the aircraft records in 360 mode.
         return Mat3d::fromColumns(Vec3d{-1.0, 0.0, 0.0}, Vec3d{0.0, 0.0, -1.0}, Vec3d{0.0, -1.0, 0.0});
+    case meta::DjmdSchema::Osmo360II:
+        // Lenses level, sky up, facing out of the slave lens (-Y): half a
+        // turn about the vertical.  The header says why it is not the
+        // identity; changing it moves the horizon as well as the view,
+        // because AttitudeTrack::build places the IMU by this same matrix.
+        return Mat3d::fromColumns(Vec3d{-1.0, 0.0, 0.0}, Vec3d{0.0, -1.0, 0.0}, Vec3d{0.0, 0.0, 1.0});
     case meta::DjmdSchema::Osmo360:
         break;
     }
@@ -279,11 +305,18 @@ Mat3d productMount(meta::DjmdSchema schema) noexcept {
 }
 
 bool attitudeReadingVerified(meta::DjmdSchema schema) noexcept {
-    // Both the Osmo 360 and the Avata 360 write their fused IMU attitude
-    // batches in the same library frame (`IMU_attitude_after_fusion`, read
-    // with `rigAxes = true` and world `+Z` up).  Only an unknown out-of-range
-    // schema is unverified.
-    return schema == meta::DjmdSchema::Osmo360 || schema == meta::DjmdSchema::Avata360;
+    // Every known product writes its fused IMU attitude in the same library
+    // frame, read with `rigAxes = true` and world `+Z` up, and is levelled by
+    // it.  Only the Osmo 360's has been measured on pictures (below); an
+    // out-of-range schema levels nothing.
+    return schema == meta::DjmdSchema::Osmo360 || schema == meta::DjmdSchema::Avata360 ||
+           schema == meta::DjmdSchema::Osmo360II;
+}
+
+bool attitudeReadingSeenOnFootage(meta::DjmdSchema schema) noexcept {
+    // Lamp posts, building edges and the sun on Osmo 360 clips
+    // (docs/GEOMETRY.md).  Nothing of the kind exists for the other two.
+    return schema == meta::DjmdSchema::Osmo360;
 }
 
 // -----------------------------------------------------------------------------

@@ -127,32 +127,81 @@ struct StabilizationParams {
 /// directions (right, forward, up).  It is a proper rotation either way.
 [[nodiscard]] Mat3d levellingMount(const std::vector<Quatd>& worldFromBody, const Vec3d& worldUp) noexcept;
 
+/**
+ * @brief levellingMount() for a clip of a known product, which is what the
+ *        engines call.
+ *
+ * Every product but one measures the track exactly as levellingMount() above
+ * does.  The exception is the Osmo 360 II.  Its mount is not the identity
+ * although its lenses are level (see productMount), so the plain measurement,
+ * which hands a lenses-level rig the identity, would turn the levelled view
+ * half a turn away from the one stabilisation Off shows.
+ *
+ * So its track is measured with the body turned a quarter turn about the
+ * right axis.  There the camera's own up lies on the axis levellingMount()
+ * tests for vertical, and upright and upside down are told apart the way a
+ * lens-up and a lens-down rig are.  Carried back into the body, the mount is:
+ *   * (right -X, forward -Y, up +Z), the product's mount, held upright;
+ *   * (right +X, forward -Y, up -Z), the same forward, held upside down;
+ *   * (right +X, forward -Z, up +Y) when neither is closer to vertical than
+ *     45 degrees: lying on its side, or a lens pointing up.
+ *
+ * @param worldFromBody  One orientation per frame (any density works).
+ * @param worldUp        Unit up axis of the world frame.
+ * @param schema         The product, from the clip's own metadata.
+ * @return body <- levelling frame, a proper rotation.
+ */
+[[nodiscard]] Mat3d levellingMount(const std::vector<Quatd>& worldFromBody, const Vec3d& worldUp,
+                                   meta::DjmdSchema schema);
+
 /// The levelling frame a product is known to be held or flown in before any
 /// attitude is read: what levellingMount() measures on its clips, as a
 /// matrix of the same shape (columns right, forward, up in the body).  The
 /// identity for the Osmo 360, held with its lenses level.  For the Avata
 /// 360, flown with the master lens (+Y) down and the nose at -Z, the
 /// (-X, -Z, -Y) frame, so that even with no attitude the view faces forward
-/// with the sky up instead of into the ground through the master lens.  It
-/// is StabilizationParams::mount until a track replaces it, and the
+/// with the sky up instead of into the ground through the master lens.
+///
+/// For the Osmo 360 II, held with its lenses level like the Osmo 360, half a
+/// turn about the vertical: (-X, -Y, +Z), the view facing out of the slave
+/// lens.  Up is known.  Which way the camera's IMU faces is not: nothing
+/// recorded so far settles it, and this is the reading under which its clips
+/// have been reported to level, so the view and the horizon stay where they
+/// were when these clips were still read as an Avata 360's.  (The Avata
+/// frame above, seen from the lens-relative body those clips used to be
+/// given, is this half turn in the body they have now.)
+///
+/// It is StabilizationParams::mount until a track replaces it, and the
 /// correction stabilisation Off applies.
 [[nodiscard]] Mat3d productMount(meta::DjmdSchema schema) noexcept;
 
 /**
- * @brief True when the default AttitudeConvention has been verified for this
- *        product's djmd schema, so a track built from its stored attitude
- *        levels the world.
+ * @brief True when the engines stabilise and level with this product's stored
+ *        attitude under the default AttitudeConvention.
  *
- * Both the Osmo 360 and the Avata 360 write their fused IMU attitude batches
- * in the same library frame (`IMU_attitude_after_fusion`, relabelled into
- * rig axes via `rigAxes = true` with world `+Z` up).  The earlier 141 deg /
- * 36.7 deg discrepancy observed on an Avata 360 clip with a 37 deg yaw came
- * from testing the 0.5.0 `rigAxes = false` conventions before `K: (x, y, z)
- * -> (y, -z, -x)` was introduced; with `rigAxes = true` world `+Z` maps to
- * IMU `-X` and IMU `+Z` maps to body `-Y` (the slave lens pointing up).
- * An unknown schema value remains unverified.
+ * All three known products write their fused IMU attitude in the same
+ * library message, relabelled into rig axes via `rigAxes = true` with world
+ * `+Z` up.  How the IMU sits in the body is the second half of the reading,
+ * and only the Osmo 360's has been measured against pictures
+ * (attitudeReadingSeenOnFootage).  The other two are assumptions:
+ *   * Avata 360: the IMU is taken to record the aircraft's frame.  One clip,
+ *     yawed about 37 deg, was measured 141 deg off under the plain reading
+ *     and 36.7 deg off under the best of the 16 conventions.  The assumption
+ *     by itself predicts 37 and 37 there, so it is not confirmed: an IMU
+ *     fixed to the lenses would give 143 and 37.
+ *   * Osmo 360 II: see productMount.
+ * They are used all the same, because a view levelled by a likely reading
+ * serves those clips better than none.  An unknown schema value is not.
  */
 [[nodiscard]] bool attitudeReadingVerified(meta::DjmdSchema schema) noexcept;
+
+/**
+ * @brief True when the attitude reading has been checked against what the
+ *        pictures of this product show (docs/GEOMETRY.md), not just assumed.
+ *
+ * For reports only: what the engines do is attitudeReadingVerified().
+ */
+[[nodiscard]] bool attitudeReadingSeenOnFootage(meta::DjmdSchema schema) noexcept;
 
 /// Quaternion logarithm: rotation vector (axis * angle) of a unit quaternion.
 [[nodiscard]] Vec3d quatLog(const Quatd& q) noexcept;

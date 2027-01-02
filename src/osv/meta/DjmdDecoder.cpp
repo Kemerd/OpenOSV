@@ -234,6 +234,12 @@ void decodeClipHeader(ByteSpan body, ClipHeader& out, std::vector<std::string>* 
 //  Its StreamMeta shape - camera_stream_meta at 2 with the colour mode at
 //  2.4, fov_type at 4 (empty on every clip seen), pano_dewarp_params at 5 -
 //  was checked against three recorded Avata 360 clips by a contributor.
+//
+//  The Osmo 360 II writes the Avata 360's numbering, so it shares those
+//  tables: with them its clips decode a calibration, an IMU rate, an
+//  attitude and a sensor size that all make sense.  It is a schema of its
+//  own because what the numbers MEAN differs (its cam_extri_q, see
+//  decodeStreamMeta) and because it is held in a hand, not flown.
 // -----------------------------------------------------------------------------
 
 /// One message's product field number -> canonical field number table.
@@ -350,8 +356,10 @@ constexpr FieldMap fieldMap(const std::uint8_t (&table)[N]) noexcept {
     return FieldMap{table, N};
 }
 
-/// Every schema the decoder can read, in the order the layout check tries
-/// them when a clip's name leads nowhere.
+/// Every numbering the decoder can read, in the order the layout check tries
+/// them when a clip's name leads nowhere.  The Osmo 360 II is not listed: its
+/// numbering is the Avata 360's, so the layout cannot tell the two apart and
+/// only the name makes a clip an Osmo 360 II.
 constexpr DjmdSchema kKnownSchemas[] = {DjmdSchema::Osmo360, DjmdSchema::Avata360};
 
 /// True when `s` holds at least one calibrated slot: the same test
@@ -376,6 +384,7 @@ bool carriesCalibration(const std::optional<StreamMeta>& s) noexcept {
 SchemaMaps schemaMaps(DjmdSchema schema) noexcept {
     switch (schema) {
     case DjmdSchema::Avata360:
+    case DjmdSchema::Osmo360II:  // the same numbers, see the block comment above
         return SchemaMaps{fieldMap(kAvataClipMeta), fieldMap(kAvataStreamMeta), fieldMap(kAvataFrameMeta),
                           fieldMap(kAvataCameraFrame)};
     case DjmdSchema::Osmo360: break;
@@ -573,6 +582,34 @@ Result<ClipMeta> DjmdDecoder::decodeClipMeta(ByteSpan body, std::vector<std::str
 //  DewarpParams
 // -----------------------------------------------------------------------------
 
+namespace {
+
+/// True when a record carries all three Euler angles of its lens extrinsic
+/// (fields 12 / 13 / 14) as finite numbers.
+bool hasEulerExtrinsic(const DewarpParams& d) noexcept {
+    return d.present.test(12) && d.present.test(13) && d.present.test(14) && std::isfinite(d.yaw) &&
+           std::isfinite(d.pitch) && std::isfinite(d.roll);
+}
+
+/// Build the body->lens quaternion of `d` from its Euler angles, in degrees:
+/// qY(yaw) * qZ(roll) * qX(pitch).  On the Osmo 360's own records, which
+/// carry both, that reproduces cam_extri_q in every populated slot of the
+/// sample clip to better than 0.03 deg.  The caller checks
+/// hasEulerExtrinsic() first and decides whether the angles may win.
+void setExtrinsicFromEuler(DewarpParams& d) noexcept {
+    const Quatd built = Quatd::fromAxisAngle(Vec3d{0.0, 1.0, 0.0}, deg2rad(static_cast<double>(d.yaw))) *
+                        Quatd::fromAxisAngle(Vec3d{0.0, 0.0, 1.0}, deg2rad(static_cast<double>(d.roll))) *
+                        Quatd::fromAxisAngle(Vec3d{1.0, 0.0, 0.0}, deg2rad(static_cast<double>(d.pitch)));
+    d.camExtriQ.w = static_cast<float>(built.w);
+    d.camExtriQ.x = static_cast<float>(built.x);
+    d.camExtriQ.y = static_cast<float>(built.y);
+    d.camExtriQ.z = static_cast<float>(built.z);
+    d.camExtriQ.present = true;
+    d.camExtriQFromEuler = true;
+}
+
+}  // namespace
+
 Result<DewarpParams> DjmdDecoder::decodeDewarp(ByteSpan body, std::vector<std::string>* warnings) {
     DewarpParams d;
     std::size_t decoded = 0;
@@ -649,19 +686,12 @@ Result<DewarpParams> DjmdDecoder::decodeDewarp(ByteSpan body, std::vector<std::s
     // qY(yaw) * qZ(roll) * qX(pitch), angles in degrees, reproduces
     // cam_extri_q in every populated slot of the sample clip to better than
     // 0.03 deg, so a record that has the angles and no usable quaternion gets
-    // its quaternion by that relation.  Nothing stored is overwritten: a
-    // quaternion the camera wrote always wins.
-    if (!d.camExtriQ.present && !usableQuaternionCopy(d.q) && d.present.test(12) && d.present.test(13) &&
-        d.present.test(14) && std::isfinite(d.yaw) && std::isfinite(d.pitch) && std::isfinite(d.roll)) {
-        const Quatd built = Quatd::fromAxisAngle(Vec3d{0.0, 1.0, 0.0}, deg2rad(static_cast<double>(d.yaw))) *
-                            Quatd::fromAxisAngle(Vec3d{0.0, 0.0, 1.0}, deg2rad(static_cast<double>(d.roll))) *
-                            Quatd::fromAxisAngle(Vec3d{1.0, 0.0, 0.0}, deg2rad(static_cast<double>(d.pitch)));
-        d.camExtriQ.w = static_cast<float>(built.w);
-        d.camExtriQ.x = static_cast<float>(built.x);
-        d.camExtriQ.y = static_cast<float>(built.y);
-        d.camExtriQ.z = static_cast<float>(built.z);
-        d.camExtriQ.present = true;
-        d.camExtriQFromEuler = true;
+    // its quaternion by that relation.  Nothing stored is overwritten here: a
+    // quaternion the camera wrote wins, and the one camera whose quaternion
+    // means something else is put right in decodeStreamMeta, which knows the
+    // schema.
+    if (!d.camExtriQ.present && !usableQuaternionCopy(d.q) && hasEulerExtrinsic(d)) {
+        setExtrinsicFromEuler(d);
     }
     return d;
 }
@@ -735,6 +765,8 @@ Result<StreamMeta> DjmdDecoder::decodeStreamMeta(ByteSpan body, std::vector<std:
         case 6: {
             // PanoDewarpParams: fields 1..24 are DewarpParams records.
             std::size_t builtFromEuler = 0;
+            std::size_t replacedByEuler = 0;
+            std::size_t leftRelative = 0;
             scanMessage(f.bytes, "StreamMeta.pano_dewarp_params", warnings, [&](const ProtoField& g) {
                 if (g.number == 0 || g.number >= PanoDewarpParams::SlotCount) {
                     noteUnknown("StreamMeta.pano_dewarp_params", g);
@@ -752,6 +784,22 @@ Result<StreamMeta> DjmdDecoder::decodeStreamMeta(ByteSpan body, std::vector<std:
                 DewarpParams record = std::move(rec).value();
                 if (record.camExtriQFromEuler) {
                     ++builtFromEuler;
+                } else if (schema == DjmdSchema::Osmo360II && !record.isEmpty()) {
+                    // The Osmo 360 II writes cam_extri_q as master lens ->
+                    // lens: the master's is the identity in every slot and
+                    // the slave's is euler(slave) * euler(master)^-1 to
+                    // 0.001 deg.  Read as body -> lens it puts the lens axes
+                    // on the body's +-Z, while the whole seam pipeline works
+                    // around a seam plane square to +-Y.  The Euler angles
+                    // of the same records are body -> lens, in the very
+                    // frame the Osmo 360 uses, so here they win.
+                    if (hasEulerExtrinsic(record)) {
+                        record.camExtriQRecorded = record.camExtriQ;
+                        setExtrinsicFromEuler(record);
+                        ++replacedByEuler;
+                    } else {
+                        ++leftRelative;
+                    }
                 }
                 s.dewarp.byField[g.number] = std::move(record);
             });
@@ -761,6 +809,20 @@ Result<StreamMeta> DjmdDecoder::decodeStreamMeta(ByteSpan body, std::vector<std:
                 addWarning(warnings, std::format("pano_dewarp_params: {} record(s) carry the lens extrinsic only as "
                                                  "Euler angles (no cam_extri_q); the quaternion was built from them",
                                                  builtFromEuler));
+            }
+            // The Osmo 360 II's case says something else: the quaternion is
+            // there, it just is not the one the stitcher needs.
+            if (replacedByEuler > 0) {
+                addWarning(warnings, std::format("pano_dewarp_params: {} record(s) write cam_extri_q relative to the "
+                                                 "master lens ({}); the lens extrinsic was built from their Euler "
+                                                 "angles",
+                                                 replacedByEuler, djmdSchemaName(schema)));
+            }
+            if (leftRelative > 0) {
+                addWarning(warnings, std::format("pano_dewarp_params: {} record(s) of this {} carry no Euler angles; "
+                                                 "their cam_extri_q is relative to the master lens and was left as "
+                                                 "written, so a stitch from them is not aligned with the seam",
+                                                 leftRelative, djmdSchemaName(schema)));
             }
             break;
         }
@@ -784,10 +846,12 @@ Result<StreamMeta> DjmdDecoder::decodeStreamMeta(ByteSpan body, std::vector<std:
         return Error{ErrorCode::Malformed, "StreamMeta: no decodable field"};
     }
     // The Osmo 360 has always written its colour mode, so a missing one there
-    // is unremarkable; on the Avata 360 it is worth a line, because the
-    // histogram auto-detect then decides the whole colour path.
-    if (schema == DjmdSchema::Avata360 && !s.present.test(4)) {
-        addWarning(warnings, "Avata 360 colour mode not recorded (no StreamMeta camera_stream_meta.color_mode)");
+    // is unremarkable; on the Avata 360 and the Osmo 360 II, which keep it in
+    // camera_stream_meta, it is worth a line, because the histogram
+    // auto-detect then decides the whole colour path.
+    if ((schema == DjmdSchema::Avata360 || schema == DjmdSchema::Osmo360II) && !s.present.test(4)) {
+        addWarning(warnings, std::format("{} colour mode not recorded (no StreamMeta camera_stream_meta.color_mode)",
+                                         djmdSchemaName(schema)));
     }
     return s;
 }

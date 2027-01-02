@@ -94,7 +94,9 @@ double occlusionFeatherStreamPx(const LensRig& rig, const BlendParams& params) n
     }
     // Streams at or above the 6K scale are full size and keep the width as
     // given.  The small tolerance takes in the 3000 / 3776 prior, which sits
-    // a rounding below the verified constant and must not move by a hair.
+    // a rounding below the verified constant and must not move by a hair.  An
+    // Osmo 360 II's 6K stream (3000 / 3840) falls just under it and gets
+    // 23.6 px for 24: the same angle, which is what this is about.
     const double ratio = scale / StreamScaling::kVerifiedCropScale6K;
     if (ratio >= 1.0 - 1e-4) {
         return fullSizePx;
