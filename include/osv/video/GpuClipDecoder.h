@@ -81,9 +81,9 @@ struct GpuDecoderOptions {
 
     /// VRAM the frame cache may occupy, in bytes.  0 = automatic:
     /// min(1.5 GiB, 20 % of the device's free VRAM measured after the NVDEC
-    /// decoders were created), with a lower cap than 1.5 GiB on a card with
-    /// less than 11 GiB in all (GpuClipDecoder::automaticCapBytes).  The
-    /// cache holds floor(budget / slotBytes)
+    /// decoders were created), with a lower cap than 1.5 GiB on a card
+    /// smaller than 11 GB (GpuClipDecoder::automaticCapBytes).  The cache
+    /// holds floor(budget / slotBytes)
     /// frame pairs (52.7 MiB each for the 3000 x 3000 streams; never more
     /// than the clip has frames) and never allocates past that; a budget
     /// smaller than one frame pair fails open() with InvalidArgument - or with
@@ -237,8 +237,10 @@ public:
     /// The automatic budget's absolute cap (1.5 GiB).
     static constexpr std::size_t kDefaultBudgetCapBytes = std::size_t{1536} << 20;
 
-    /// A card with this much memory in all (11 GiB) gets the absolute cap.
-    static constexpr std::size_t kFullCapDeviceBytes = std::size_t{11} << 30;
+    /// A card with this much memory in all gets the absolute cap.  10.5 GiB:
+    /// cards sold with 11 GB report a little less than 11 GiB to the driver's
+    /// callers, and 10 GB cards never more than 10.
+    static constexpr std::size_t kFullCapDeviceBytes = std::size_t{10752} << 20;
 
     /// Cache slots that decode-ahead at its default window needs: eight frames
     /// ahead plus the two the host holds while playing (open()'s rule).

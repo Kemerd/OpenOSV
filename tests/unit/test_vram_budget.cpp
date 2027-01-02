@@ -25,8 +25,10 @@ constexpr std::size_t kSlot6k = std::size_t{6144} * 9000;
 }  // namespace
 
 TEST_CASE("a card with room keeps its frame cache to the byte", "[video][budget]") {
-    // 12 GB cards report a little less than 12 GiB; they are not small ones.
-    for (const std::size_t total : {std::size_t{0}, 11 * kGiB, 12282 * kMiB, 16 * kGiB, 24 * kGiB, 32 * kGiB}) {
+    // Cards report a little less than what is printed on the box: 11 GB ones
+    // 11019 or 11178 MiB, 12 GB ones 12282.  They are not small ones.
+    for (const std::size_t total : {std::size_t{0}, 11019 * kMiB, 11178 * kMiB, 11 * kGiB, 12282 * kMiB, 16 * kGiB,
+                                    24 * kGiB, 32 * kGiB}) {
         for (const std::size_t slot : {kSlot6k, kSlot8k}) {
             INFO("total " << (total >> 20) << " MiB, slot " << slot);
             CHECK(GpuClipDecoder::automaticCapBytes(total, slot) == GpuClipDecoder::kDefaultBudgetCapBytes);
@@ -52,7 +54,8 @@ TEST_CASE("a small card's frame cache is an eighth of the card", "[video][budget
 }
 
 TEST_CASE("a small card keeps the slots decode-ahead needs", "[video][budget]") {
-    for (const std::size_t total : {1 * kGiB, 2 * kGiB, 4 * kGiB, 6 * kGiB, 8 * kGiB, 10 * kGiB, 11 * kGiB - 1}) {
+    for (const std::size_t total : {1 * kGiB, 2 * kGiB, 4 * kGiB, 6 * kGiB, 8 * kGiB, 10 * kGiB,
+                                    GpuClipDecoder::kFullCapDeviceBytes - 1}) {
         for (const std::size_t slot : {kSlot6k, kSlot8k}) {
             INFO("total " << (total >> 20) << " MiB, slot " << slot);
             const std::size_t cap = GpuClipDecoder::automaticCapBytes(total, slot);
