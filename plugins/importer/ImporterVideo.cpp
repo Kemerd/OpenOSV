@@ -1352,6 +1352,8 @@ csSDK_int32 handleGetSourceVideo(imStdParms* stdParms, imSourceVideoRec* rec) {
     // created below - always before the render, so a frame that then fails
     // still has its request line above the error.
     instance->noteVideoRequest();
+    // Asked for, so not idle - also when the host's own cache answers below.
+    instance->markUsed();
     const std::uint64_t requestNumber = instance->videoRequestCount();
     const bool logThisRequest = requestNumber <= 5;
     const auto logRequest = [&](csSDK_int32 rowBytes, const char* source) noexcept {
@@ -1503,6 +1505,12 @@ csSDK_int32 handleGetSourceVideo(imStdParms* stdParms, imSourceVideoRec* rec) {
         // A decode failure for one frame is not a bad file; the host shows a
         // missing frame and carries on.
         return rendered.error().code == ErrorCode::InvalidArgument ? imFrameNotFound : imDecompressionError;
+    }
+    if (instance->lastFramePath() == ImporterInstance::FramePath::Gpu) {
+        // The clip holds GPU decoders now: see that somebody notices when it
+        // idles on a full card.  (Takes a leaf lock only, so the instance's
+        // may stay held.)
+        engineWatchIdleClips();
     }
 
     // ---- self-check of the delivered rows -----------------------------------

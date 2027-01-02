@@ -1400,11 +1400,54 @@ bool ImporterInstance::releaseDecodersLocked() noexcept {
     // sake, which stays open here).
     m_deviceHostPair = video::FramePair{};
     m_deviceHostPairIndex = kNoHostPair;
-    const bool held = !m_gpuDecoders.empty();
-    // Destroyed, not parked: the caller wants the memory now.
-    m_gpuDecoders.clear();
+    // Destroyed, not parked: the caller wants the memory now.  A decoder whose
+    // context the host has torn down stays where it is until the clip goes:
+    // its memory went with the context, and closing it means calling into one
+    // that no longer exists.
+    bool released = false;
+    for (auto it = m_gpuDecoders.begin(); it != m_gpuDecoders.end();) {
+        if (it->second && !it->second->contextAlive()) {
+            ++it;
+            continue;
+        }
+        released = released || it->second != nullptr;
+        it = m_gpuDecoders.erase(it);
+    }
     m_reader.reset();
-    return held;
+    return released;
+}
+
+bool ImporterInstance::holdsGpuDecodersLocked() const noexcept {
+    for (const auto& entry : m_gpuDecoders) {
+        if (entry.second && entry.second->contextAlive()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::size_t> ImporterInstance::decoderDeviceFreeLocked() const noexcept {
+    std::optional<std::size_t> least;
+    for (const auto& entry : m_gpuDecoders) {
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        // Asked in the decoder's own context, so it is its card that answers.
+        if (entry.second && entry.second->deviceMemory(freeBytes, totalBytes).ok() &&
+            (!least || freeBytes < *least)) {
+            least = freeBytes;
+        }
+    }
+    return least;
+}
+
+std::size_t ImporterInstance::trimGpuDecodersLocked(std::uint32_t keepFrames) noexcept {
+    std::size_t freed = 0;
+    for (const auto& entry : m_gpuDecoders) {
+        if (entry.second && entry.second->contextAlive()) {
+            freed += entry.second->trimForIdle(keepFrames);
+        }
+    }
+    return freed;
 }
 
 Result<std::unique_ptr<video::GpuClipDecoder>> ImporterInstance::takeOrOpenGpuDecoder(
@@ -2021,7 +2064,7 @@ OsvColorParams ImporterInstance::colorParams() const {
 void ImporterInstance::publishSettingsLocked(bool fromHost) noexcept {
     // The engine's own instance only ever APPLIES published settings;
     // publishing them back would be an echo.
-    if (m_engineOwned) {
+    if (engineOwned()) {
         return;
     }
     // The token is taken at the first publication, which for a Premiere

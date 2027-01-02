@@ -75,6 +75,11 @@ tests `tests/unit/test_gpu_decoder.cpp`.
   surface pool is never pinned by the cache. Layout per lens: P010, luma plane
   plus interleaved CbCr, one pitch - exactly what `DeviceFrameRef` and
   `fillDevicePlane()` describe.
+* Idle clips give their VRAM back (`video/VramSweep.h`, `Engine.cpp`): the
+  engine keeps its instance of a file for the session, but closes its decoders
+  after a minute without a request, or after two seconds while the card has
+  less than 2 GiB free - longest idle first, cached frames before decoders,
+  only until there is room. The clip being rendered is never chosen.
 * Cache policy: keyed by frame index; capacity from a VRAM budget (default:
   min(1.5 GB, 20 % of free VRAM), overridable; a card with less than 11 GB in
   all gets an eighth of itself instead of the 1.5 GB, and at least the ten

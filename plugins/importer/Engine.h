@@ -16,7 +16,8 @@
 // ImporterInstance per file (metadata parse, rig, analysis caches, NVDEC
 // decoder) and keeps it for the session; the only thing it takes from
 // Premiere's instances is the Source Settings the user chose for the clip,
-// which they publish here whenever they change.
+// which they publish here whenever they change.  Its GPU decoders it does NOT
+// keep: an idle clip gives them back (the section on VRAM below).
 #pragma once
 
 #include "PrefsBlob.h"
@@ -99,10 +100,37 @@ void engineNoteSourceSettingsInstance(ImporterInstance* instance) noexcept;
 
 // ---- [/WP-SETTINGS] ---------------------------------------------------------
 
-/// Drop every engine clip and its GPU decoder.  Called from imShutdown, while
-/// the CUDA driver and Premiere's context are still alive - never from
-/// DllMain.  Safe to call when the engine was never used.
+/// Stop the idle sweep, then drop every engine clip and its GPU decoder.
+/// Called from imShutdown, while the CUDA driver and Premiere's context are
+/// still alive - never from DllMain.  Safe to call when the engine was never
+/// used.
 void engineShutdown() noexcept;
+
+// ---- idle clips give their VRAM back ----------------------------------------
+//
+// A clip the direct path rendered holds two NVDEC decoders and a cache of
+// decoded frames, 1 to 2.8 GB, and nothing tells the engine that the clip has
+// left the screen.  So it looks (video/VramSweep.h has the rules): a clip idle
+// for a minute closes its decoders; with less than 2 GiB free on its card, one
+// idle for two seconds drops its cached frames and, if that is not enough,
+// closes them too.  The next frame of such a clip opens them again (~100 ms).
+// It looks at every OsvEngine_AcquireFrame, when Premiere puts a clip down, and
+// once a second from a thread of its own while any clip holds a decoder.
+
+/// @brief Premiere has put a clip down (imQuietFile, imCloseFile).
+///
+/// The engine's own instance of the file closes its decoders with it, unless
+/// the direct path served the file within kDirectActiveWindow: then the effect
+/// is still rendering it and the quiet was only the importer's.  Call it after
+/// the Premiere instance has released its own, with no lock held.
+/// @param path  The clip's file.
+void engineClipPutDown(const std::filesystem::path& path) noexcept;
+
+/// @brief See to it that the once-a-second sweep runs.
+///
+/// Call it when a clip has come to hold a GPU decoder.  Cheap while the sweep
+/// runs (one mutex); the thread ends by itself once no clip holds any.
+void engineWatchIdleClips() noexcept;
 
 // ---- [WP-IMPORTER] "the direct path is active for this file" ---------------
 //

@@ -32,6 +32,12 @@ TEST_CASE("without a direct path the engine hooks answer truthfully", "[macos][p
     CHECK_FALSE(engineDirectPathActive(clip, std::chrono::hours(24)));
     CHECK(engineDirectFrameCount(clip) == 0u);
 
+    // No decoders, so nothing idles on a card: putting a clip down and asking
+    // for the idle sweep are both no-ops.
+    engineClipPutDown(clip);
+    engineClipPutDown({});
+    engineWatchIdleClips();
+
     // Shutting down an engine that holds nothing is harmless, twice.
     engineShutdown();
     engineShutdown();

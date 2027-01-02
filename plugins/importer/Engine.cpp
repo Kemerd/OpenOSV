@@ -46,6 +46,8 @@
 #include "PluginLog.h"
 
 #include "osv/render/SeamTools.h"
+#include "osv/video/GpuDecoderPool.h"
+#include "osv/video/VramSweep.h"
 #if defined(OSV_HAVE_CUDA)
 #include "osv/render/CudaRenderer.h"
 #endif
@@ -54,14 +56,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -444,6 +451,9 @@ struct Registry {
         std::lock_guard<std::mutex> lock(r.mutex);
         const auto it = r.clips.find(key);
         if (it != r.clips.end() && it->second) {
+            // Stamped here, before the caller waits for the clip's lock: a
+            // sweep that has just picked the clip sees it is wanted again.
+            it->second->markUsed();
             return it->second;
         }
     }
@@ -458,6 +468,7 @@ struct Registry {
         error = "cannot open '" + path.filename().string() + "': " + opened.error().message;
         return nullptr;
     }
+    clip->markUsed();
     std::lock_guard<std::mutex> lock(r.mutex);
     auto [it, inserted] = r.clips.emplace(key, clip);
     if (inserted) {
@@ -753,6 +764,10 @@ namespace {
 ///   dispatchMutex -> ImporterInstance::m_mutex -> Registry::mutex
 /// is strictly acyclic and no instance can finish ~ImporterInstance() while a
 /// synchronous Source Settings publication is dispatching to it.
+///
+/// The idle sweep's thread (trimIdleImporterClips() below) is the one other
+/// place that walks the instances.  It takes the same locks in the same order,
+/// and only ever with try_lock, so it can neither close a cycle nor wait.
 struct LiveInstanceTable {
     std::recursive_mutex dispatchMutex;
     std::mutex tableMutex;
@@ -943,7 +958,377 @@ void engineNoteSourceSettingsInstance(ImporterInstance* instance) noexcept {
     return OSV_ENGINE_OK;
 }
 
+// ===========================================================================
+//  Idle clips give their VRAM back (see Engine.h)
+// ===========================================================================
+//
+// Which clips, and in what order, is video::planVramSweep()'s decision.  This
+// is the part with the locks in it.
+//
+// LOCK ORDER.  The order of the whole file is
+//   dispatchMutex -> ImporterInstance::m_mutex -> Registry::mutex
+// (LiveInstanceTable above), and a sweep keeps to it by holding next to nothing:
+//   * it is entered with none of the three held;
+//   * Registry::mutex is held only while the list of clips is copied, and is
+//     let go of before any clip is touched;
+//   * a clip's m_mutex is only ever try_locked, one clip at a time.  A clip
+//     that is busy is not idle, and no render waits behind a sweep of others;
+//   * the instances Premiere opened are plain pointers, which only
+//     dispatchMutex keeps alive.  The timer alone walks those, and try_locks
+//     that one as well;
+//   * the timer's own mutex is a leaf: nothing is called with it held.
+// The references a sweep takes are dropped with no lock held, because the last
+// one runs ~ImporterInstance(), which takes dispatchMutex.
+
+namespace {
+
+using SweepClock = std::chrono::steady_clock;
+
+/// How often the timer looks while a clip holds a decoder (the decoder pool's
+/// reaper keeps the same pace).
+constexpr std::chrono::milliseconds kSweepPoll{1000};
+
+/// How long engineShutdown() waits for the timer's thread to be gone.  It only
+/// has to finish the step it is on.
+constexpr DWORD kSweepStopWaitMs = 2000;
+
+/// @brief When a sweep acts: the decoder pool's own numbers, because a decoder
+/// parked there and one an idle clip still holds are the same thing to the card.
+[[nodiscard]] video::VramSweepRules sweepRules() noexcept {
+    const video::GpuDecoderPool::Limits limits = video::GpuDecoderPool::instance().limits();
+    video::VramSweepRules rules;
+    rules.idleRelease = limits.idleTtl;
+    rules.floorBytes = static_cast<std::size_t>(limits.minFreeVramMiB) << 20;
+    return rules;
+}
+
+/// @brief How long ago `clip` was last asked for a frame.  (A clip stamped by
+/// another thread after `now` was read has not been idle at all.)
+[[nodiscard]] std::chrono::milliseconds idleFor(const ImporterInstance& clip, SweepClock::time_point now) noexcept {
+    const SweepClock::time_point last = clip.lastUse();
+    return last >= now ? std::chrono::milliseconds{0} : std::chrono::duration_cast<std::chrono::milliseconds>(now - last);
+}
+
+/// @brief What the plan needs to know about one clip.
+///
+/// A clip that is too fresh to be asked, or busy, is reported as holding
+/// nothing, so it cannot be chosen.
+[[nodiscard]] video::VramClip sweepView(ImporterInstance& clip, bool current, SweepClock::time_point now,
+                                        const video::VramSweepRules& rules) {
+    video::VramClip view;
+    view.current = current;
+    view.idle = idleFor(clip, now);
+    if (current || view.idle < std::min(rules.idleUnderPressure, rules.idleRelease)) {
+        return view;  // settled without a lock or a driver call
+    }
+    const std::unique_lock<std::mutex> lock(clip.lock(), std::try_to_lock);
+    if (lock.owns_lock() && clip.holdsGpuDecodersLocked()) {
+        view.holdsDecoder = true;
+        view.freeBytes = clip.decoderDeviceFreeLocked();
+    }
+    return view;
+}
+
+/// @brief Carry out one step of a plan, if it is still called for.
+///
+/// Everything the plan was made from is looked at again under the clip's lock:
+/// it may have been asked for a frame meanwhile, and the steps before this one
+/// may have made enough room.
+void takeSweepStep(ImporterInstance& clip, const video::VramStep& step, const video::VramSweepRules& rules) {
+    const std::unique_lock<std::mutex> lock(clip.lock(), std::try_to_lock);
+    if (!lock.owns_lock() ||
+        idleFor(clip, SweepClock::now()) < (step.forRoom ? rules.idleUnderPressure : rules.idleRelease)) {
+        return;
+    }
+    if (step.forRoom) {
+        const std::optional<std::size_t> freeBytes = clip.decoderDeviceFreeLocked();
+        if (!freeBytes || *freeBytes >= rules.floorBytes) {
+            return;
+        }
+    }
+    const char* why = step.forRoom ? "the card is short of memory" : "nobody has asked for it in a while";
+    if (step.action == video::VramAction::Trim) {
+        const std::size_t freed =
+            clip.trimGpuDecodersLocked(video::GpuDecoderPool::instance().limits().cachedFramesKept);
+        if (freed > 0) {
+            PluginLog::info("video: idle '{}' gave {} MiB of cached frames back ({})", nameOf(clip.path()),
+                            freed >> 20, why);
+        }
+    } else if (clip.releaseDecodersLocked()) {
+        PluginLog::info("direct: idle '{}' closed its GPU decoder ({}); the next frame opens it again",
+                        nameOf(clip.path()), why);
+    }
+}
+
+/// @brief One sweep over the engine's own clips.
+/// @param asking  Registry key of the clip a frame is being made of; it is
+///                never chosen.  Empty when there is none.
+/// @return True while a clip still holds a decoder (or was too busy to say).
+bool sweepEngineClips(const std::wstring& asking) noexcept {
+    try {
+        // Declared before every lock, so the references are dropped after them.
+        std::vector<std::shared_ptr<ImporterInstance>> clips;
+        std::vector<video::VramClip> views;
+        const video::VramSweepRules rules = sweepRules();
+        const SweepClock::time_point now = SweepClock::now();
+        std::size_t current = static_cast<std::size_t>(-1);
+        {
+            Registry& r = registry();
+            std::lock_guard<std::mutex> lock(r.mutex);
+            clips.reserve(r.clips.size());
+            for (const auto& entry : r.clips) {
+                if (!entry.second) {
+                    continue;
+                }
+                if (!asking.empty() && entry.first == asking) {
+                    current = clips.size();
+                }
+                clips.push_back(entry.second);
+            }
+        }
+        views.reserve(clips.size());
+        for (std::size_t i = 0; i < clips.size(); ++i) {
+            views.push_back(sweepView(*clips[i], i == current, now, rules));
+        }
+        for (const video::VramStep& step : video::planVramSweep(views, rules)) {
+            if (step.clip < clips.size()) {
+                takeSweepStep(*clips[step.clip], step, rules);
+            }
+        }
+        // ---- is there anything left to come back for? ------------------------
+        for (const std::shared_ptr<ImporterInstance>& clip : clips) {
+            const std::unique_lock<std::mutex> lock(clip->lock(), std::try_to_lock);
+            if (!lock.owns_lock() || clip->holdsGpuDecodersLocked()) {
+                return true;
+            }
+        }
+        return false;
+    } catch (...) {
+        // Out of memory for the lists: no sweep this time.
+        return true;
+    }
+}
+
+/// @brief Trim - never close - idle clips Premiere itself opened, on a short card.
+///
+/// Their decoders are the host's to close (imQuietFile, imCloseFile); the
+/// frames cached beside them are not worth a full card.  The timer's only: a
+/// render thread must not hold dispatchMutex.
+/// @return True while one of them holds a decoder (or could not be asked).
+bool trimIdleImporterClips() noexcept {
+    try {
+        LiveInstanceTable& table = liveInstanceTable();
+        // Somebody is publishing settings or closing a clip: next time.
+        const std::unique_lock<std::recursive_mutex> dispatchLock(table.dispatchMutex, std::try_to_lock);
+        if (!dispatchLock.owns_lock()) {
+            return true;
+        }
+        std::vector<ImporterInstance*> clips;
+        {
+            std::lock_guard<std::mutex> tableLock(table.tableMutex);
+            for (ImporterInstance* instance : table.instances) {
+                if (instance && !instance->engineOwned()) {
+                    clips.push_back(instance);
+                }
+            }
+        }
+        video::VramSweepRules rules = sweepRules();
+        rules.trimOnly = true;
+        const SweepClock::time_point now = SweepClock::now();
+        std::vector<video::VramClip> views;
+        views.reserve(clips.size());
+        for (ImporterInstance* instance : clips) {
+            views.push_back(sweepView(*instance, false, now, rules));
+        }
+        for (const video::VramStep& step : video::planVramSweep(views, rules)) {
+            if (step.clip < clips.size()) {
+                takeSweepStep(*clips[step.clip], step, rules);
+            }
+        }
+        for (ImporterInstance* instance : clips) {
+            const std::unique_lock<std::mutex> lock(instance->lock(), std::try_to_lock);
+            if (!lock.owns_lock() || instance->holdsGpuDecodersLocked()) {
+                return true;
+            }
+        }
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+/// The once-a-second sweep: a thread that runs while a clip holds a decoder.
+/// Created on first use and never destroyed, like the registry.
+struct SweepTimer {
+    std::mutex mutex;
+    std::condition_variable cv;
+    /// Bumped by every stop; a thread started under an older number ends.
+    std::uint64_t generation = 0;
+    bool running = false;
+    /// A clip has come to hold a decoder since the last look.  Without it, a
+    /// thread that has just found nothing would end right after a frame
+    /// relied on it.
+    bool wanted = false;
+    /// The latest thread, kept so a stop can wait for it to be gone.
+    HANDLE thread = nullptr;
+};
+
+[[nodiscard]] SweepTimer& sweepTimer() {
+    static SweepTimer* timer = new SweepTimer();
+    return *timer;
+}
+
+/// @brief The timer's loop; returns when told to stop or nothing is held.
+void sweepLoop(std::uint64_t generation) noexcept {
+    try {
+        SweepTimer& t = sweepTimer();
+        std::unique_lock<std::mutex> lock(t.mutex);
+        for (;;) {
+            if (t.cv.wait_for(lock, kSweepPoll, [&] { return t.generation != generation; })) {
+                return;
+            }
+            t.wanted = false;
+            lock.unlock();
+            const bool engineHolds = sweepEngineClips({});
+            const bool importerHolds = trimIdleImporterClips();
+            lock.lock();
+            if (t.generation != generation) {
+                return;
+            }
+            if (!engineHolds && !importerHolds && !t.wanted) {
+                t.running = false;
+                return;
+            }
+        }
+    } catch (...) {
+        // A mutex failure.  Say that nobody is looking any more, so the next
+        // acquire starts a new thread.
+        try {
+            SweepTimer& t = sweepTimer();
+            std::lock_guard<std::mutex> lock(t.mutex);
+            if (t.generation == generation) {
+                t.running = false;
+            }
+        } catch (...) {
+        }
+    }
+}
+
+/// What the timer's thread is started with.
+struct SweepStart {
+    std::uint64_t generation = 0;
+    HMODULE module = nullptr;  ///< Reference on this module, released on exit.
+};
+
+/// Thread entry.  The module reference taken at the start keeps this code
+/// mapped; FreeLibraryAndExitThread drops it and ends the thread in one call.
+DWORD WINAPI sweepEntry(LPVOID param) {
+    SweepStart start;
+    if (param) {
+        start = *static_cast<SweepStart*>(param);
+        delete static_cast<SweepStart*>(param);
+        sweepLoop(start.generation);
+    }
+    if (start.module) {
+        ::FreeLibraryAndExitThread(start.module, 0);
+    }
+    return 0;
+}
+
+/// @brief Stop the timer and wait, bounded, for its thread to be gone.
+void stopSweepTimer() noexcept {
+    HANDLE thread = nullptr;
+    try {
+        SweepTimer& t = sweepTimer();
+        {
+            std::lock_guard<std::mutex> lock(t.mutex);
+            ++t.generation;
+            t.running = false;
+            t.wanted = false;
+            // Ours now, also when the thread has ended by itself: it may
+            // still be on its way out of this module.
+            std::swap(thread, t.thread);
+        }
+        t.cv.notify_all();
+    } catch (...) {
+    }
+    if (thread) {
+        if (::WaitForSingleObject(thread, kSweepStopWaitMs) != WAIT_OBJECT_0) {
+            PluginLog::warn("direct: the idle sweep is still busy after {} ms", kSweepStopWaitMs);
+        }
+        ::CloseHandle(thread);
+    }
+}
+
+}  // namespace
+
+void engineWatchIdleClips() noexcept {
+    try {
+        SweepTimer& t = sweepTimer();
+        std::lock_guard<std::mutex> lock(t.mutex);
+        t.wanted = true;
+        if (t.running) {
+            return;
+        }
+        // The module must stay mapped for as long as the thread runs in it.
+        HMODULE module = nullptr;
+        if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                  reinterpret_cast<LPCWSTR>(reinterpret_cast<const void*>(&sweepEntry)), &module) ||
+            !module) {
+            return;
+        }
+        auto* start = new (std::nothrow) SweepStart{t.generation, module};
+        HANDLE thread = start ? ::CreateThread(nullptr, 0, &sweepEntry, start, 0, nullptr) : nullptr;
+        if (!thread) {
+            delete start;
+            ::FreeLibrary(module);
+            PluginLog::oncef("direct/no-sweep", PluginLog::Level::Warn,
+                             "direct: the idle sweep cannot start; idle clips give their VRAM back only when another "
+                             "clip is rendered");
+            return;
+        }
+        // The thread before this one cleared `running` as its last act.
+        if (t.thread) {
+            ::CloseHandle(t.thread);
+        }
+        t.thread = thread;
+        t.running = true;
+    } catch (...) {
+        // Only a mutex can throw; the other sweeps go on.
+    }
+}
+
+void engineClipPutDown(const std::filesystem::path& path) noexcept {
+    try {
+        const std::wstring key = keyFor(path);
+        std::shared_ptr<ImporterInstance> twin;
+        {
+            Registry& r = registry();
+            std::lock_guard<std::mutex> lock(r.mutex);
+            const auto it = r.clips.find(key);
+            if (it != r.clips.end()) {
+                twin = it->second;
+            }
+        }
+        // Premiere also quiets a clip the effect is busy with - its importer
+        // instance has nothing to do then.  That one keeps its decoders.
+        if (twin && !engineDirectPathActive(path) && idleFor(*twin, SweepClock::now()) >= kDirectActiveWindow) {
+            const std::unique_lock<std::mutex> lock(twin->lock(), std::try_to_lock);
+            if (lock.owns_lock() && idleFor(*twin, SweepClock::now()) >= kDirectActiveWindow &&
+                twin->releaseDecodersLocked()) {
+                PluginLog::info("direct: '{}' was put down; its GPU decoder is closed", nameOf(path));
+            }
+        }
+        twin.reset();
+    } catch (...) {
+    }
+    // Whatever that clip left behind, the others are looked at too.
+    (void)sweepEngineClips({});
+}
+
 void engineShutdown() noexcept {
+    // The timer first: it must not be inside a decoder while they are closed.
+    stopSweepTimer();
     try {
         Registry& r = registry();
         std::unordered_map<std::wstring, std::shared_ptr<ImporterInstance>> clips;
@@ -1117,6 +1502,14 @@ extern "C" __declspec(dllexport) std::int32_t OsvEngine_AcquireFrame(const OsvEn
             return OSV_ENGINE_ERR_GPU;
         }
 
+        // ---- room on the card -----------------------------------------------------
+        // Before the clip's lock, and before its decoder may have to be opened:
+        // clips nobody is looking at give their VRAM back first.  Decoders
+        // parked by Premiere's own instances are nobody's at all.
+        video::GpuDecoderPool::instance().trim();
+        (void)sweepEngineClips(key);
+        engineWatchIdleClips();
+
         auto lease = std::make_unique<EngineLease>();
         lease->clip = clip;
         lease->context = context;
@@ -1238,6 +1631,7 @@ extern "C" __declspec(dllexport) std::int32_t OsvEngine_AcquireFrame(const OsvEn
         // rendered directly (diagnostics only - see Engine.h for why the
         // importer's own frame must not change because of it).
         engineNoteDirectFrame(path);
+        clip->markUsed();  // idle from here on, not from when a long render began
 
         PluginLog::oncef("direct/first-frame", PluginLog::Level::Info,
                          "direct: first frame served - '{}' frame {} (media {} ticks), transfer {}, seam {}, warp {}, "

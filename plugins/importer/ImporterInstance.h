@@ -695,8 +695,8 @@ public:
 
     /// Mark this instance as the engine's own (not one Premiere opened), so
     /// its prefs changes are not published back to the engine registry.
-    void setEngineOwned(bool owned) noexcept { m_engineOwned = owned; }
-    [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned; }
+    void setEngineOwned(bool owned) noexcept { m_engineOwned.store(owned, std::memory_order_relaxed); }
+    [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned.load(std::memory_order_relaxed); }
 
     // ---- sharing the card between a host's many clips ----------------------
     // Premiere quiets the clips it is not reading; an OpenFX host never says
@@ -723,9 +723,21 @@ public:
     }
 
     /// Give back the video decoders and their frame caches; the next frame
-    /// reopens them.  The file, the analyses and the settings stay.  True when
+    /// reopens them.  The file, the analyses and the settings stay.  A GPU
+    /// decoder whose CUDA context is gone already is left alone.  True when
     /// there was a GPU decoder to release.  Caller holds lock().
     bool releaseDecodersLocked() noexcept;
+
+    // What a sweep over idle clips asks (Engine.cpp).  Caller holds lock().
+    /// True while the clip holds a GPU decoder in a context that still lives.
+    [[nodiscard]] bool holdsGpuDecodersLocked() const noexcept;
+    /// Free memory of the card those decoders are on, in bytes (the fullest
+    /// one, should they be on several); empty when there is none or the
+    /// driver does not say.
+    [[nodiscard]] std::optional<std::size_t> decoderDeviceFreeLocked() const noexcept;
+    /// Drop the decoders' cached frames but `keepFrames` each
+    /// (GpuClipDecoder::trimForIdle); they stay open.  Returns the bytes freed.
+    std::size_t trimGpuDecodersLocked(std::uint32_t keepFrames) noexcept;
 
     /// Record or query the opaque host prefs buffer address (`info->prefs` in
     /// `imGetInfo8`) associated with this clip instance.  Stored as an integer
@@ -1198,7 +1210,9 @@ private:
     /// another, which is why this is keyed rather than shared.
     std::map<void*, std::unique_ptr<video::GpuClipDecoder>> m_gpuDecoders;
     /// True for the engine registry's own instance (see setEngineOwned).
-    bool m_engineOwned = false;
+    /// Atomic because the engine's sweep reads it from its own thread, possibly
+    /// while the instance is still being set up.
+    std::atomic<bool> m_engineOwned{false};
     /// Opaque address token of the host's settings block (`info->prefs`) for
     /// this clip, used only for pointer-identity matching in
     /// `OsvEngine_PublishSourceSettings`.

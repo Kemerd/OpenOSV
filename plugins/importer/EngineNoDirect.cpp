@@ -19,7 +19,7 @@
 //     callers' bookkeeping behaves exactly as on Windows;
 //   * a publication has no reader - nothing renders from published settings
 //     - so it is logged once and dropped;
-//   * there is nothing to shut down;
+//   * there is nothing to shut down, and no idle decoder to look for;
 //   * no direct frame is ever served, so the direct path is never active for
 //     any file and its frame count is always 0, which keeps the importer's
 //     own equirect at full quality (it is the only picture the effect has).
@@ -91,6 +91,15 @@ void engineNoteSourceSettingsInstance(ImporterInstance* instance) noexcept {
 
 void engineShutdown() noexcept {
     // No engine clips, no decoders, no device memory: nothing to release.
+}
+
+void engineClipPutDown(const std::filesystem::path& path) noexcept {
+    // No instance of the engine's own to put down with it.
+    (void)path;
+}
+
+void engineWatchIdleClips() noexcept {
+    // No GPU decoders in this build, so nothing can sit idle on the card.
 }
 
 void engineNoteDirectFrame(const std::filesystem::path& path) noexcept {

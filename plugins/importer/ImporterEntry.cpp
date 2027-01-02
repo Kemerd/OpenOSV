@@ -411,6 +411,9 @@ csSDK_int32 doQuietFile(imStdParms* stdParms, imFileRef* fileRef, void* privateD
         // Decoders, renderer lease, audio decoder and the OS handle go; the
         // parsed metadata stays so the next unquiet is nearly free.
         instance->releaseHeavy();
+        // The direct path keeps an instance of its own of the same file, and
+        // nobody else tells that one the clip has been put down.
+        engineClipPutDown(instance->path());
     }
     // The handle is closed, so the host's copy must be invalidated too.
     if (fileRef) {
@@ -424,7 +427,10 @@ csSDK_int32 doCloseFile(imStdParms* stdParms, imFileRef* fileRef, void* privateD
     ImporterInstance* instance = instanceFromHandle(privateData, memFuncs);
     if (instance) {
         PluginLog::debug("imCloseFile: '{}'", instance->path().filename().string());
+        const std::filesystem::path path = instance->path();  // outlives the instance
         delete instance;
+        // As on quiet: the engine's own instance of the file gives its VRAM back.
+        engineClipPutDown(path);
         // Clear the pointer in the handle so a second imCloseFile (which the
         // host does send in some teardown paths) is a no-op instead of a
         // double free.
@@ -447,8 +453,10 @@ csSDK_int32 doShutdown() {
     PluginLog::info("imShutdown: releasing the renderer pool and the host suites");
     // The direct-GPU engine first: its NVDEC decoders live in Premiere's CUDA
     // context and must be released while that context and the driver are
-    // still alive.  Then the renderers (and with them any CUDA / OpenCL
-    // context of our own), also here and never from DllMain.
+    // still alive.  (It stops its idle sweep before anything else, so no
+    // thread of ours is inside a decoder from here on.)  Then the renderers
+    // (and with them any CUDA / OpenCL context of our own), also here and
+    // never from DllMain.
     engineShutdown();
 
     // Readers parked by quiet / close (osv::video::ReaderPool) hold decoders,

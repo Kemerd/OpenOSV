@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The OpenOSV Contributors
+//
+// test_vram_sweep.cpp - which idle clips give their video memory back.
+
+#include "osv/video/VramSweep.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace osv::video;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::size_t kGiB = std::size_t{1} << 30;
+constexpr std::size_t kPlenty = 8 * kGiB;
+constexpr std::size_t kShort = 1 * kGiB;
+
+/// A clip that holds decoders on a card with `freeBytes` left.
+VramClip clip(std::chrono::milliseconds idle, std::optional<std::size_t> freeBytes) {
+    VramClip c;
+    c.idle = idle;
+    c.holdsDecoder = true;
+    c.freeBytes = freeBytes;
+    return c;
+}
+
+/// "T0 R1" for a plan: what is asked of which clip, in order.  A step taken
+/// whatever the card has left carries a '!'.
+std::string text(const std::vector<VramStep>& plan) {
+    std::string out;
+    for (const VramStep& s : plan) {
+        out += out.empty() ? "" : " ";
+        out += s.action == VramAction::Trim ? "T" : "R";
+        out += std::to_string(s.clip);
+        out += s.forRoom ? "" : "!";
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("with memory to spare only a clip idle for a minute is closed", "[video][idle]") {
+    const std::vector<VramClip> clips{clip(0ms, kPlenty), clip(59999ms, kPlenty), clip(60s, kPlenty),
+                                      clip(5min, kPlenty)};
+    // The longest idle first.
+    CHECK(text(planVramSweep(clips)) == "R3! R2!");
+}
+
+TEST_CASE("the clip being rendered is never chosen", "[video][idle]") {
+    // However old its stamp is and however short the card: a render that took
+    // minutes to get going must not lose its decoder on the way in.
+    for (const std::size_t freeBytes : {kPlenty, kShort, std::size_t{0}}) {
+        for (const auto idle : {0ms, 2000ms, 60000ms, 86400000ms}) {
+            VramClip current = clip(idle, freeBytes);
+            current.current = true;
+            CHECK(planVramSweep(std::vector<VramClip>{current}).empty());
+            const auto plan = planVramSweep(std::vector<VramClip>{clip(3s, kShort), current, clip(90s, kPlenty)});
+            CHECK(text(plan) == "R2! T0 R0");
+        }
+    }
+}
+
+TEST_CASE("on a short card clips idle for two seconds make room, caches before decoders", "[video][idle]") {
+    const std::vector<VramClip> clips{clip(1999ms, kShort), clip(2s, kShort), clip(10s, kShort), clip(4s, kShort)};
+    CHECK(text(planVramSweep(clips)) == "T2 T3 T1 R2 R3 R1");
+}
+
+TEST_CASE("a clip idle for a minute goes first and is not trimmed on the way", "[video][idle]") {
+    const std::vector<VramClip> clips{clip(5s, kShort), clip(61s, kShort)};
+    CHECK(text(planVramSweep(clips)) == "R1! T0 R0");
+}
+
+TEST_CASE("the floor is exact, and each clip answers for its own card", "[video][idle]") {
+    const VramSweepRules rules;
+    CHECK(vramShort(clip(3s, rules.floorBytes - 1), rules));
+    CHECK_FALSE(vramShort(clip(3s, rules.floorBytes), rules));
+    // Two cards, one full: only the clips on the full one are asked.
+    CHECK(text(planVramSweep(std::vector<VramClip>{clip(9s, kPlenty), clip(3s, kShort)})) == "T1 R1");
+    // A card nobody could measure is not a short one.
+    CHECK(planVramSweep(std::vector<VramClip>{clip(9s, std::nullopt)}).empty());
+}
+
+TEST_CASE("a clip without a decoder has nothing to give", "[video][idle]") {
+    VramClip empty;
+    empty.idle = 1h;
+    empty.freeBytes = 0;
+    CHECK(planVramSweep(std::vector<VramClip>{empty}).empty());
+    CHECK(planVramSweep(std::vector<VramClip>{}).empty());
+}
+
+TEST_CASE("clips the host looks after are only trimmed, and only on a short card", "[video][idle]") {
+    VramSweepRules rules;
+    rules.trimOnly = true;
+    const std::vector<VramClip> clips{clip(1s, kShort), clip(3s, kShort), clip(2min, kShort), clip(2min, kPlenty)};
+    CHECK(text(planVramSweep(clips, rules)) == "T2 T1");
+}
