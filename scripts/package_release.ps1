@@ -1525,6 +1525,23 @@ function Format-Wrapped {
 }
 
 # ---------------------------------------------------------------------------
+#  What every package's README.txt says about Smart App Control, right after
+#  the SmartScreen step.  The two look alike and are not: SmartScreen has a
+#  "Run anyway", Smart App Control has none, and telling those users to look
+#  for the button helps nobody.  Indented to sit inside the install step.
+# ---------------------------------------------------------------------------
+$script:SmartAppControlText = @'
+   Smart App Control is different. If Windows 11 says Smart App Control
+   blocked OpenOSV, there is no "Run anyway": it blocks unsigned apps it
+   doesn't know, and Microsoft offers no exception for a single app.
+   OpenOSV isn't signed yet, so it won't run with Smart App Control on.
+   You can turn it off in Windows Security > App & browser control >
+   Smart App Control settings. That lowers protection for the whole PC,
+   and on some PCs turning it back on means resetting Windows. If you'd
+   rather keep it on, that's a fair call: wait for a signed build.
+'@
+
+# ---------------------------------------------------------------------------
 #  README.txt: what it is, requirements, install, uninstall, the Shift
 #  launch, where the OpenOSV window is.  Notepad-friendly (ASCII, CRLF).
 # ---------------------------------------------------------------------------
@@ -1556,6 +1573,7 @@ INSTALL
    protected your PC: click "More info", then "Run anyway". Windows then
    asks for administrator rights, because the plug-ins go under
    Program Files.
+@SMARTAPPCONTROL@
 3. Start Premiere Pro while HOLDING SHIFT, until the splash screen
    appears. That forces the plug-in rescan that finds OpenOSV. Skip it
    and Premiere keeps its cached plug-in list and never sees the new files.
@@ -1638,7 +1656,8 @@ TROUBLE
     }
     $title = "OpenOSV $Version for Premiere Pro, Windows x64"
     $text = $text.Replace('@TITLE@', ($title + "`n" + ('=' * $title.Length))).Replace('@COMMIT@', $Commit).
-        Replace('@REQUIREMENTS@', $requirements).Replace('@CCX@', $CcxName).Replace('@OTHER@', $other)
+        Replace('@REQUIREMENTS@', $requirements).Replace('@CCX@', $CcxName).Replace('@OTHER@', $other).
+        Replace('@SMARTAPPCONTROL@', $script:SmartAppControlText)
     Write-AsciiFile -Path (Join-Path $Package 'README.txt') -Text $text -LineEnding CRLF
 }
 
@@ -1677,6 +1696,7 @@ INSTALL
    protected your PC: click "More info", then "Run anyway". Windows then
    asks for administrator rights, because OpenFX plug-ins go under
    Program Files.
+@SMARTAPPCONTROL@
 3. Start Resolve. It looks for plug-ins only when it starts.
 
 What goes where:
@@ -1762,7 +1782,8 @@ TROUBLE
     }
     $title = "OpenOSV $Version for DaVinci Resolve, Windows x64"
     $text = $text.Replace('@TITLE@', ($title + "`n" + ('=' * $title.Length))).Replace('@COMMIT@', $Commit).
-        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other)
+        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other).
+        Replace('@SMARTAPPCONTROL@', $script:SmartAppControlText)
     Write-AsciiFile -Path (Join-Path $Package 'README.txt') -Text $text -LineEnding CRLF
 }
 
@@ -1802,6 +1823,7 @@ INSTALL
    protected your PC: click "More info", then "Run anyway". Windows then
    asks for administrator rights once, because OpenFX plug-ins go under
    Program Files.
+@SMARTAPPCONTROL@
 3. Start VEGAS. Its first start after the install takes a little longer:
    it scans plug-ins again (Install.cmd clears VEGAS's plug-in cache so
    it does).
@@ -1898,7 +1920,8 @@ TROUBLE
     }
     $title = "OpenOSV $Version for VEGAS Pro, Windows x64"
     $text = $text.Replace('@TITLE@', ($title + "`n" + ('=' * $title.Length))).Replace('@COMMIT@', $Commit).
-        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other)
+        Replace('@REQUIREMENTS@', $requirements).Replace('@OTHER@', $other).
+        Replace('@SMARTAPPCONTROL@', $script:SmartAppControlText)
     Write-AsciiFile -Path (Join-Path $Package 'README.txt') -Text $text -LineEnding CRLF
 }
 
@@ -2940,7 +2963,7 @@ The full list is in `CHANGELOG.md`, in each zip and in the repository.
 @RESOLVEINSTALL@@VEGASINSTALL@
 ## Known limits
 
-* **Unsigned binaries.** SmartScreen warns on first run; Windows 11's Smart App Control, when it is on, may block unsigned plug-ins like these.
+* **Unsigned binaries.** SmartScreen warns on first run: **More info @ARROW@ Run anyway**. Windows 11's Smart App Control, when it is on, blocks unsigned apps it doesn't recognise, and has no such button: Microsoft offers no exception for a single app. Turning it off lowers protection for the whole PC, and on some PCs turning it back on means resetting Windows.
 * **CUDA covers Turing and newer** (GTX 16 / RTX 20 and later). On an older NVIDIA card, set **Render Device** to OpenCL in Source Settings; that setup is untested.
 * **No neural optical flow in the download.** Its runtime is 1.4 GB, so Auto uses the classical flow, which is the one the stitch is tuned on. Building from source with ONNX Runtime adds it back.
 * **Windows x64 downloads.** Premiere Pro, a DaVinci Resolve preview (OpenFX, first run in Resolve 21 on Windows) and VEGAS Pro, experimental (OpenFX plus an extension; tested live in VEGAS Pro 17). macOS (Apple Silicon) builds from source and on CI, but is untested in Premiere and Resolve: see `docs/BUILDING_MAC.md`. No Final Cut plug-in; `osvtool` renders for any other editor.

@@ -11,6 +11,13 @@ render is the frame Premiere shows.
 
 * **Windows:** `cli\osvgui.exe` in either release zip, beside `osvtool.exe`.
   Unzip the `cli` folder somewhere permanent and double-click `osvgui.exe`.
+  It isn't code-signed, so SmartScreen may step in: **More info > Run
+  anyway**. Windows 11's Smart App Control is stricter and has no such button.
+  It blocks unsigned apps it doesn't know, with no exception for a single app,
+  so the app won't start while it is on. You can turn it off in **Windows
+  Security > App & browser control > Smart App Control settings**, but that
+  lowers protection for the whole PC, and on some PCs turning it back on
+  means resetting Windows. If you'd rather keep it on, wait for a signed build.
 * **From source:** it builds with everything else when vcpkg provides the
   `imgui` (`glfw-binding`, `opengl3-binding`) and `glfw3` ports, which
   `vcpkg.json` asks for on Windows and macOS. `OSV_BUILD_GUI=OFF` leaves it

@@ -518,6 +518,15 @@ One download per editor, on the
 its own `Install.cmd`. The files aren't code-signed, so SmartScreen may step
 in: **More info → Run anyway**. Either installer asks for admin rights once.
 
+**Smart App Control is not SmartScreen.** If Windows 11 says Smart App
+Control blocked OpenOSV, there is no Run anyway: it blocks unsigned apps it
+doesn't know, and Microsoft offers no exception for a single app. OpenOSV isn't
+signed yet, so it won't run with Smart App Control on. The switch is in
+**Windows Security > App & browser control > Smart App Control settings**.
+Turning it off lowers protection for the whole PC, and on some PCs turning it
+back on means resetting Windows. Rather keep it on? Fair call. OpenOSV will have
+to wait for a signed build.
+
 **Premiere Pro:** `OpenOSV-x.y.z-premiere-windows-x64.zip`
 
 1. Unzip it, close Premiere and double-click **`Install.cmd`**.
@@ -672,7 +681,8 @@ against the footage.
 A small window in front of `osvtool`: drop clips or whole folders on it,
 pick the output, press **Start**. It renders the queue one clip at a time
 with the plug-ins' own engine. It's `cli\osvgui.exe` in either release zip,
-and it runs the `osvtool.exe` beside it (or the one on your `PATH`).
+and it runs the `osvtool.exe` beside it (or the one on your `PATH`). If Smart
+App Control blocks it, [Download](#download) says what your options are.
 
 1. **Queue clips.** Drag `.OSV` files or folders onto the window, or use
    **Add files** / **Add folder**. Folders are searched all the way down;

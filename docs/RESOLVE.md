@@ -1,12 +1,20 @@
 # DaVinci Resolve (OpenFX)
 
-**Status: a preview, with one run inside DaVinci Resolve so far:** Resolve
-21 (free) on Windows, where both effects load and OpenOSV Source stitches and
-frames a clip. OpenOSV 360 Reframe hasn't been tried inside Resolve yet, and
-nobody has run either effect in Resolve on macOS. Both pass their tests
-against a strict mock OpenFX host that loads the real `OpenOSV.ofx` and
-drives it the way a host does (`tests/ofx`). If you try it, especially on a
-Mac, please report what you see, or send a fix: see
+**Status: a preview.** What has been seen inside DaVinci Resolve so far:
+
+- **Windows** (Resolve 21, free): both effects load, and OpenOSV Source
+  stitches and frames a clip. OpenOSV 360 Reframe hasn't been tried there.
+- **macOS on Apple Silicon**, built from source, reported by two users: it
+  works on an M4 ([#2](https://github.com/Kemerd/OpenOSV/issues/2)), and both
+  effects load and run on an M5 in Resolve Free 21.2.1
+  ([#18](https://github.com/Kemerd/OpenOSV/issues/18)). The second report
+  found live 8K playback too slow to cut with: see [Speed](#speed) for what
+  helps. Nobody on the project has a Mac, so those two reports are the whole
+  picture.
+
+Both effects pass their tests against a strict mock OpenFX host that loads
+the real `OpenOSV.ofx` and drives it the way a host does (`tests/ofx`). If you
+try it, especially on a Mac, please report what you see, or send a fix: see
 [Reporting a problem](#reporting-a-problem).
 
 `OpenOSV.ofx.bundle` holds two OpenFX effects, both in the **OpenOSV**
@@ -160,9 +168,21 @@ frame, on the GPU through the importer's own CUDA or OpenCL renderer, then
 frames the view from it on the CPU. That is Premiere's default path too. For
 smoother playback, try one of these:
 
+- **cut on the camera's proxy.** Pick the `.LRF` instead of the `.OSV` in
+  **OSV File**: same shot, a fraction of the pixels. Keep the two files side
+  by side and the `.LRF` runs on the `.OSV`'s timeline, so your cuts, keyframes
+  and **Start Frame** stay where you put them. **Switch back to the `.OSV`
+  before you deliver.** Resolve doesn't tell a plug-in which render is the
+  final one, so nothing will stop you exporting the proxy;
 - set **Sphere Size** to 4K or 2K while cutting;
-- use Resolve's proxy / render cache;
+- use Resolve's render cache;
 - turn off **Seam Search** in Stitching.
+
+Don't count on **Playback > Timeline Proxy Resolution**. In one report
+(Resolve Free 21.2.1 on a Mac,
+[#18](https://github.com/Kemerd/OpenOSV/issues/18)) it didn't help: at Half,
+Resolve still told OpenOSV Source to render at full scale, and the whole
+sphere was stitched as before.
 
 ## Reframing other 360 footage
 
@@ -245,15 +265,15 @@ Seen in DaVinci Resolve 21 (free) on Windows:
 
 Not checked inside Resolve yet:
 
-- **OpenOSV 360 Reframe**, on the CPU or on Resolve's CUDA images.
+- **OpenOSV 360 Reframe on Windows**, on the CPU or on Resolve's CUDA images.
 - **Colour management.** How a colour-managed project interprets a
   generator's output. See [Colour](#colour).
-- **Playback speed inside Resolve.**
-- **macOS inside Resolve at all.** The bundle builds and passes its tests on
-  a Mac, but nobody has loaded it into Resolve on one. On a Mac the stitch
-  runs on the GPU (Metal, through the clip engine). OpenOSV 360 Reframe renders
-  on the CPU: Resolve hands a Mac plug-in Metal buffers, and a Metal path for
-  the filter isn't written yet.
+- **Playback speed inside Resolve**, on Windows.
+- **macOS, by us.** Users have it running ([#2](https://github.com/Kemerd/OpenOSV/issues/2),
+  [#18](https://github.com/Kemerd/OpenOSV/issues/18)); the project has no Mac
+  to repeat it on. On a Mac the stitch runs on the GPU (Metal, through the
+  clip engine). OpenOSV 360 Reframe renders on the CPU: Resolve hands a Mac
+  plug-in Metal buffers, and a Metal path for the filter isn't written yet.
 
 ## Where the code is
 
