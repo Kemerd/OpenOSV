@@ -42,12 +42,22 @@
 #endif
 #endif
 
-// Pointers to per-pixel private data (parameter blocks, small arrays).  The
-// Metal Shading Language wants an address space on every pointer, so its
-// preamble defines this as `thread`; everywhere else such pointers are
-// private by default and the macro is empty.
+// Pointers to per-pixel private data (small arrays on the stack).  The Metal
+// Shading Language wants an address space on every pointer, so its preamble
+// defines this as `thread`; everywhere else such pointers are private by
+// default and the macro is empty.
 #ifndef OSV_PRIVATE
 #define OSV_PRIVATE
+#endif
+
+// Pointers INTO A PARAMETER BLOCK (OsvColorParams and the structs inside it):
+// read-only data that is the same for every pixel.  Metal binds such a block
+// as `constant` memory, and a `thread` pointer cannot point there - a shared
+// function that asked for one would force every GPU thread to copy the whole
+// block onto its own stack first.  So the Metal preamble defines this as
+// `constant`.  Everywhere else it is the same as OSV_PRIVATE.
+#ifndef OSV_CONST
+#define OSV_CONST OSV_PRIVATE
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -266,7 +276,7 @@ OSV_HD float osvExpf(float x) {
 }
 
 /** @brief Apply a row-major 3x3 matrix to (r, g, b); out may alias nothing. */
-OSV_HD void osvMat3Apply(OSV_PRIVATE const OsvMat3f* mat, float r, float g, float b, OSV_PRIVATE float out[3]) {
+OSV_HD void osvMat3Apply(OSV_CONST const OsvMat3f* mat, float r, float g, float b, OSV_PRIVATE float out[3]) {
     /* Defensive: a null matrix is treated as identity so callers never crash. */
     if (mat == 0) {
         out[0] = r;
@@ -290,7 +300,7 @@ OSV_HD void osvMat3Apply(OSV_PRIVATE const OsvMat3f* mat, float r, float g, floa
  * value of tmp where both branches agree.  When the slopes are equal (no
  * intersection) the stored cut is returned instead.
  */
-OSV_HD float osvDlogmCut(OSV_PRIVATE const OsvDlogMCurve* curve) {
+OSV_HD float osvDlogmCut(OSV_CONST const OsvDlogMCurve* curve) {
     if (curve == 0) {
         return 0.0f;
     }
@@ -311,7 +321,7 @@ OSV_HD float osvDlogmCut(OSV_PRIVATE const OsvDlogMCurve* curve) {
  * mis-configured curve can go negative.  Callers that need positive light
  * clamp afterwards.
  */
-OSV_HD float osvDlogmToLinear(OSV_PRIVATE const OsvDlogMCurve* curve, float code) {
+OSV_HD float osvDlogmToLinear(OSV_CONST const OsvDlogMCurve* curve, float code) {
     if (curve == 0) {
         return code;
     }
@@ -471,7 +481,7 @@ OSV_HD float osvBt2390Eetf(float pqCode, float srcPeakNits, float dstPeakNits) {
  * there instead of calling this.  A degenerate curve (zero slopes, scale or
  * mid-grey scaling) returns 0 rather than dividing by zero.
  */
-OSV_HD float osvDlogmToCode(OSV_PRIVATE const OsvDlogMCurve* curve, float lin) {
+OSV_HD float osvDlogmToCode(OSV_CONST const OsvDlogMCurve* curve, float lin) {
     if (curve == 0) {
         return lin;
     }
@@ -502,7 +512,7 @@ OSV_HD float osvDlogmToCode(OSV_PRIVATE const OsvDlogMCurve* curve, float lin) {
  * input, including the negative values a wide-gamut matrix produces for
  * colours outside the output gamut.
  */
-OSV_HD float osvLookShaper(OSV_PRIVATE const OsvLookParams* look, float x) {
+OSV_HD float osvLookShaper(OSV_CONST const OsvLookParams* look, float x) {
     if (look == 0) {
         return x;
     }
@@ -521,7 +531,7 @@ OSV_HD float osvLookShaper(OSV_PRIVATE const OsvLookParams* look, float x) {
  * the knots.  Outside [0, 1] the curve continues along its end tangents, so
  * T is C1 everywhere and nothing is clipped here.
  */
-OSV_HD float osvLookTone(OSV_PRIVATE const OsvLookParams* look, float u) {
+OSV_HD float osvLookTone(OSV_CONST const OsvLookParams* look, float u) {
     if (look == 0) {
         return u;
     }
@@ -582,7 +592,7 @@ OSV_HD float osvLookTone(OSV_PRIVATE const OsvLookParams* look, float u) {
  * Both matrices have unit row sums and stages 2 and 4 leave neutrals alone,
  * so for a neutral input the whole look is exactly T(shaper(x)).
  */
-OSV_HD void osvLookApply(OSV_PRIVATE const OsvLookParams* look, OSV_PRIVATE const float in[3],
+OSV_HD void osvLookApply(OSV_CONST const OsvLookParams* look, OSV_PRIVATE const float in[3],
                          OSV_PRIVATE float out[3]) {
     float x[3];
     float y[3];
@@ -695,7 +705,7 @@ OSV_HD void osvLookApply(OSV_PRIVATE const OsvLookParams* look, OSV_PRIVATE cons
  * than dividing by zero or bending the curve backwards.  Input at or above
  * the source peak lands exactly on the target peak.
  */
-OSV_HD float osvHdrPeakRolloff(OSV_PRIVATE const OsvColorParams* params, float pqCode) {
+OSV_HD float osvHdrPeakRolloff(OSV_CONST const OsvColorParams* params, float pqCode) {
     /* Off: no block, or no target (the zeroed default). */
     if (params == 0 || !(params->hdrPeakNits > 0.0f)) {
         return pqCode;
@@ -768,7 +778,7 @@ OSV_HD float osvHdrPeakRolloff(OSV_PRIVATE const OsvColorParams* params, float p
  * @param x       Scene-linear value, 18 % grey = 0.18.
  * @return        Display light in nits, >= 0 and finite for every input.
  */
-OSV_HD float osvHdrToneCurve(OSV_PRIVATE const OsvColorParams* params, float x) {
+OSV_HD float osvHdrToneCurve(OSV_CONST const OsvColorParams* params, float x) {
     if (params == 0) {
         return 0.0f;
     }
@@ -792,7 +802,7 @@ OSV_HD float osvHdrToneCurve(OSV_PRIVATE const OsvColorParams* params, float x) 
  * any corrupt one - takes the BT.2408 Neutral path, exactly as a block built
  * before the setting existed.
  */
-OSV_HD int osvHdrToneActive(OSV_PRIVATE const OsvColorParams* params) {
+OSV_HD int osvHdrToneActive(OSV_CONST const OsvColorParams* params) {
     if (params == 0) {
         return 0;
     }
@@ -838,7 +848,7 @@ OSV_HD int osvHdrToneActive(OSV_PRIVATE const OsvColorParams* params) {
  * The caller checks osvHdrToneActive first; with a null block the output is
  * black rather than a read through the pointer.
  */
-OSV_HD void osvHdrToneApply(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVATE const float working[3],
+OSV_HD void osvHdrToneApply(OSV_CONST const OsvColorParams* params, OSV_PRIVATE const float working[3],
                             OSV_PRIVATE float out[3]) {
     float nits[3];
     float disp[3];
@@ -924,7 +934,7 @@ OSV_HD void osvHdrToneApply(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVAT
  * the result clamped to [0,1].  For D-Log M input the result is the log code;
  * for HLG / Rec.709 input it is that transfer's signal.
  */
-OSV_HD void osvYuvToCode(OSV_PRIVATE const OsvColorParams* params, float y, float u, float v,
+OSV_HD void osvYuvToCode(OSV_CONST const OsvColorParams* params, float y, float u, float v,
                          OSV_PRIVATE float out[3]) {
     if (params == 0) {
         out[0] = out[1] = out[2] = 0.0f;
@@ -944,7 +954,7 @@ OSV_HD void osvYuvToCode(OSV_PRIVATE const OsvColorParams* params, float y, floa
     const float un = (u - chromaMid) * params->yuvScaleC;
     const float vn = (v - chromaMid) * params->yuvScaleC;
     /* Y'CbCr -> R'G'B'. */
-    OSV_PRIVATE const float* k = params->yuvToRgb;
+    OSV_CONST const float* k = params->yuvToRgb;
     out[0] = osvSaturatef(k[0] * yn + k[1] * un + k[2] * vn);
     out[1] = osvSaturatef(k[3] * yn + k[4] * un + k[5] * vn);
     out[2] = osvSaturatef(k[6] * yn + k[7] * un + k[8] * vn);
@@ -959,7 +969,7 @@ OSV_HD void osvYuvToCode(OSV_PRIVATE const OsvColorParams* params, float y, floa
  *  - Rec709Normal:  BT.709 inverse OETF per channel (display-referred SDR is
  *                   treated as scene-linear with grey ~0.18).
  */
-OSV_HD void osvCodeToLinear(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVATE const float code[3],
+OSV_HD void osvCodeToLinear(OSV_CONST const OsvColorParams* params, OSV_PRIVATE const float code[3],
                             OSV_PRIVATE float out[3]) {
     int i;
     if (params == 0 || params->enabled == 0) {
@@ -1013,7 +1023,7 @@ OSV_HD void osvCodeToLinear(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVAT
  *  - Passthrough: input copied unchanged (see osvCodeToOutput).
  * Outputs of the encoded transfers are clamped to [0,1].
  */
-OSV_HD void osvLinearToOutput(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVATE const float lin[3],
+OSV_HD void osvLinearToOutput(OSV_CONST const OsvColorParams* params, OSV_PRIVATE const float lin[3],
                               OSV_PRIVATE float out[3]) {
     float working[3];
     float tmp[3];
@@ -1136,7 +1146,7 @@ OSV_HD void osvLinearToOutput(OSV_PRIVATE const OsvColorParams* params, OSV_PRIV
  * (and enabled == 0) copy the code unchanged; every other transfer runs
  * osvCodeToLinear followed by osvLinearToOutput.
  */
-OSV_HD void osvCodeToOutput(OSV_PRIVATE const OsvColorParams* params, OSV_PRIVATE const float code[3],
+OSV_HD void osvCodeToOutput(OSV_CONST const OsvColorParams* params, OSV_PRIVATE const float code[3],
                             OSV_PRIVATE float out[3]) {
     float lin[3];
     if (params == 0 || params->enabled == 0 || params->transfer == OSV_TRANSFER_PASSTHROUGH) {

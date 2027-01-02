@@ -6,7 +6,7 @@
  *
  * Buffer layout (MetalRenderer.mm binds exactly this, see kBuf* there):
  *
- *   0         OsvRenderParams              (constant, copied per thread)
+ *   0         OsvRenderParams              (constant, read in place)
  *   1  2  3   lens 0 planes y, u, v         (device ushort; v may alias u)
  *   4         lens 0 descriptor: 8 ints     (w h cw ch strideY strideC bitShift interleaved)
  *   5  6  7   lens 1 planes y, u, v
@@ -19,9 +19,11 @@
  *   14        output RGBA float rows
  *   15        output pitch in floats (int)
  *
- * The shared shader takes its parameter block through a thread pointer
- * (OSV_PRIVATE), the way OpenCL receives a by-value kernel argument, so each
- * kernel copies the block out of constant memory first.
+ * The shared shader takes its parameter block through an OSV_CONST pointer,
+ * which is `constant` here, so every kernel passes the address of the bound
+ * block.  Never copy it into a local: a local lives on the stack of each GPU
+ * thread, and one thread per output pixel times a block of more than 3 KB is
+ * tens of gigabytes of copying per 8K frame.
  */
 
 /* Rebuild one lens's OsvPlane from its buffers and descriptor integers.  For
@@ -59,7 +61,6 @@ kernel void osvReframe(constant OsvRenderParams& params [[buffer(0)]],
     if (x >= params.outW || y >= params.outH) {
         return;
     }
-    const OsvRenderParams p = params;
     OsvPlane planes[2];
     planes[0] = osvMetalPlane(y0, u0, v0, d0);
     planes[1] = osvMetalPlane(y1, u1, v1, d1);
@@ -67,7 +68,7 @@ kernel void osvReframe(constant OsvRenderParams& params [[buffer(0)]],
     float rgba[4];
     /* [WP-SEAM] / [WP-PHOTO] / [WP-SEAMTOOLS]: the tables are always valid
      * buffers; the parameter block decides whether each one is read. */
-    osvShadePixelWSPL(&p, planes, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
+    osvShadePixelWSPL(&params, planes, seam, warp, blendSeam, photo, seamLow, x, y, rgba);
     device float* dst = out + (size_t)y * (size_t)outPitchFloats + (size_t)x * 4;
     dst[0] = rgba[0];
     dst[1] = rgba[1];
@@ -89,11 +90,10 @@ kernel void osvSeamLowDecimate(constant OsvRenderParams& params [[buffer(0)]],
     if (x >= params.seamLowW || y >= params.seamLowH || lens > 1) {
         return;
     }
-    const OsvRenderParams p = params;
     const OsvPlane plane = lens == 0 ? osvMetalPlane(y0, u0, v0, d0) : osvMetalPlane(y1, u1, v1, d1);
 
     float texel[4];
-    osvSeamLowDecimatePixel(&p, &plane, lens, x, y, texel);
+    osvSeamLowDecimatePixel(&params, &plane, lens, x, y, texel);
     device float* d = dst + (((size_t)lens * (size_t)params.seamLowH + (size_t)y) * (size_t)params.seamLowW +
                              (size_t)x) * 4;
     d[0] = texel[0];
@@ -112,9 +112,8 @@ kernel void osvSeamLowBlur(constant OsvRenderParams& params [[buffer(0)]], devic
     if (x >= params.seamLowW || y >= params.seamLowH || lens > 1) {
         return;
     }
-    const OsvRenderParams p = params;
     float texel[4];
-    osvSeamLowBlurPixel(&p, src, lens, x, y, horizontal, texel);
+    osvSeamLowBlurPixel(&params, src, lens, x, y, horizontal, texel);
     device float* d = dst + (((size_t)lens * (size_t)params.seamLowH + (size_t)y) * (size_t)params.seamLowW +
                              (size_t)x) * 4;
     d[0] = texel[0];
@@ -136,10 +135,8 @@ kernel void osvReframeEquirect(constant OsvReframeParams& params [[buffer(0)]],
     if (x >= params.outW || y >= params.outH) {
         return;
     }
-    const OsvReframeParams p = params;
-    const OsvRgbaSource s = source;
     float rgba[4];
-    osvReframeEquirectPixel(&p, &s, pixels, x, y, rgba);
+    osvReframeEquirectPixel(&params, &source, pixels, x, y, rgba);
     device float* dst = out + (size_t)y * (size_t)outPitchFloats + (size_t)x * 4;
     dst[0] = rgba[0];
     dst[1] = rgba[1];

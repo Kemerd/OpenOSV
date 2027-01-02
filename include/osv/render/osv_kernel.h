@@ -19,10 +19,16 @@
  *   * every function is marked OSV_HD (host+device inline);
  *   * pointers into image memory are qualified with OSV_GLOBAL (expands to
  *     __global under OpenCL, device under Metal, to nothing elsewhere);
- *   * every other pointer - parameters, array parameters, locals pointing at
- *     a parameter block or a stack array - is qualified with OSV_PRIVATE
- *     (thread under Metal, which demands an address space on every pointer;
- *     nothing elsewhere, where such pointers are private by default).
+ *   * pointers into a parameter block - OsvRenderParams, OsvReframeParams,
+ *     OsvRgbaSource, and every struct or matrix inside one - are qualified
+ *     with OSV_CONST (constant under Metal, the same as OSV_PRIVATE
+ *     elsewhere), so a Metal kernel hands its bound buffer straight to the
+ *     shader instead of copying the block onto every thread's stack;
+ *   * every other pointer - array parameters, locals pointing at a stack
+ *     array, and the two structs a pixel builds for itself (OsvPlane,
+ *     OsvPhotoPixel) - is qualified with OSV_PRIVATE (thread under Metal,
+ *     which demands an address space on every pointer; nothing elsewhere,
+ *     where such pointers are private by default).
  *
  * Coordinate conventions (see docs/GEOMETRY.md):
  *   view frame   : X right, Y forward, Z up (right-handed)
@@ -62,6 +68,9 @@
 #ifndef OSV_PRIVATE
 #define OSV_PRIVATE thread
 #endif
+#ifndef OSV_CONST
+#define OSV_CONST constant
+#endif
 #elif defined(__CUDACC__)
 #define OSV_KERNEL_CUDA 1
 #ifndef OSV_HD
@@ -85,6 +94,12 @@
 /* Pointers into private (per work-item) memory: explicit under Metal only. */
 #ifndef OSV_PRIVATE
 #define OSV_PRIVATE
+#endif
+
+/* Pointers into a read-only parameter block: an address space of their own
+ * under Metal only (ColorMath.h says why); elsewhere simply OSV_PRIVATE. */
+#ifndef OSV_CONST
+#define OSV_CONST OSV_PRIVATE
 #endif
 
 #if !defined(OSV_KERNEL_OPENCL) && !defined(OSV_KERNEL_METAL)
@@ -522,13 +537,13 @@ OSV_HD float osvSmoothstep(float t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-OSV_HD void osvMat3MulVec(OSV_PRIVATE const float* m, OSV_PRIVATE const float* v, OSV_PRIVATE float* out) {
+OSV_HD void osvMat3MulVec(OSV_CONST const float* m, OSV_PRIVATE const float* v, OSV_PRIVATE float* out) {
     out[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
     out[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
     out[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
 }
 
-OSV_HD void osvMat3TMulVec(OSV_PRIVATE const float* m, OSV_PRIVATE const float* v, OSV_PRIVATE float* out) {
+OSV_HD void osvMat3TMulVec(OSV_CONST const float* m, OSV_PRIVATE const float* v, OSV_PRIVATE float* out) {
     out[0] = m[0] * v[0] + m[3] * v[1] + m[6] * v[2];
     out[1] = m[1] * v[0] + m[4] * v[1] + m[7] * v[2];
     out[2] = m[2] * v[0] + m[5] * v[1] + m[8] * v[2];
@@ -696,7 +711,7 @@ OSV_HD void osvApplyPixelAspect(float pixelAspect, OSV_PRIVATE float* nx, OSV_PR
 
 /* Direction (unit vector, view frame) seen through output pixel (px, py).
  * Returns 0 when the pixel maps to no direction (outside a fisheye circle). */
-OSV_HD int osvRayForPixel(OSV_PRIVATE const OsvRenderParams* p, float px, float py, OSV_PRIVATE float* d) {
+OSV_HD int osvRayForPixel(OSV_CONST const OsvRenderParams* p, float px, float py, OSV_PRIVATE float* d) {
     const float W = (float)p->outW;
     const float H = (float)p->outH;
     const float sx = px + 0.5f;
@@ -735,7 +750,7 @@ OSV_HD int osvRayForPixel(OSV_PRIVATE const OsvRenderParams* p, float px, float 
 /* ------------------------------------------------------------------------- */
 
 /* Kannala-Brandt radial polynomial: r/f as a function of theta. */
-OSV_HD float osvThetaD(OSV_PRIVATE const OsvLens* L, float theta) {
+OSV_HD float osvThetaD(OSV_CONST const OsvLens* L, float theta) {
     const float t2 = theta * theta;
     const float t4 = t2 * t2;
     const float t6 = t4 * t2;
@@ -747,7 +762,7 @@ OSV_HD float osvThetaD(OSV_PRIVATE const OsvLens* L, float theta) {
 /* Project a body-frame direction into lens pixel coordinates.
  * Returns 1 when the ray is inside the usable field of view and the pixel
  * lies inside the frame; theta receives the angle from the optical axis. */
-OSV_HD int osvProjectLens(OSV_PRIVATE const OsvLens* L, OSV_PRIVATE const float* dBody, OSV_PRIVATE float* px,
+OSV_HD int osvProjectLens(OSV_CONST const OsvLens* L, OSV_PRIVATE const float* dBody, OSV_PRIVATE float* px,
                           OSV_PRIVATE float* py, OSV_PRIVATE float* theta) {
     float dl[3];
     osvMat3MulVec(L->R, dBody, dl);
@@ -778,7 +793,7 @@ OSV_HD int osvProjectLens(OSV_PRIVATE const OsvLens* L, OSV_PRIVATE const float*
 /* Signed occlusion factor: 0 inside the occlusion polygon, ramping to 1 at
  * occlFeatherPx outside it.  Even-odd point-in-polygon plus distance to the
  * nearest edge.  With occlN == 0 the factor is always 1. */
-OSV_HD float osvOcclusionFactor(OSV_PRIVATE const OsvLens* L, float px, float py) {
+OSV_HD float osvOcclusionFactor(OSV_CONST const OsvLens* L, float px, float py) {
     const int n = L->occlN;
     if (n < 3) {
         return 1.0f;
@@ -821,7 +836,7 @@ OSV_HD float osvOcclusionFactor(OSV_PRIVATE const OsvLens* L, float px, float py
 }
 
 /* Blend weight of a lens for a ray at angle theta landing on (px, py). */
-OSV_HD float osvLensWeight(OSV_PRIVATE const OsvLens* L, float theta, float px, float py) {
+OSV_HD float osvLensWeight(OSV_CONST const OsvLens* L, float theta, float px, float py) {
     if (theta > L->thetaMax) {
         return 0.0f;
     }
@@ -884,7 +899,7 @@ OSV_HD void osvSampleYuv(OSV_PRIVATE const OsvPlane* P, float px, float py, OSV_
 /* ------------------------------------------------------------------------- */
 
 /* Longitude column index of a body direction in the polar-axis layout. */
-OSV_HD int osvSeamColumn(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody) {
+OSV_HD int osvSeamColumn(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const float* dBody) {
     const float lon = atan2f(dBody[0], dBody[2]); /* -pi..pi */
     float f = (lon + OSV_KERNEL_PI) / OSV_KERNEL_TWO_PI;
     f = osvClampf(f, 0.0f, 0.999999f);
@@ -927,7 +942,7 @@ OSV_HD float osvSeamShiftTaper(float sinLat) {
 /* Rotate the body ray toward (delta > 0) or away from the optical axis of
  * lens i along the meridian through the axis.  Used to apply half of the
  * measured seam disparity to each lens. */
-OSV_HD void osvShiftTowardAxis(OSV_PRIVATE const OsvLens* L, OSV_PRIVATE const float* dBody, float deltaRad,
+OSV_HD void osvShiftTowardAxis(OSV_CONST const OsvLens* L, OSV_PRIVATE const float* dBody, float deltaRad,
                                OSV_PRIVATE float* out) {
     /* lens optical axis expressed in the body frame = R^T * (0,0,1) */
     const float z[3] = {0.0f, 0.0f, 1.0f};
@@ -964,7 +979,7 @@ OSV_HD void osvShiftTowardAxis(OSV_PRIVATE const OsvLens* L, OSV_PRIVATE const f
  * correction across the wrap meridian and leave a visible vertical step at
  * longitude +/-180 - the one place the grid is guaranteed to be continuous in
  * the real world.  Latitude CLAMPS, because the band genuinely ends. */
-OSV_HD float osvWarpSample(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* grid, float lon, float lat,
+OSV_HD float osvWarpSample(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* grid, float lon, float lat,
                            int comp) {
     if (p->warpW <= 0 || p->warpH <= 0 || grid == 0) {
         return 0.0f;
@@ -1052,7 +1067,7 @@ OSV_HD void osvPolarDisplace(OSV_PRIVATE const float* d, float dLon, float dLat,
  *
  * `theta` is the ray's angle from the optical axis and `w` the shader's
  * lens weight for it (0 when the lens does not see the ray at all). */
-OSV_HD float osvSeamVisibility(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvLens* L, float theta,
+OSV_HD float osvSeamVisibility(OSV_CONST const OsvRenderParams* p, OSV_CONST const OsvLens* L, float theta,
                                float w) {
     if (!(w > 0.0f)) {
         return 0.0f;
@@ -1106,7 +1121,7 @@ OSV_HD void osvSeamMix(OSV_PRIVATE const float* vis, float t1, OSV_PRIVATE float
  * longitude wrapping - a nearest-column lookup would draw the seam as a
  * staircase once a view is zoomed in far enough for one column to span a
  * few dozen output pixels. */
-OSV_HD void osvBlendSeamLookup(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* table, float lon,
+OSV_HD void osvBlendSeamLookup(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* table, float lon,
                                OSV_PRIVATE float* lat, OSV_PRIVATE float* halfWidth) {
     const int n = p->blendSeamColumns;
     /* Continuous column position with centres at integer + 0.5. */
@@ -1151,7 +1166,7 @@ OSV_HD float osvSeamSide(float lat, float s, float hw) {
  * Why only rays BOTH lenses see: everywhere else one lens is all there is,
  * and the coverage weights already say so - the carved seam changes nothing
  * outside the overlap, by construction. */
-OSV_HD float osvBlendSeamApply(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* table,
+OSV_HD float osvBlendSeamApply(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* table,
                                OSV_PRIVATE const float* dBody, OSV_PRIVATE const float* theta, OSV_PRIVATE float* w,
                                float wsum) {
     if (!p->blendSeamEnabled || table == 0 || p->blendSeamColumns <= 0 || !p->blendEnabled || !(w[0] > 0.0f) ||
@@ -1189,7 +1204,7 @@ OSV_HD float osvBlendSeamApply(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL 
 /* Signed distance from stream pixel (px, py) to the rounded rectangle of
  * ghost g (negative inside; Inigo Quilez's box SDF with rounded corners),
  * plus the local coordinates scaled to +/-1 at the half extents. */
-OSV_HD float osvFlareGhostDistance(OSV_PRIVATE const OsvFlareGhost* g, float px, float py, OSV_PRIVATE float* u,
+OSV_HD float osvFlareGhostDistance(OSV_CONST const OsvFlareGhost* g, float px, float py, OSV_PRIVATE float* u,
                                    OSV_PRIVATE float* v) {
     const float dx = px - g->cx;
     const float dy = py - g->cy;
@@ -1226,7 +1241,7 @@ OSV_HD float osvFlareRim(float d, float soft) {
 
 /* Plateau weight of one ghost at stream pixel (px, py) - the shape alone,
  * without its amplitudes.  Zero past the bounding circle. */
-OSV_HD float osvFlareGhostShape(OSV_PRIVATE const OsvFlareGhost* g, float px, float py) {
+OSV_HD float osvFlareGhostShape(OSV_CONST const OsvFlareGhost* g, float px, float py) {
     const float dx = px - g->cx;
     const float dy = py - g->cy;
     if (dx * dx + dy * dy > g->reach2) {
@@ -1240,7 +1255,7 @@ OSV_HD float osvFlareGhostShape(OSV_PRIVATE const OsvFlareGhost* g, float px, fl
 /* Additive light of ghost g at stream pixel (px, py), native-linear RGB,
  * never negative.  Returns 0 (rgb untouched) past the bounding circle -
  * one compare for the overwhelming majority of pixels. */
-OSV_HD int osvFlareGhostLight(OSV_PRIVATE const OsvFlareGhost* g, float px, float py, OSV_PRIVATE float* rgb) {
+OSV_HD int osvFlareGhostLight(OSV_CONST const OsvFlareGhost* g, float px, float py, OSV_PRIVATE float* rgb) {
     const float dx = px - g->cx;
     const float dy = py - g->cy;
     if (dx * dx + dy * dy > g->reach2) {
@@ -1279,7 +1294,7 @@ OSV_HD float osvFlareSoftSubtract(float x, float g) {
 
 /* Subtract the veil and every ghost of lens flare block F at stream pixel
  * (px, py) from the native-linear RGB triple `rgb` (in place). */
-OSV_HD void osvFlareRemove(OSV_PRIVATE const OsvFlareLens* F, float px, float py, OSV_PRIVATE float* rgb) {
+OSV_HD void osvFlareRemove(OSV_CONST const OsvFlareLens* F, float px, float py, OSV_PRIVATE float* rgb) {
     if (F == 0 || rgb == 0) {
         return;
     }
@@ -1317,7 +1332,7 @@ OSV_HD void osvFlareRemove(OSV_PRIVATE const OsvFlareLens* F, float px, float py
  * cost of the analysis on a CPU, and the features it looks for - a sun disc
  * and ghosts tens of pixels across on smooth sky - lose nothing to the
  * sparser sampling. */
-OSV_HD void osvFlareDownsamplePixel(OSV_PRIVATE const OsvPlane* P, OSV_PRIVATE const OsvColorParams* color, int factor,
+OSV_HD void osvFlareDownsamplePixel(OSV_PRIVATE const OsvPlane* P, OSV_CONST const OsvColorParams* color, int factor,
                                     int ox, int oy, OSV_PRIVATE float* rgb) {
     rgb[0] = rgb[1] = rgb[2] = 0.0f;
     if (P == 0 || color == 0 || factor < 1 || P->w <= 0 || P->h <= 0) {
@@ -1413,7 +1428,7 @@ OSV_HD float osvPhotoDecay(float dist, float range) {
 
 /* Fill `ph` for the body ray `dBody`.  Everything position dependent is done
  * once per pixel here; the per-lens hooks below only read it. */
-OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* photo,
+OSV_HD void osvPhotoBegin(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* photo,
                           OSV_PRIVATE const float* dBody, OSV_PRIVATE OsvPhotoPixel* ph) {
     ph->rimActive = 0;
     ph->gainActive = 0;
@@ -1511,12 +1526,12 @@ OSV_HD void osvPhotoBegin(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const
  * rather than recomputed - the polygon walk is the costliest part of a
  * weight.  fovProd == 0 implies fovPhoto == 0 (rim <= thetaMax, host clamp),
  * so the division is never needed there. */
-OSV_HD void osvPhotoLensWeight(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE OsvPhotoPixel* ph, int i, float theta,
+OSV_HD void osvPhotoLensWeight(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE OsvPhotoPixel* ph, int i, float theta,
                                float wProd) {
     if (!ph->rimActive) {
         return;
     }
-    OSV_PRIVATE const OsvLens* L = &p->lens[i];
+    OSV_CONST const OsvLens* L = &p->lens[i];
     const float rim = ph->rim[i];
     float fovPhoto = 0.0f;
     if (!(theta > rim)) {
@@ -1554,7 +1569,7 @@ OSV_HD void osvPhotoPickWeights(OSV_PRIVATE const OsvPhotoPixel* ph, OSV_PRIVATE
  * (i == 0) up by 2^(+half), the master (i == 1) down by 2^(-half).  In
  * passthrough the blend runs on log code values, where a gain of `half`
  * stops is an offset of half x photoCodePerStop code units. */
-OSV_HD void osvPhotoApplyGain(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPhotoPixel* ph, int i,
+OSV_HD void osvPhotoApplyGain(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPhotoPixel* ph, int i,
                               int passthrough, OSV_PRIVATE float* val) {
     if (!ph->gainActive) {
         return;
@@ -1587,7 +1602,7 @@ OSV_HD void osvPhotoApplyGain(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
  * model's luma units; OsvShadeLens::colour spreads it over the channels).
  * 0 when the correction is off or theta is at or below the first knot -
  * which is most of every frame, rejected with one comparison. */
-OSV_HD float osvShadeAmount(OSV_PRIVATE const OsvRenderParams* p, int i, float theta, float px, float py) {
+OSV_HD float osvShadeAmount(OSV_CONST const OsvRenderParams* p, int i, float theta, float px, float py) {
     if (!p->shadeEnabled || !(p->shadeDThetaRad > 0.0f) || i < 0 || i > 1) {
         return 0.0f;
     }
@@ -1596,8 +1611,8 @@ OSV_HD float osvShadeAmount(OSV_PRIVATE const OsvRenderParams* p, int i, float t
     if (!(t > 0.0f)) {
         return 0.0f;
     }
-    OSV_PRIVATE const OsvLens* L = &p->lens[i];
-    OSV_PRIVATE const OsvShadeLens* S = &p->shade[i];
+    OSV_CONST const OsvLens* L = &p->lens[i];
+    OSV_CONST const OsvShadeLens* S = &p->shade[i];
 
     /* ---- radial: linear between knots, held at the last one ------------- */
     const float tc = fminf(t, (float)(OSV_SHADE_THETA_N - 1));
@@ -1636,7 +1651,7 @@ OSV_HD float osvShadeAmount(OSV_PRIVATE const OsvRenderParams* p, int i, float t
  * exact inverse of osvCodeToLinear per channel (passthrough output blends
  * in code space).  Light below the curve's code-0 level stays at code 0
  * rather than leaving the curve's domain. */
-OSV_HD float osvShadeCodeAdd(OSV_PRIVATE const OsvColorParams* color, float code, float add) {
+OSV_HD float osvShadeCodeAdd(OSV_CONST const OsvColorParams* color, float code, float add) {
     if (color == 0 || color->enabled == 0) {
         return code + add; /* identity decode: code is light */
     }
@@ -1658,12 +1673,12 @@ OSV_HD float osvShadeCodeAdd(OSV_PRIVATE const OsvColorParams* color, float code
  * amount in scene-linear light, or - for passthrough, where `val` holds
  * code values - move each code to the code of its light plus that amount.
  * An amount of exactly 0 leaves the sample untouched, bit for bit. */
-OSV_HD void osvShadeApply(OSV_PRIVATE const OsvRenderParams* p, int i, float amount, int passthrough,
+OSV_HD void osvShadeApply(OSV_CONST const OsvRenderParams* p, int i, float amount, int passthrough,
                           OSV_PRIVATE float* val) {
     if (amount == 0.0f || i < 0 || i > 1) {
         return;
     }
-    OSV_PRIVATE const OsvShadeLens* S = &p->shade[i];
+    OSV_CONST const OsvShadeLens* S = &p->shade[i];
     if (passthrough) {
         for (int c = 0; c < 3; ++c) {
             val[c] = osvShadeCodeAdd(&p->color, val[c], S->colour[c] * amount);
@@ -1685,7 +1700,7 @@ OSV_HD void osvShadeApply(OSV_PRIVATE const OsvRenderParams* p, int i, float amo
  * osvShadeCodeAdd moves a code by an amount of light.  Light below the
  * curve's code-0 level stays at code 0.  A gain of exactly 1 returns the code
  * untouched, bit for bit. */
-OSV_HD float osvGainCode(OSV_PRIVATE const OsvColorParams* color, float code, float gain) {
+OSV_HD float osvGainCode(OSV_CONST const OsvColorParams* color, float code, float gain) {
     if (gain == 1.0f) {
         return code;
     }
@@ -1712,7 +1727,7 @@ OSV_HD float osvGainCode(OSV_PRIVATE const OsvColorParams* color, float code, fl
  * to skip the gain altogether, so a D-Log M passthrough frame kept the step
  * in brightness between the lenses that Gain Match exists to remove wherever
  * the photometric seam field was not in force. */
-OSV_HD void osvGainApply(OSV_PRIVATE const OsvRenderParams* p, int i, int passthrough, OSV_PRIVATE float* val) {
+OSV_HD void osvGainApply(OSV_CONST const OsvRenderParams* p, int i, int passthrough, OSV_PRIVATE float* val) {
     if (i < 0 || i > 1) {
         return;
     }
@@ -1751,13 +1766,13 @@ OSV_HD void osvGainApply(OSV_PRIVATE const OsvRenderParams* p, int i, int passth
  * (normalised radius <= thetaD(thetaMax)) times the selfie-stick factor at
  * the block centre.  Only covered pixels are averaged, so a texel on the rim
  * holds the colour of the image, never of the black beyond it. */
-OSV_HD void osvSeamLowDecimatePixel(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* P, int lens,
+OSV_HD void osvSeamLowDecimatePixel(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* P, int lens,
                                     int lx, int ly, OSV_PRIVATE float* out) {
     out[0] = out[1] = out[2] = out[3] = 0.0f;
     if (lens < 0 || lens > 1 || P == 0) {
         return;
     }
-    OSV_PRIVATE const OsvLens* L = &p->lens[lens];
+    OSV_CONST const OsvLens* L = &p->lens[lens];
     const int F = p->seamLowFactor;
     /* Defensive: an odd or tiny factor would break the 2 x 2 chroma walk,
      * a disabled lens or an empty plane has nothing to average. */
@@ -1841,7 +1856,7 @@ OSV_HD void osvSeamLowDecimatePixel(OSV_PRIVATE const OsvRenderParams* p, OSV_PR
  * `horizontal` is non-zero, along y otherwise.  Clamp-to-edge addressing;
  * the taps are normalised by their own sum, so the blur never changes the
  * mean (and the premultiplied RGB / A ratio survives it exactly). */
-OSV_HD void osvSeamLowBlurPixel(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* src, int lens, int x,
+OSV_HD void osvSeamLowBlurPixel(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* src, int lens, int x,
                                 int y, int horizontal, OSV_PRIVATE float* out) {
     out[0] = out[1] = out[2] = out[3] = 0.0f;
     const int W = p->seamLowW;
@@ -1886,7 +1901,7 @@ OSV_HD void osvSeamLowBlurPixel(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL
  * osvProjectLens returned), bilinear, un-premultiplied into `rgb`.  Returns
  * the coverage there; 0 (and rgb 0) when the lens has no image data nearby,
  * which the shader answers by leaving that pixel single-band. */
-OSV_HD float osvSeamLowSample(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* low, int lens, float px,
+OSV_HD float osvSeamLowSample(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* low, int lens, float px,
                               float py, OSV_PRIVATE float* rgb) {
     rgb[0] = rgb[1] = rgb[2] = 0.0f;
     const int W = p->seamLowW;
@@ -1942,7 +1957,7 @@ OSV_HD float osvSeamLowSample(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL c
  * - exactly where osvBlendSeamApply leaves it alone too, and when smoothing
  * is off.  Beyond the widened feather both mixes saturate to the same
  * values, so the two bands' weights agree and the pixel is unchanged. */
-OSV_HD int osvSeamSmoothWeights(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL const float* table,
+OSV_HD int osvSeamSmoothWeights(OSV_CONST const OsvRenderParams* p, OSV_GLOBAL const float* table,
                                 OSV_PRIVATE const float* dBody, OSV_PRIVATE const float* theta,
                                 OSV_PRIVATE const float* wPre, OSV_PRIVATE float* wl) {
     wl[0] = wl[1] = 0.0f;
@@ -1976,7 +1991,7 @@ OSV_HD int osvSeamSmoothWeights(OSV_PRIVATE const OsvRenderParams* p, OSV_GLOBAL
  * the same lens position), the lens gain, the photo gain - so the two bands
  * of one lens stay in one space and the difference the shader adds is a
  * difference of like with like. */
-OSV_HD void osvSeamLowShade(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPhotoPixel* photoPx, int i,
+OSV_HD void osvSeamLowShade(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPhotoPixel* photoPx, int i,
                             int passthrough, float px, float py, float shadeAmount, OSV_PRIVATE float* val) {
     if (!passthrough) {
         if (p->flareEnabled) {
@@ -2003,7 +2018,7 @@ OSV_HD void osvSeamLowShade(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE co
  * is the pixel's photometric state as osvPhotoBegin left it.  The shader calls
  * it once per pixel, and a second time without the warp wherever a warp is in
  * force (see osvShadePixelWSPL). */
-OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const float* dBody, float seamDelta,
+OSV_HD void osvProjectLensPair(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const float* dBody, float seamDelta,
                                float warpLon, float warpLat, OSV_PRIVATE OsvPhotoPixel* photo, OSV_PRIVATE float* w,
                                OSV_PRIVATE float* px, OSV_PRIVATE float* py, OSV_PRIVATE int* projected,
                                OSV_PRIVATE float* thetaL, OSV_PRIVATE float* shadeAmt) {
@@ -2016,7 +2031,7 @@ OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE
         shadeAmt[i] = 0.0f;
     }
     for (int i = 0; i < 2; ++i) {
-        OSV_PRIVATE const OsvLens* L = &p->lens[i];
+        OSV_CONST const OsvLens* L = &p->lens[i];
         if (!L->enabled) {
             continue;
         }
@@ -2076,7 +2091,7 @@ OSV_HD void osvProjectLensPair(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE
  * The ONE full entry point: every table the kernel knows.  The older names
  * below (osvShadePixelWSP, osvShadePixelWS, osvShadePixelW, osvShadePixel)
  * are thin wrappers passing null for the tables they predate. */
-OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
+OSV_HD void osvShadePixelWSPL(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
                               OSV_GLOBAL const float* seam, OSV_GLOBAL const float* warp,
                               OSV_GLOBAL const float* blendSeam, OSV_GLOBAL const float* photo,
                               OSV_GLOBAL const float* seamLow, int x, int y, OSV_PRIVATE float* out) {
@@ -2208,7 +2223,7 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
      * transparent black below. */
     if (wsum <= 1e-4f) {
         for (int i = 0; i < 2; ++i) {
-            OSV_PRIVATE const OsvLens* L = &p->lens[i];
+            OSV_CONST const OsvLens* L = &p->lens[i];
             /* projected[i] is the guard that makes px/py meaningful here. */
             if (!L->enabled || !projected[i]) {
                 continue;
@@ -2331,7 +2346,7 @@ OSV_HD void osvShadePixelWSPL(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE 
 /* [WP-SEAMTOOLS] The entry point from before the seam smoothing's low band:
  * shade with every other table and no low band - bit for bit the shader as
  * it was, since nothing of the two-band path runs without the table. */
-OSV_HD void osvShadePixelWSP(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
+OSV_HD void osvShadePixelWSP(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
                              OSV_GLOBAL const float* seam, OSV_GLOBAL const float* warp,
                              OSV_GLOBAL const float* blendSeam, OSV_GLOBAL const float* photo, int x, int y,
                              OSV_PRIVATE float* out) {
@@ -2340,7 +2355,7 @@ OSV_HD void osvShadePixelWSP(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE c
 
 /* [WP-PHOTO] The entry point from before the photometric seam table: shade
  * with every other table and no photo table. */
-OSV_HD void osvShadePixelWS(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
+OSV_HD void osvShadePixelWS(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
                             OSV_GLOBAL const float* seam, OSV_GLOBAL const float* warp,
                             OSV_GLOBAL const float* blendSeam, int x, int y, OSV_PRIVATE float* out) {
     osvShadePixelWSP(p, planes, seam, warp, blendSeam, (OSV_GLOBAL const float*)0, x, y, out);
@@ -2350,7 +2365,7 @@ OSV_HD void osvShadePixelWS(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE co
  * existed: shade with no blend-seam table.  Kept under its old name so the
  * band analyses (which render each lens ALONE and must never see a seam) and
  * every existing call site keep their exact behaviour and signature. */
-OSV_HD void osvShadePixelW(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
+OSV_HD void osvShadePixelW(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
                            OSV_GLOBAL const float* seam, OSV_GLOBAL const float* warp, int x, int y,
                            OSV_PRIVATE float* out) {
     osvShadePixelWS(p, planes, seam, warp, (OSV_GLOBAL const float*)0, x, y, out);
@@ -2362,7 +2377,7 @@ OSV_HD void osvShadePixelW(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE con
  * null argument at every call site, because the OpenCL kernel and the parity
  * tests both call this name and a signature change there would ripple into
  * source strings compiled at runtime. */
-OSV_HD void osvShadePixel(OSV_PRIVATE const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
+OSV_HD void osvShadePixel(OSV_CONST const OsvRenderParams* p, OSV_PRIVATE const OsvPlane* planes,
                           OSV_GLOBAL const float* seam, int x, int y, OSV_PRIVATE float* out) {
     osvShadePixelW(p, planes, seam, (OSV_GLOBAL const float*)0, x, y, out);
 }
@@ -2423,7 +2438,7 @@ OSV_HD int osvWrapIndex(int i, int n) {
 /* Read one texel of the source as straight RGBA floats.  x and y must
  * already be inside the frame; the channel order and sample type of the
  * source are resolved here so the sampler above stays generic. */
-OSV_HD void osvFetchRgba(OSV_PRIVATE const OsvRgbaSource* src, OSV_GLOBAL const void* pixels, int x, int y,
+OSV_HD void osvFetchRgba(OSV_CONST const OsvRgbaSource* src, OSV_GLOBAL const void* pixels, int x, int y,
                          OSV_PRIVATE float* rgba) {
     /* With flipY the pointer is at the last image row, so walking DOWN the
      * image walks UP in memory.  The index stays non-negative either way,
@@ -2460,7 +2475,7 @@ OSV_HD void osvFetchRgba(OSV_PRIVATE const OsvRgbaSource* src, OSV_GLOBAL const 
 /* Bilinear sample of the Standard-layout equirect at a unit body direction.
  * Longitude wraps around the +/-180 degree seam, latitude clamps at the
  * poles.  Sample centres sit at integer + 0.5 like everywhere else. */
-OSV_HD void osvSampleEquirectRgba(OSV_PRIVATE const OsvRgbaSource* src, OSV_GLOBAL const void* pixels,
+OSV_HD void osvSampleEquirectRgba(OSV_CONST const OsvRgbaSource* src, OSV_GLOBAL const void* pixels,
                                   OSV_PRIVATE const float* dBody, OSV_PRIVATE float* rgba) {
     const float W = (float)src->w;
     const float H = (float)src->h;
@@ -2499,7 +2514,7 @@ OSV_HD void osvSampleEquirectRgba(OSV_PRIVATE const OsvRgbaSource* src, OSV_GLOB
  * `out` receives straight RGBA in whatever encoding the source carries (the
  * function is colour agnostic); alpha is the sampled alpha unless
  * fillAlphaOne is set. */
-OSV_FN void osvReframeEquirectPixel(OSV_PRIVATE const OsvReframeParams* p, OSV_PRIVATE const OsvRgbaSource* src,
+OSV_FN void osvReframeEquirectPixel(OSV_CONST const OsvReframeParams* p, OSV_CONST const OsvRgbaSource* src,
                                     OSV_GLOBAL const void* pixels, int px, int py, OSV_PRIVATE float out[4]) {
     if (!out) {
         return;

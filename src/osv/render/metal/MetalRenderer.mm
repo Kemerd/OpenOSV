@@ -309,8 +309,12 @@ struct MetalRenderer::Impl {
     /// decimate into seamLow, blur along x into the scratch buffer, along y
     /// back into seamLow.  A serial compute encoder runs dispatches in order,
     /// so the stitch encoded after them reads the finished table.
-    Status encodeSeamLow(id<MTLComputeCommandEncoder> encoder, const OsvRenderParams& p, std::size_t floats) {
-        OSV_TRY(seamLowScratch.ensure(device, floats * sizeof(float)));
+    ///
+    /// The caller has already sized seamLow AND seamLowScratch for `p`.  This
+    /// returns void on purpose: nothing may fail while an encoder is open,
+    /// because Metal aborts the process when an encoder is released without
+    /// endEncoding.
+    void encodeSeamLow(id<MTLComputeCommandEncoder> encoder, const OsvRenderParams& p) {
         const NSUInteger w = static_cast<NSUInteger>(p.seamLowW);
         const NSUInteger h = static_cast<NSUInteger>(p.seamLowH);
         // ---- stage 1: decimate ------------------------------------------------
@@ -333,7 +337,6 @@ struct MetalRenderer::Impl {
         };
         blurPass(seamLow.buffer, seamLowScratch.buffer, 1);
         blurPass(seamLowScratch.buffer, seamLow.buffer, 0);
-        return okStatus();
     }
 };
 
@@ -398,12 +401,18 @@ Result<std::unique_ptr<MetalRenderer>> MetalRenderer::create(int deviceIndex) {
 }
 
 Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
+    ImageRGBAf image;
+    OSV_TRY(renderInto(job, image));
+    return image;
+}
+
+Status MetalRenderer::renderInto(const RenderJob& job, ImageRGBAf& image) {
     if (!job.valid()) {
-        return Error{ErrorCode::InvalidArgument, "MetalRenderer: invalid render job"};
+        return failStatus(ErrorCode::InvalidArgument, "MetalRenderer: invalid render job");
     }
     // CUDA device addresses mean nothing to a Metal device.
     if (job.planesOnDevice[0] || job.planesOnDevice[1]) {
-        return Error{ErrorCode::InvalidArgument, "MetalRenderer: the lens frames are CUDA device frames"};
+        return failStatus(ErrorCode::InvalidArgument, "MetalRenderer: the lens frames are CUDA device frames");
     }
     Impl& impl = *m_impl;
     std::lock_guard<std::mutex> lock(impl.mutex);
@@ -427,10 +436,17 @@ Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
                 ? seamLowTableFloats(job.params)
                 : 0;
         OSV_TRY(impl.seamLow.ensure(impl.device, std::max<std::size_t>(lowFloats, 1) * sizeof(float)));
+        // The blur's middle pass is allocated here too, before the encoder
+        // exists: an allocation that fails below would leave it open.
+        if (lowFloats > 0) {
+            OSV_TRY(impl.seamLowScratch.ensure(impl.device, lowFloats * sizeof(float)));
+        }
 
         // ---- output -------------------------------------------------------------
-        OSV_TRY_ASSIGN(ImageRGBAf image, ImageRGBAf::create(static_cast<std::uint32_t>(job.params.outW),
-                                                            static_cast<std::uint32_t>(job.params.outH)));
+        // Reuse the caller's allocation: the memcpy at the end overwrites every
+        // byte, so zero-filling a fresh image for each frame would be waste.
+        OSV_TRY(image.reshape(static_cast<std::uint32_t>(job.params.outW),
+                              static_cast<std::uint32_t>(job.params.outH)));
         const std::size_t outBytes = image.data.size() * sizeof(float);
         OSV_TRY(impl.out.ensure(impl.device, outBytes));
         const int outPitchFloats = job.params.outW * 4;
@@ -438,14 +454,15 @@ Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
         // ---- encode ---------------------------------------------------------------
         id<MTLCommandBuffer> commands = [impl.queue commandBuffer];
         if (commands == nil) {
-            return Error{ErrorCode::Gpu, "Metal: cannot create a command buffer"};
+            return failStatus(ErrorCode::Gpu, "Metal: cannot create a command buffer");
         }
         id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
         if (encoder == nil) {
-            return Error{ErrorCode::Gpu, "Metal: cannot create a compute encoder"};
+            return failStatus(ErrorCode::Gpu, "Metal: cannot create a compute encoder");
         }
+        // No early return from here to endEncoding (see encodeSeamLow).
         if (lowFloats > 0) {
-            OSV_TRY(impl.encodeSeamLow(encoder, job.params, lowFloats));
+            impl.encodeSeamLow(encoder, job.params);
         }
         [encoder setComputePipelineState:impl.stitch];
         [encoder setBuffer:impl.params.buffer offset:0 atIndex:kBufParams];
@@ -468,10 +485,11 @@ Result<ImageRGBAf> MetalRenderer::render(const RenderJob& job) {
         [commands commit];
         [commands waitUntilCompleted];
         if ([commands status] != MTLCommandBufferStatusCompleted) {
-            return Error{ErrorCode::Gpu, "Metal: the render failed: " + utf8([[commands error] localizedDescription])};
+            return failStatus(ErrorCode::Gpu,
+                              "Metal: the render failed: " + utf8([[commands error] localizedDescription]));
         }
         std::memcpy(image.data.data(), impl.out.contents(), outBytes);
-        return image;
+        return okStatus();
     }
 }
 

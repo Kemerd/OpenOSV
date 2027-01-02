@@ -14,7 +14,11 @@
  * standard library and pins the address-space macros:
  *
  *   OSV_GLOBAL   device   - frame planes, tables, output
- *   OSV_PRIVATE  thread   - parameter blocks and small per-pixel arrays
+ *   OSV_PRIVATE  thread   - small per-pixel arrays and structs on the stack
+ *   OSV_CONST    constant - the kernel's read-only parameter block, read in
+ *                           place from the bound buffer.  OsvRenderParams is
+ *                           over 3 KB: copied to the stack of every thread it
+ *                           would cost far more memory traffic than the frame.
  *
  * Numerical policy: the transcendental functions come from metal::precise
  * (the IEEE-conforming versions, whatever the library's fast-math setting),
@@ -29,6 +33,7 @@ using namespace metal;
 #define OSV_HD static inline
 #define OSV_GLOBAL device
 #define OSV_PRIVATE thread
+#define OSV_CONST constant
 
 /* ---- C99 float math -> Metal ------------------------------------------- */
 #define sqrtf(x) metal::precise::sqrt((float)(x))
