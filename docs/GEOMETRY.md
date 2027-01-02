@@ -37,6 +37,12 @@ sample clip this gives the master axis within 1.5 degrees of +Y, the slave
 axis of -Y, and both image-down directions of -Z. The transposed reading drops
 the seam correlation from 0.85 to below 0.6 (`test_seam`).
 
+Two cameras have it built from the record's Euler angles instead,
+`q = qY(yaw) * qZ(roll) * qX(pitch)`: the Avata 360, which writes no
+`cam_extri_q`, and the Osmo 360 II, whose `cam_extri_q` is relative to its
+master lens (`docs/FORMAT.md`). All three end up in the same body: master on
++Y, slave on -Y, the seam plane square to them.
+
 ## Sensor to stream scaling
 
 The 6K stream (3000 px) is the central 3776 px of the 3840 px calibration
@@ -45,6 +51,16 @@ frame scaled by 0.794492. `f_stream = digital_focal_length` (829.3612) and
 the seam by 4.25 degrees; `test_seam` asserts the NCC drop. 8K uses scale 1.0;
 4K derives the scale from `digital_focal_length / fx` and is flagged
 unverified in `FormatInfo::notes`.
+
+That crop belongs to the original Osmo 360, which records a
+`digital_focal_length` in every clip seen so far. A clip that records none is
+taken to show the whole sensor, `scale = streamW / sensorW`, flagged
+unverified. On a 6K clip of the Osmo 360 II the overlap correlation peaks at
+0.7833 and 0.7811 on two frames (3000 / 3840 = 0.78125; the 3776 px crop would
+be 0.7945), its 960 px `.LRF` halves correlate at 960 / 3840 and not at 960 /
+3776, and its 8K streams, like the Avata 360's, are 1:1. Its 4K and the Avata
+360's `.LRF` have not been measured. With the wrong crop each lens was 1.8
+degrees off at the seam.
 
 ## Field of view and blending
 
@@ -179,11 +195,34 @@ levelling. An airborne clip measures its flight, not gravity, and is reported
 without a verdict. `--attitude-convention` still exposes the 16 plain
 readings (order x sense x up in {y, z, ny, nz}) and each with `-rig`; pitch
 and roll dynamics beyond a car's are not yet verified against image truth.
-On the Avata 360, the IMU records the aircraft frame (`world <- aircraft`)
-while the lens extrinsics are in the camera body frame (`aircraft <- body` is
-`productMount(Avata360)^T`, a 90° x 90° rotation that no pure axis-relabelling
-conjugation `K * R * K^T` can express, which is why testing the 16 conventions
-alone left up 141° or 36° off). `AttitudeTrack::build` right-multiplies by
-`productMount(schema)^T` when `rigAxes` is set (`R_wb = R_aircraft * M^T`), so
-`levellingMount` and all five stabilisation modes work with the aircraft's
-stored attitude (`docs/FORMAT.md`).
+
+All of this was measured on the Osmo 360. The other two cameras write the same
+messages, and their reading differs by how the IMU sits in the body, which is
+**not verified on footage** for either. `AttitudeTrack::build` right-multiplies
+the reading by `productMount(schema)^T` when `rigAxes` is set (`R_wb = R_mounted
+* M^T`), which takes the IMU to sit in the product's mounted frame, and
+`levellingMount` and all five stabilisation modes work with the result
+(`docs/FORMAT.md`).
+
+* **Avata 360**: the mounted frame is the aircraft's. One near-static clip,
+  yawed about 37 degrees, has been compared with DJI Studio's output: the
+  plain reading put up 141 degrees off, the best of the 16 conventions 36.7.
+  At that yaw this assumption predicts 37 and 37, an IMU fixed to the lenses
+  143 and 37, so the second fits better unless the two headings start from
+  different zeros. A clip that visibly tilts, rendered with Horizon Lock on
+  and off, would decide it. Until then the reading stays as it is.
+* **Osmo 360 II**: the mounted frame is half a turn about the vertical from
+  the body (right -X, forward -Y, up +Z). This is the reading its clips had
+  while they were taken for an Avata 360's, restated in the body they have
+  now, and it has been reported to level them. An IMU aligned with the lenses
+  as on the Osmo 360 would make it the identity instead; under this reading
+  such a camera would show twice its tilt with Horizon Lock on.
+
+Because the Osmo 360 II's mount is not the identity though its lenses are
+level, `levellingMount` measures its track with the body turned a quarter turn
+about the right axis, where upright and upside down are told apart the way a
+lens-up and a lens-down rig are, so the view does not turn round when
+stabilisation is switched on. `test_attitude` opens the same clip both ways
+and holds every view ray, in every mode, upright, upside down and on its side,
+to the same lens and within 1.5 degrees; the difference is the camera's own
+roll, pitch and yaw in the body (1.1 degrees), which the old reading lacked.

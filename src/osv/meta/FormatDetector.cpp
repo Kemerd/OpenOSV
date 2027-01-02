@@ -131,7 +131,7 @@ Result<FormatInfo> FormatDetector::detect(const OsvFile& file, const MetadataTra
         info.sensorH = clip->sensorH;
         info.digitalFocalLength = clip->digitalFocalLength;
         if (info.digitalFocalLength <= 0.0f) {
-            info.notes.push_back("digital focal length missing; stream scaling must be derived from the calibration");
+            info.notes.push_back("digital focal length missing; the stream is taken to show the whole sensor");
         }
     } else {
         info.notes.push_back("no ClipMeta: sensor size and digital focal length unknown");

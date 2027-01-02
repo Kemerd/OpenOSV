@@ -9,11 +9,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "PbWriter.h"
+#include "SynthOsmo360II.h"
 #include "TestSample.h"
 
 #include "osv/core/ByteSpan.h"
 #include "osv/meta/CalibrationSelector.h"
 #include "osv/meta/DjmdDecoder.h"
+#include "osv/meta/MetaJson.h"
 #include "osv/meta/ProtoTree.h"
 #include "osv/meta/ProtoWire.h"
 #include "osv/meta/Types.h"
@@ -26,108 +29,9 @@
 using namespace osv;
 using namespace osv::meta;
 using Catch::Matchers::WithinRel;
+using osvtest::Pb;
 
 namespace {
-
-// -----------------------------------------------------------------------------
-//  Minimal protobuf encoder (independent of the library's decoder)
-// -----------------------------------------------------------------------------
-
-/// Builds a serialised message byte by byte.  Every method appends and
-/// returns *this so messages can be written as one expression.
-struct Pb {
-    std::vector<std::uint8_t> b;
-
-    /// Raw base-128 varint.
-    Pb& varint(std::uint64_t v) {
-        do {
-            std::uint8_t byte = static_cast<std::uint8_t>(v & 0x7Fu);
-            v >>= 7;
-            if (v != 0) {
-                byte |= 0x80u;
-            }
-            b.push_back(byte);
-        } while (v != 0);
-        return *this;
-    }
-    /// Field tag (number << 3 | wire).
-    Pb& tag(std::uint32_t number, unsigned wire) { return varint((static_cast<std::uint64_t>(number) << 3) | wire); }
-    /// Varint field.
-    Pb& vint(std::uint32_t number, std::uint64_t v) { return tag(number, 0).varint(v); }
-    /// Fixed32 field from raw bits.
-    Pb& fixed32(std::uint32_t number, std::uint32_t bits) {
-        tag(number, 5);
-        for (int i = 0; i < 4; ++i) {
-            b.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
-        }
-        return *this;
-    }
-    /// Fixed32 float field.
-    Pb& f32(std::uint32_t number, float f) {
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &f, sizeof(bits));
-        return fixed32(number, bits);
-    }
-    /// Fixed64 field from raw bits.
-    Pb& fixed64(std::uint32_t number, std::uint64_t bits) {
-        tag(number, 1);
-        for (int i = 0; i < 8; ++i) {
-            b.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
-        }
-        return *this;
-    }
-    /// Fixed64 double field.
-    Pb& f64(std::uint32_t number, double d) {
-        std::uint64_t bits = 0;
-        std::memcpy(&bits, &d, sizeof(bits));
-        return fixed64(number, bits);
-    }
-    /// Length-delimited field from raw bytes.
-    Pb& bytes(std::uint32_t number, const std::vector<std::uint8_t>& payload) {
-        tag(number, 2).varint(payload.size());
-        b.insert(b.end(), payload.begin(), payload.end());
-        return *this;
-    }
-    /// String field.
-    Pb& str(std::uint32_t number, const std::string& s) {
-        return bytes(number, std::vector<std::uint8_t>(s.begin(), s.end()));
-    }
-    /// Embedded message field.
-    Pb& msg(std::uint32_t number, const Pb& inner) { return bytes(number, inner.b); }
-    /// Deprecated group: start tag, inner fields, end tag.
-    Pb& group(std::uint32_t number, const Pb& inner) {
-        tag(number, 3);
-        b.insert(b.end(), inner.b.begin(), inner.b.end());
-        return tag(number, 4);
-    }
-    /// Packed floats (one length-delimited element).
-    Pb& packedFloats(std::uint32_t number, const std::vector<float>& values) {
-        std::vector<std::uint8_t> payload;
-        for (const float f : values) {
-            std::uint32_t bits = 0;
-            std::memcpy(&bits, &f, sizeof(bits));
-            for (int i = 0; i < 4; ++i) {
-                payload.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
-            }
-        }
-        return bytes(number, payload);
-    }
-    /// Packed varints (one length-delimited element).
-    Pb& packedVarints(std::uint32_t number, const std::vector<std::uint64_t>& values) {
-        Pb inner;
-        for (const std::uint64_t v : values) {
-            inner.varint(v);
-        }
-        return bytes(number, inner.b);
-    }
-    /// Append raw bytes verbatim (for deliberately malformed input).
-    Pb& raw(std::initializer_list<std::uint8_t> bytesIn) {
-        b.insert(b.end(), bytesIn.begin(), bytesIn.end());
-        return *this;
-    }
-
-    [[nodiscard]] ByteSpan span() const { return ByteSpan(b); }
-};
 
 /// Scan every field of `span` into a vector (helper for the tests).
 std::vector<ProtoField> scanAll(ByteSpan span, bool* failed = nullptr) {
@@ -1386,12 +1290,147 @@ TEST_CASE("The Avata 360 schema: calibration, focal length, colour mode and atti
         REQUIRE(djmdSchemaForProto("dvtm_avata360.proto") == DjmdSchema::Avata360);
         REQUIRE(djmdSchemaForProto("DVTM_Avata360_v2.proto") == DjmdSchema::Avata360);
         REQUIRE(djmdSchemaForProto("avata360") == DjmdSchema::Avata360);
+        // The Osmo 360 II the same way.
+        REQUIRE(djmdSchemaForProto(kOsmo360IIProtoFile) == DjmdSchema::Osmo360II);
+        REQUIRE(djmdSchemaForProto("dvtm_oq102.proto") == DjmdSchema::Osmo360II);
+        REQUIRE(djmdSchemaForProto("DVTM_Oq102_v2.proto") == DjmdSchema::Osmo360II);
         // Anything else is the default, the Osmo 360: the layout check takes
         // it from there.
-        REQUIRE(djmdSchemaForProto("dvtm_oq102.proto") == DjmdSchema::Osmo360);
+        REQUIRE(djmdSchemaForProto("dvtm_oq103.proto") == DjmdSchema::Osmo360);
         REQUIRE(djmdSchemaForProto("dvtm_avata.proto") == DjmdSchema::Osmo360);
         REQUIRE(std::string(djmdSchemaName(DjmdSchema::Avata360)) == "Avata 360");
+        REQUIRE(std::string(djmdSchemaName(DjmdSchema::Osmo360II)) == "Osmo 360 II");
         REQUIRE(std::string(djmdSchemaName(static_cast<DjmdSchema>(200))) == "Unknown");
+    }
+}
+
+TEST_CASE("The Osmo 360 II schema: the Avata numbering, lens extrinsics from the Euler angles", "[meta][proto]") {
+    namespace ii = osvtest::osmo360ii;
+    const auto decodeFirst = [](const Pb& sample) {
+        const Result<ProductMeta> decoded = DjmdDecoder::decode(sample.span());
+        REQUIRE(decoded.ok());
+        REQUIRE(decoded.value().clip.has_value());
+        REQUIRE(decoded.value().stream.has_value());
+        REQUIRE(decoded.value().frame.has_value());
+        return decoded.value();
+    };
+    /// The body direction lens record `d` looks along: R(q)^T * (0, 0, 1).
+    const auto axisOf = [](const DewarpParams& d) {
+        return d.camExtriQ.toQuatdWXYZ().normalized().toMatrix().transposed() * Vec3d{0.0, 0.0, 1.0};
+    };
+    /// The stored quaternion of a record is exactly what the camera wrote.
+    const auto isStored = [](const Quaternion& q, const ii::LensRecord& r) {
+        return q.present && q.w == r.qw && q.x == r.qx && q.y == r.qy && q.z == r.qz;
+    };
+
+    SECTION("Known by its name, every message in the Avata numbering") {
+        const ProductMeta p = decodeFirst(ii::firstSample(kOsmo360IIProtoFile));
+        REQUIRE(p.schema == DjmdSchema::Osmo360II);
+        // ClipMeta: 8 is the IMU rate, 12 the sensor; no focal length at all.
+        REQUIRE(p.clip->imuSamplingRate == 1000);
+        REQUIRE(p.clip->sensorW == 3840);
+        REQUIRE(p.clip->digitalFocalLength == 0.0f);
+        // StreamMeta: the colour mode at 2.4 (Normal, recorded), fov at 4.
+        REQUIRE(p.stream->colorMode == ColorMode::Normal);
+        REQUIRE(p.stream->present.test(4));
+        REQUIRE(p.stream->fovType == 3);
+        // FrameMeta: the attitude at 22.
+        REQUIRE(p.frame->camera.attitude.present);
+        REQUIRE(p.frame->camera.attitude.w == ii::kFirstAttitude.w);
+        // No line about a numbering the name did not give away, no line that
+        // claims the quaternion was missing: one line, saying what it is.
+        REQUIRE(p.warnings.size() == 1);
+        REQUIRE(p.warnings[0].find("numbering") == std::string::npos);
+        REQUIRE(p.warnings[0].find("no cam_extri_q") == std::string::npos);
+        REQUIRE(p.warnings[0].find("2 record(s) write cam_extri_q relative to the master lens") != std::string::npos);
+        REQUIRE(p.warnings[0].find("Osmo 360 II") != std::string::npos);
+    }
+
+    SECTION("Both lenses come from the angles, square to the seam plane") {
+        const ProductMeta p = decodeFirst(ii::firstSample(kOsmo360IIProtoFile));
+        const DewarpParams* slave = p.stream->dewarp.get(PanoDewarpParams::NativeRefineSlave);
+        const DewarpParams* master = p.stream->dewarp.get(PanoDewarpParams::NativeRefineMaster);
+        REQUIRE(slave != nullptr);
+        REQUIRE(master != nullptr);
+        REQUIRE(slave->hasCore());
+        REQUIRE(master->hasCore());
+        REQUIRE(slave->camExtriQFromEuler);
+        REQUIRE(master->camExtriQFromEuler);
+        // The Osmo 360's own body: master lens on +Y, slave lens on -Y.
+        REQUIRE(rad2deg(axisOf(*master).angleTo(Vec3d{0.0, 1.0, 0.0})) < 0.5);
+        REQUIRE(rad2deg(axisOf(*slave).angleTo(Vec3d{0.0, -1.0, 0.0})) < 0.5);
+        // What the camera wrote is kept beside it, for the probe ...
+        REQUIRE(isStored(slave->camExtriQRecorded, ii::kSlave));
+        REQUIRE(isStored(master->camExtriQRecorded, ii::kMaster));
+        REQUIRE(toJson(*slave).contains("camExtriQRecorded"));
+        // ... and it agrees with the angles once it is read as what it is,
+        // master lens -> lens: euler(slave) * euler(master)^-1.
+        const Quatd relative = slave->camExtriQ.toQuatdWXYZ().normalized() *
+                               master->camExtriQ.toQuatdWXYZ().normalized().conj();
+        REQUIRE(rad2deg(relative.normalized().angleTo(slave->camExtriQRecorded.toQuatdWXYZ().normalized())) < 0.01);
+        // The IMU quaternion is carried through untouched.
+        REQUIRE(master->camImuExtriQ.present);
+        REQUIRE(master->camImuExtriQ.y == -0.5f);
+        // A slot the camera never filled stays an empty slot.
+        REQUIRE(p.stream->dewarp.get(PanoDewarpParams::LensGuardsSlave) == nullptr);
+        REQUIRE(p.stream->dewarp.get(PanoDewarpParams::LensGuardsMaster) == nullptr);
+    }
+
+    SECTION("Every other camera keeps the quaternion it wrote") {
+        // The very same records under the Avata 360's name, and under a name
+        // nobody knows: an Avata 360 by its layout, as before this camera was
+        // known.  The stored quaternion stands, and only the unknown name
+        // gets a line.
+        for (const char* proto : {kAvata360ProtoFile, "dvtm_drone.proto"}) {
+            INFO(proto);
+            const ProductMeta p = decodeFirst(ii::firstSample(proto));
+            REQUIRE(p.schema == DjmdSchema::Avata360);
+            const DewarpParams* slave = p.stream->dewarp.get(PanoDewarpParams::NativeRefineSlave);
+            const DewarpParams* master = p.stream->dewarp.get(PanoDewarpParams::NativeRefineMaster);
+            REQUIRE(slave != nullptr);
+            REQUIRE(master != nullptr);
+            REQUIRE_FALSE(slave->camExtriQFromEuler);
+            REQUIRE_FALSE(master->camExtriQFromEuler);
+            REQUIRE(isStored(slave->camExtriQ, ii::kSlave));
+            REQUIRE(isStored(master->camExtriQ, ii::kMaster));
+            REQUIRE_FALSE(slave->camExtriQRecorded.present);
+            REQUIRE_FALSE(toJson(*slave).contains("camExtriQRecorded"));
+            REQUIRE(p.warnings.size() == (std::string(proto) == kAvata360ProtoFile ? 0u : 1u));
+        }
+        // The Osmo 360's own numbering, with angles beside the quaternion
+        // (makeDewarp writes the slave's into both records).
+        const Result<ProductMeta> osmo = DjmdDecoder::decode(makeProductMeta().span());
+        REQUIRE(osmo.ok());
+        REQUIRE(osmo.value().schema == DjmdSchema::Osmo360);
+        const DewarpParams* master = osmo.value().stream->dewarp.get(PanoDewarpParams::NativeRefineMaster);
+        REQUIRE(master != nullptr);
+        REQUIRE_FALSE(master->camExtriQFromEuler);
+        REQUIRE(master->camExtriQ.w == 0.7036960f);
+        REQUIRE_FALSE(master->camExtriQRecorded.present);
+    }
+
+    SECTION("Without the angles the quaternion stays and the clip says so") {
+        const ProductMeta p = decodeFirst(ii::firstSample(kOsmo360IIProtoFile, ii::kFirstAttitude, false));
+        REQUIRE(p.schema == DjmdSchema::Osmo360II);
+        const DewarpParams* slave = p.stream->dewarp.get(PanoDewarpParams::NativeRefineSlave);
+        REQUIRE(slave != nullptr);
+        REQUIRE_FALSE(slave->camExtriQFromEuler);
+        REQUIRE(isStored(slave->camExtriQ, ii::kSlave));
+        REQUIRE(p.warnings.size() == 1);
+        REQUIRE(p.warnings[0].find("carry no Euler angles") != std::string::npos);
+    }
+
+    SECTION("The name does not override the Osmo 360's layout") {
+        // An Osmo 360 II name over a sample in the original's numbering: the
+        // layout check finds the calibration there and reads it as such.
+        Pb product;
+        product.msg(1, Pb().msg(1, Pb().str(1, kOsmo360IIProtoFile)));
+        const Quaternion q{0.7036960f, 0.7103991f, -0.0046943f, -0.0110939f, true};
+        product.msg(2, Pb().msg(6, Pb().msg(1, makeDewarp(1043.0f, 1042.9f, 1908.8f, 1918.7f, true, q))));
+        const Result<ProductMeta> decoded = DjmdDecoder::decode(product.span());
+        REQUIRE(decoded.ok());
+        REQUIRE(decoded.value().schema == DjmdSchema::Osmo360);
+        REQUIRE_FALSE(decoded.value().stream->dewarp.get(1)->camExtriQFromEuler);
     }
 }
 

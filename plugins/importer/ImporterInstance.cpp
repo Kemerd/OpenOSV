@@ -2153,11 +2153,11 @@ void ImporterInstance::rebuildStabilization() {
     if (m_stabParams.mode == geom::StabilizationMode::Off) {
         return;
     }
-    // A product whose stored attitude has no verified reading is not
-    // levelled by it: on the Avata 360 the default reading puts up 141 deg
-    // from the true up (measured against DJI Studio's output), and a view
-    // levelled by that is upside down.  The product mount keeps the view
-    // facing forward and the sky up instead.
+    // A product without a reading of its stored attitude is not levelled by
+    // it: a wrong one can put the view upside down.  The product mount keeps
+    // it facing forward with the sky up instead.  Every known product has a
+    // reading; whether footage has confirmed it is another matter
+    // (geom::attitudeReadingSeenOnFootage), and `osvtool probe` says so.
     if (!geom::attitudeReadingVerified(m_track.schema())) {
         PluginLog::oncef("stab-unverified-attitude", PluginLog::Level::Warn,
                          "stabilisation: '{}': the {} attitude reading is unverified on footage; stabilisation "
@@ -2218,9 +2218,12 @@ void ImporterInstance::rebuildStabilization() {
     // How the rig is mounted, from the whole track: identity for a camera
     // held lenses-level (every Osmo 360 clip), a quarter turn for one flown
     // lens-up / lens-down (the Avata 360), whose heading would otherwise sit
-    // in gimbal lock.
-    m_stabParams.mount = geom::levellingMount(perFrame, m_attitude->worldUp());
-    if (m_stabParams.mount.distance(Mat3d::identity()) > 0.0) {
+    // in gimbal lock.  The Osmo 360 II keeps the forward of its product
+    // mount, which is not the identity though its lenses are level, so the
+    // line below asks the plain measurement: that one leaves the identity
+    // exactly when the lens axis (+Y) is the vertical one, on every camera.
+    m_stabParams.mount = geom::levellingMount(perFrame, m_attitude->worldUp(), m_track.schema());
+    if (geom::levellingMount(perFrame, m_attitude->worldUp()).distance(Mat3d::identity()) > 0.0) {
         PluginLog::info("stabilisation: '{}': the lens axes are vertical over the clip; levelling takes its heading "
                         "from the body's horizontal axis",
                         m_path.filename().string());

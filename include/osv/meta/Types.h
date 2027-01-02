@@ -73,12 +73,14 @@ enum class EisStatus : std::int32_t {
 /// same thing whichever camera wrote the clip.
 enum class DjmdSchema : std::uint8_t {
     Osmo360 = 0,   ///< dvtm_oq101.proto: the numbering this file documents (the default).
-    Avata360 = 1   ///< dvtm_AVATA360.proto: same messages, other field numbers (DjmdDecoder.cpp).
+    Avata360 = 1,  ///< dvtm_AVATA360.proto: same messages, other field numbers (DjmdDecoder.cpp).
+    Osmo360II = 2  ///< dvtm_OQ102.proto: the Avata 360's numbering, a handheld body (DjmdDecoder.cpp).
 };
 
 /// ClipMetaHeader.proto_file_name of each known schema.
 inline constexpr const char* kOsmo360ProtoFile = "dvtm_oq101.proto";
 inline constexpr const char* kAvata360ProtoFile = "dvtm_AVATA360.proto";
+inline constexpr const char* kOsmo360IIProtoFile = "dvtm_OQ102.proto";
 
 /// The schema a ClipMetaHeader.proto_file_name names.  Anything unrecognised
 /// (including an empty name) is read with the Osmo 360 numbering, which is
@@ -89,7 +91,7 @@ inline constexpr const char* kAvata360ProtoFile = "dvtm_AVATA360.proto";
 [[nodiscard]] const char* colorModeName(ColorMode mode) noexcept;
 [[nodiscard]] const char* extriLensModeName(ExtriLensMode mode) noexcept;
 [[nodiscard]] const char* eisStatusName(EisStatus status) noexcept;
-/// "Osmo 360" / "Avata 360".
+/// "Osmo 360" / "Avata 360" / "Osmo 360 II".
 [[nodiscard]] const char* djmdSchemaName(DjmdSchema schema) noexcept;
 
 // -----------------------------------------------------------------------------
@@ -120,22 +122,28 @@ struct DewarpParams {
     float xi = 0.0f;                    ///< 9  unified-model parameter (unused: 0)
     std::uint32_t width = 0;            ///< 10 calibration frame width (3840)
     std::uint32_t height = 0;           ///< 11 calibration frame height (3840)
-    float yaw = 0.0f;                   ///< 12 Euler yaw   (deg, informational only)
-    float pitch = 0.0f;                 ///< 13 Euler pitch (deg, informational only)
-    float roll = 0.0f;                  ///< 14 Euler roll  (deg, informational only)
+    float yaw = 0.0f;                   ///< 12 Euler yaw   (deg; see camExtriQFromEuler)
+    float pitch = 0.0f;                 ///< 13 Euler pitch (deg; see camExtriQFromEuler)
+    float roll = 0.0f;                  ///< 14 Euler roll  (deg; see camExtriQFromEuler)
     std::vector<float> p;               ///< 20 tangential terms (p1, p2)
     std::vector<float> q;               ///< 21 quaternion as 4 floats (copy of cam_extri_q)
     std::vector<float> occlusionPtX;    ///< 22 occlusion polygon x (calibration px)
     std::vector<float> occlusionPtY;    ///< 23 occlusion polygon y
     float lensModel = 0.0f;             ///< 24 lens model id (8.0 on Osmo 360)
     float temperature = 0.0f;           ///< 25 calibration temperature (-1000 = unset)
-    Quaternion camImuExtriQ;            ///< 26 camera->IMU quaternion (absent on Osmo 360)
+    Quaternion camImuExtriQ;            ///< 26 camera->IMU quaternion (absent on the Osmo 360; the 360 II writes it)
     std::vector<float> tangentCoeff;    ///< 27 tangential coefficients (duplicate of p)
     Quaternion camExtriQ;               ///< 28 body->lens quaternion (w,x,y,z)
-    /// True when field 28 was not in the record and camExtriQ was built from
-    /// the Euler fields 12 / 13 / 14 (DjmdDecoder::decodeDewarp).  The Avata
-    /// 360 writes its lens extrinsic only that way.
+    /// True when camExtriQ was built from the Euler fields 12 / 13 / 14
+    /// instead of read from field 28.  Two cameras need it: the Avata 360,
+    /// which writes its lens extrinsic only as angles
+    /// (DjmdDecoder::decodeDewarp), and the Osmo 360 II, whose field 28 is
+    /// not body->lens at all (DjmdDecoder::decodeStreamMeta).
     bool camExtriQFromEuler = false;
+    /// Field 28 as the file holds it, kept when the Euler angles replaced
+    /// it: on the Osmo 360 II that is master lens -> lens.  Not present on
+    /// any record whose camExtriQ is the camera's own.
+    Quaternion camExtriQRecorded;
     bool camImuCaliEnable = false;      ///< 29
     bool tempCompenEnable = false;      ///< 30
     float tempCompenK = 0.0f;           ///< 31
@@ -246,7 +254,7 @@ struct StreamMeta {
     std::int32_t type = 0;                                  ///< 1.2 (0 video, 1 audio)
     std::string name;                                       ///< 1.3 ("video")
     VideoInfo video;                                        ///< 3
-    ColorMode colorMode = ColorMode::Unknown;               ///< 4.1, or 2.4.1 (camera_stream_meta) on the Avata 360
+    ColorMode colorMode = ColorMode::Unknown;               ///< 4.1, or 2.4.1 (camera_stream_meta) on the Avata 360 and the Osmo 360 II
     std::int32_t fovType = 0;                               ///< 5.1 (3 = WIDE)
     PanoDewarpParams dewarp;                                ///< 6
     ExtriLensMode extriLensMode = ExtriLensMode::Native;    ///< 7.1

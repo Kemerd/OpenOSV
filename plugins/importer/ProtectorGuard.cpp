@@ -145,9 +145,17 @@ std::optional<geom::ProtectorDirection> parseDirection(const std::string& token)
     return std::nullopt;
 }
 
+/// Version of a cache line, its first field.  A verdict is scored through the
+/// clip's lens rig but keyed on the file alone, so a build that reads a
+/// camera's rig differently has to raise this or the clip keeps the verdict
+/// of the old rig.  "2": the Osmo 360 II's lens extrinsics come from its Euler
+/// angles, which moved its seam plane; each clip is measured once more.
+constexpr const char* kCacheLineVersion = "2";
+
 /// Load every well-formed line of the disk cache into `s.verdicts`.  Lines:
-///   1 <TAB> size <TAB> mtime <TAB> direction <TAB> ncc0 <TAB> ncc1 <TAB> ncc2 <TAB> path
-/// Anything malformed (a truncated last line, a future version) is skipped.
+///   2 <TAB> size <TAB> mtime <TAB> direction <TAB> ncc0 <TAB> ncc1 <TAB> ncc2 <TAB> path
+/// Anything malformed or of another version (a truncated last line, a line of
+/// an older or newer build) is skipped.
 void loadDisk(GuardState& s) noexcept {
     s.diskLoaded = true;
     try {
@@ -175,7 +183,7 @@ void loadDisk(GuardState& s) noexcept {
                 f.push_back(line.substr(start, tab - start));
                 start = tab + 1;
             }
-            if (f.size() != 7 || f[0] != "1" || start >= line.size()) {
+            if (f.size() != 7 || f[0] != kCacheLineVersion || start >= line.size()) {
                 continue;
             }
             const auto dir = parseDirection(f[3]);
@@ -220,8 +228,8 @@ void appendDisk(const FileKey& key, const Verdict& v) noexcept {
         }
         // to_chars, like from_chars on the way in: the file must not depend
         // on the host's locale.
-        std::string text = "1\t" + std::to_string(key.size) + '\t' + std::to_string(key.mtime) + '\t' +
-                           geom::protectorDirectionName(v.direction);
+        std::string text = std::string(kCacheLineVersion) + '\t' + std::to_string(key.size) + '\t' +
+                           std::to_string(key.mtime) + '\t' + geom::protectorDirectionName(v.direction);
         for (const double x : v.ncc) {
             char buf[48] = {};
             const auto r = std::to_chars(buf, buf + sizeof(buf), x, std::chars_format::fixed, 6);

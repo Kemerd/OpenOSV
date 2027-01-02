@@ -3118,7 +3118,9 @@ TEST_CASE("every calibration choice reaches the instance; on the sample they all
         const std::vector<std::string> lines = cacheLines();
         INFO("cache file " << cacheFile.string());
         REQUIRE(lines.size() == 1);
-        CHECK(lines[0].rfind("1\t", 0) == 0);
+        // Version 2 of the line: a verdict an older build scored through its
+        // own reading of the rig is not taken over.
+        CHECK(lines[0].rfind("2\t", 0) == 0);
         CHECK(lines[0].find("\tnone\t") != std::string::npos);
     }
     {

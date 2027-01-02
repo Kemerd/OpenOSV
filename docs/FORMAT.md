@@ -72,7 +72,9 @@ the numbering it gives finds no lens calibration in a `StreamMeta`, every known
 schema is tried and the one under which the `StreamMeta` carries a calibration
 is used for the whole sample, `ClipMeta` and frames included. A camera whose
 firmware spells its schema name some other way therefore still opens, and
-`osvtool probe` notes that the layout, not the name, chose the schema.
+`osvtool probe` notes that the layout, not the name, chose the schema. (The
+Osmo 360 II writes the Avata 360's layout, so only its name tells the two
+apart: under an unknown name its clips read as an Avata 360's.)
 
 The DJI Avata 360 (`dvtm_AVATA360.proto`), where it differs:
 
@@ -107,7 +109,9 @@ What its recorded clips hold (firmware 01.00.02 to 01.00.06, library
   (11/12) is a placeholder, so the native choice falls back through 3/4 (DJI's
   own order) and `osvtool probe` compares the other sets against it.
 * **No `digital_focal_length`** (`ClipMeta.6` is absent): the stream and the
-  calibration are both 3840 px, so the scale is read from the calibration.
+  calibration are both 3840 px, so the scale is 1. A stream of another size
+  without a recorded focal length is taken to show the whole sensor
+  (`docs/GEOMETRY.md`).
 * **No per-frame `camera_attitude` / `camera_acc`** (`FrameMetaOfCamera` holds
   fields 1-19): the fused IMU batch (`FrameMetaOfIMU`, 4 kHz, about 67 samples
   per frame) is the only attitude.
@@ -119,14 +123,48 @@ attitude track and levels about the body's horizontal axis instead
 looks at the ground and the aircraft's nose is the body's -Z (both measured
 against DJI Studio's default view of a recorded clip), so before any attitude
 is read the view is placed in that frame (`productMount`: right -X, forward
--Z, up -Y) and faces forward with the sky up. Because the aircraft's IMU
-records the attitude of the mounted aircraft frame (`world <- aircraft`) while
-the lens extrinsics live in the camera body frame (`aircraft <- body` is
-`productMount(Avata360)^T`), `AttitudeTrack::build` post-multiplies the stored
-rig-axes quaternion by `productMount(schema)^T` (`R_wb = R_aircraft * M^T`),
-which aligns `R_wb * M = R_aircraft` across all five stabilisation modes and
-keeps the body's up vector on `(0, -1, 0)` for `levellingMount` and scene-light
-sky sampling.
+-Z, up -Y) and faces forward with the sky up.
+
+How its IMU sits against the lenses is an assumption, not a measurement. It is
+taken to record the attitude of the aircraft frame (`world <- aircraft`),
+while the lens extrinsics live in the camera body frame (`aircraft <- body` is
+`productMount(Avata360)^T`), so `AttitudeTrack::build` post-multiplies the
+stored rig-axes quaternion by `productMount(schema)^T` (`R_wb = R_aircraft *
+M^T`). That aligns `R_wb * M = R_aircraft` across all five stabilisation modes
+and keeps the body's up vector on `(0, -1, 0)` for `levellingMount` and
+scene-light sky sampling. No clip that visibly tilts has confirmed it, and
+what is known does not fit it well (`docs/GEOMETRY.md`); `osvtool probe` says
+so on every Avata 360 clip.
+
+The DJI Osmo 360 II (`dvtm_OQ102.proto`) numbers every field as the Avata 360
+does. What its recorded clips hold (firmware 01.02.10.30, library 02.01.30,
+6K), where the Osmo 360's differ:
+
+* **`cam_extri_q` is relative to the master lens**, not to the body. In every
+  populated slot pair the master's is the identity and the slave's equals
+  `euler(slave) * euler(master)^-1` to 0.001 degrees, where `euler` is the
+  relation above. Read as body to lens it puts the lens axes on the body's +Z
+  and -Z, a quarter turn away from the +Y and -Y the seam pipeline is built
+  around. The `yaw` / `pitch` / `roll` of the same records are body to lens in
+  the Osmo 360's own frame (master within 0.4 degrees of +Y, image down on
+  -Z), so for this camera, and only for it, the decoder builds the extrinsic
+  from them (`DewarpParams::camExtriQFromEuler`) and keeps what was written in
+  `camExtriQRecorded`. `osvtool probe` prints both.
+* **No `digital_focal_length`** (it reads 0). The streams compared so far show
+  the whole 3840 px sensor, and the others are taken to (`docs/GEOMETRY.md`).
+* **`cam_imu_extri_q` (`DewarpParams` 26) is written**, which the Osmo 360
+  leaves out. It may say how the IMU sits against the lenses; no value has
+  been looked at yet, and nothing reads it but `osvtool probe`.
+* The lens records are in `native_refine` (1/2), `native_refine_far` (3/4) and
+  `native` (11/12), the per-frame `camera_attitude` and `camera_acc` are
+  there, and the IMU batch runs at 1000 Hz.
+
+It is held with its lenses level, so up is the body's +Z. The view faces out
+of the slave lens: `productMount` is half a turn about the vertical (right -X,
+forward -Y, up +Z), and its IMU is taken to sit the same half turn round. That
+is the view and the horizon these clips had while they were read as an Avata
+360's, carried over unchanged, not a finding: whether the IMU is aligned with
+the lenses as on the Osmo 360 is open.
 
 ### Calibration sets and lens accessories
 

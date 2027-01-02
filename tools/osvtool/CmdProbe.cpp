@@ -359,8 +359,18 @@ std::string describeRecord(const osv::meta::DewarpParams& d) {
         std::snprintf(buf, sizeof(buf), " q=(%.5f, %.5f, %.5f, %.5f) %s", static_cast<double>(d.camExtriQ.w),
                       static_cast<double>(d.camExtriQ.x), static_cast<double>(d.camExtriQ.y),
                       static_cast<double>(d.camExtriQ.z),
-                      d.camExtriQFromEuler ? "BUILT FROM EULER (no cam_extri_q written)" : "written (cam_extri_q)");
+                      !d.camExtriQFromEuler          ? "written (cam_extri_q)"
+                      : d.camExtriQRecorded.present ? "BUILT FROM EULER"
+                                                    : "BUILT FROM EULER (no cam_extri_q written)");
         out += buf;
+        // A written quaternion the angles replaced stays in sight: it is what
+        // shows which frame the camera states its extrinsics in.
+        if (d.camExtriQRecorded.present) {
+            std::snprintf(buf, sizeof(buf), " (cam_extri_q (%.5f, %.5f, %.5f, %.5f) is relative to the master lens)",
+                          static_cast<double>(d.camExtriQRecorded.w), static_cast<double>(d.camExtriQRecorded.x),
+                          static_cast<double>(d.camExtriQRecorded.y), static_cast<double>(d.camExtriQRecorded.z));
+            out += buf;
+        }
     } else if (copyUsable) {
         char buf[96] = {};
         std::snprintf(buf, sizeof(buf), " q=(%.5f, %.5f, %.5f, %.5f) from the 4-float copy (field 21)",
@@ -379,6 +389,16 @@ std::string describeRecord(const osv::meta::DewarpParams& d) {
         out += buf;
     } else {
         out += " no euler";
+    }
+    // ---- camera -> IMU, on the cameras that write it -----------------------------------
+    // How the IMU sits against the lenses is what the levelling rests on, and
+    // this is the one field of the file that says anything about it.
+    if (d.camImuExtriQ.present) {
+        char buf[96] = {};
+        std::snprintf(buf, sizeof(buf), " cam_imu_extri_q=(%.5f, %.5f, %.5f, %.5f)",
+                      static_cast<double>(d.camImuExtriQ.w), static_cast<double>(d.camImuExtriQ.x),
+                      static_cast<double>(d.camImuExtriQ.y), static_cast<double>(d.camImuExtriQ.z));
+        out += buf;
     }
     // ---- the fields the camera wrote, by number ---------------------------------------
     std::string fields;
@@ -463,11 +483,14 @@ void describeAttitude(const osv::meta::MetadataTrack& track, json& doc) {
     }
     // ---- the reading and what is done with it -----------------------------------------
     const AutoConvention detected = ConventionProbe::autoDetect(track);
-    const bool verified = attitudeReadingVerified(track.schema());
+    // Two questions with two answers: do the plug-ins level with this
+    // reading, and has anyone checked it against pictures of this product.
+    const bool used = attitudeReadingVerified(track.schema());
+    const bool seenOnFootage = used && attitudeReadingSeenOnFootage(track.schema());
     const Mat3d mount = productMount(track.schema());
     a["autoReading"] = attitudeConventionName(detected.conv);
     a["autoReason"] = safe(detected.reason);
-    a["readingVerified"] = verified;
+    a["readingVerified"] = seenOnFootage;
     a["productMount"] = json::array({mount.m[0], mount.m[1], mount.m[2], mount.m[3], mount.m[4], mount.m[5],
                                      mount.m[6], mount.m[7], mount.m[8]});
     std::printf("  auto reading: %s; %s\n", attitudeConventionName(detected.conv).c_str(), safe(detected.reason).c_str());
@@ -478,8 +501,12 @@ void describeAttitude(const osv::meta::MetadataTrack& track, json& doc) {
                 "(%+.0f,%+.0f,%+.0f)%s\n",
                 right.x, right.y, right.z, forward.x, forward.y, forward.z, up.x, up.y, up.z,
                 mount.distance(Mat3d::identity()) == 0.0 ? " = the body itself" : "");
-    if (verified) {
+    if (seenOnFootage) {
         std::printf("  the %s reading is verified on footage: the plug-ins stabilise and level with it\n",
+                    djmdSchemaName(track.schema()));
+    } else if (used) {
+        std::printf("  the %s reading is NOT verified on footage: the plug-ins stabilise and level with it all the "
+                    "same; a clip that tilts with Horizon Lock on is the one to report\n",
                     djmdSchemaName(track.schema()));
     } else {
         std::printf("  the %s reading is NOT verified on footage: the plug-ins leave stabilisation off and place the "
@@ -1032,6 +1059,15 @@ int runProbe(ProbeOptions opt) {
                         c.sensorW, c.sensorH, static_cast<double>(c.digitalFocalLength),
                         static_cast<double>(c.sensorFps), c.imuSamplingRate, eisStatusName(c.eisStatus),
                         static_cast<unsigned long long>(c.header.clipTimestampUs));
+            // The line time the stabilisation places each frame's attitude by
+            // (osv::geom::sensorReadoutUs); a clip without it reads the
+            // attitude at its frame timestamps.
+            const double readoutMs = osv::geom::sensorReadoutUs(c) / 1000.0;
+            if (readoutMs > 0.0) {
+                std::printf("  lro %u ns per line, sensor readout %.2f ms\n", c.lro, readoutMs);
+            } else {
+                std::printf("  lro %u%s, sensor readout unknown\n", c.lro, c.lro == 0 ? " (not recorded)" : "");
+            }
         }
         if (meta->hasStream()) {
             const StreamMeta& s = meta->stream();

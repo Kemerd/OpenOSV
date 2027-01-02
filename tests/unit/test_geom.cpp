@@ -370,9 +370,10 @@ TEST_CASE("StreamScaling other rules and error handling", "[geom][scaling]") {
     REQUIRE(full.value().scale == 1.0);
     REQUIRE(full.value().verified);
 
-    // LRF half without focal lengths: 1024 / 3776, flagged unverified.
+    // LRF half that records its clip's focal length but has no usable
+    // calibration focal to hold it against: 1024 / 3776, flagged unverified.
     std::vector<std::string> notes;
-    auto lrf = StreamScaling::derive(1024, 1024, 3840, 3840, 0.0, 0.0, std::nullopt, &notes);
+    auto lrf = StreamScaling::derive(1024, 1024, 3840, 3840, kDigitalFocal, 0.0, std::nullopt, &notes);
     REQUIRE(lrf.ok());
     REQUIRE_THAT(lrf.value().scale, Catch::Matchers::WithinAbs(1024.0 / 3776.0, 1e-12));
     REQUIRE_FALSE(lrf.value().verified);
@@ -411,13 +412,13 @@ TEST_CASE("StreamScaling other rules and error handling", "[geom][scaling]") {
     REQUIRE(fourK.value().dstCx == 960.0);
     REQUIRE(fourK.value().srcCx == 1920.0);
 
-    // Fallback without focal lengths: the 3776 px crop prior, flagged
-    // unverified.  (This used to be an error, and a clip missing its
-    // digital_focal_length did not open at all; the next test case covers
-    // the prior in full.)
+    // Without a recorded focal length: the whole sensor, flagged unverified.
+    // (This used to be an error, and a clip missing its digital_focal_length
+    // did not open at all; the next two test cases cover it, and the crop a
+    // recorded but useless one falls back to, in full.)
     auto noFocal = StreamScaling::derive(1920, 1920, 3840, 3840, 0.0, 0.0);
     REQUIRE(noFocal.ok());
-    REQUIRE_THAT(noFocal.value().scale, Catch::Matchers::WithinAbs(1920.0 / 3776.0, 1e-12));
+    REQUIRE_THAT(noFocal.value().scale, Catch::Matchers::WithinAbs(1920.0 / 3840.0, 1e-12));
     REQUIRE_FALSE(noFocal.value().verified);
     // Override wins and is flagged.
     auto forced = StreamScaling::derive(3000, 3000, 3840, 3840, kDigitalFocal, 1043.445, 0.8);
@@ -462,11 +463,63 @@ bool anyNoteHas(const std::vector<std::string>& notes, const char* needle) {
 
 }  // namespace
 
-TEST_CASE("StreamScaling: a clip without usable focal lengths opens on the 3776 px prior", "[geom][scaling]") {
-    // The 4K case (1920 px per lens): no rule keys on its size, so it used to
-    // need digital_focal_length / fx and failed without it.
+TEST_CASE("StreamScaling: a clip that records no focal length shows the whole sensor", "[geom][scaling]") {
+    // The Osmo 360 II writes 0 and the Avata 360 leaves the field out.  Their
+    // streams are taken to be the whole 3840 px sensor at every size: 6K was
+    // measured on the Osmo 360 II (overlap peaks at 0.7833 and 0.7811), its
+    // .LRF half of an 8K clip likewise (960 / 3840 against 960 / 3776), the
+    // Avata 360 at 1:1; the other sizes follow the same rule.
+    struct Mode {
+        const char* name;
+        int lensW;
+    };
+    const Mode modes[] = {{"6K", 3000}, {"LRF half, 960 px", 960}, {"LRF half, 1024 px", 1024}, {"4K", 1920}};
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const Mode& m : modes) {
+        // A garbage value is no more a recorded focal length than a zero is,
+        // and the calibration's own focal changes nothing either way.
+        for (const double dfl : {0.0, nan, inf, -inf, -5.0}) {
+            for (const double fx : {1046.151, 0.0, nan}) {
+                INFO(m.name << " dfl " << dfl << " fx " << fx);
+                std::vector<std::string> notes;
+                auto s = StreamScaling::derive(m.lensW, m.lensW, 3840, 3840, dfl, fx, std::nullopt, &notes);
+                REQUIRE(s.ok());
+                REQUIRE(s.value().scale == static_cast<double>(m.lensW) / 3840.0);
+                // Nothing in the file confirms it, and one note says so.
+                REQUIRE_FALSE(s.value().verified);
+                REQUIRE(s.value().dstCx == 0.5 * m.lensW);
+                REQUIRE(s.value().srcCx == 1920.0);
+                REQUIRE(notes.size() == 1);
+                REQUIRE(notes[0].find("records no digital_focal_length") != std::string::npos);
+                REQUIRE(notes[0].find("unverified") != std::string::npos);
+            }
+        }
+    }
+    // The full-size stream is the sensor at 1:1, exactly as before.
+    auto full = StreamScaling::derive(3840, 3840, 3840, 3840, 0.0, 1046.151);
+    REQUIRE(full.ok());
+    REQUIRE(full.value().scale == 1.0);
+    REQUIRE(full.value().verified);
+    // An override still wins over it, and sizes are still checked first.
+    auto forced = StreamScaling::derive(3000, 3000, 3840, 3840, 0.0, 1046.151, 0.7945);
+    REQUIRE(forced.ok());
+    REQUIRE(forced.value().scale == 0.7945);
+    REQUIRE_FALSE(StreamScaling::derive(0, 1920, 3840, 3840, 0.0, 0.0).ok());
+    REQUIRE_FALSE(StreamScaling::derive(1920, 1920, 0, 3840, 0.0, 0.0).ok());
+
+    // Another sensor: its own whole width, whatever it is.
+    auto narrow = StreamScaling::derive(1000, 1000, 2000, 2000, 0.0, 0.0);
+    REQUIRE(narrow.ok());
+    REQUIRE_THAT(narrow.value().scale, Catch::Matchers::WithinAbs(0.5, 1e-12));
+}
+
+TEST_CASE("StreamScaling: a recorded focal length that leads nowhere opens on the 3776 px prior",
+          "[geom][scaling]") {
+    // The 4K case (1920 px per lens): no rule keys on its size, so it needs
+    // digital_focal_length / fx and used to fail without the second.
     std::vector<std::string> notes;
-    auto s = StreamScaling::derive(1920, 1920, 3840, 3840, 0.0, 0.0, std::nullopt, &notes);
+    auto s = StreamScaling::derive(1920, 1920, 3840, 3840, kDfl4K, 0.0, std::nullopt, &notes);
     REQUIRE(s.ok());
     REQUIRE_THAT(s.value().scale, Catch::Matchers::WithinAbs(1920.0 / 3776.0, 1e-12));
     REQUIRE_FALSE(s.value().verified);
@@ -478,16 +531,14 @@ TEST_CASE("StreamScaling: a clip without usable focal lengths opens on the 3776 
     REQUIRE(notes[0].find("prior") != std::string::npos);
     REQUIRE(notes[0].find("unverified") != std::string::npos);
 
-    // Either focal alone is not enough, and garbage never reaches the scale.
+    // The recorded value alone is not enough, and garbage never reaches the
+    // scale.  (The other half of this, a recorded value that is itself
+    // unusable, is the test case above.)
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
-    const std::pair<double, double> unusable[] = {
-        {0.0, 1043.445}, {kDfl4K, 0.0}, {nan, 1043.445}, {kDfl4K, nan}, {inf, 1043.445},
-        {kDfl4K, inf},   {-5.0, 1043.445}, {kDfl4K, -1.0},
-    };
-    for (const auto& [dfl, fx] : unusable) {
-        INFO("dfl " << dfl << " fx " << fx);
-        auto prior = StreamScaling::derive(1920, 1920, 3840, 3840, dfl, fx);
+    for (const double fx : {0.0, nan, inf, -1.0}) {
+        INFO("dfl " << kDfl4K << " fx " << fx);
+        auto prior = StreamScaling::derive(1920, 1920, 3840, 3840, kDfl4K, fx);
         REQUIRE(prior.ok());
         REQUIRE_THAT(prior.value().scale, Catch::Matchers::WithinAbs(1920.0 / 3776.0, 1e-12));
         REQUIRE_FALSE(prior.value().verified);
@@ -495,13 +546,13 @@ TEST_CASE("StreamScaling: a clip without usable focal lengths opens on the 3776 
 
     // On a sensor narrower than the 3776 px crop, the prior is the whole
     // sensor instead: never a crop wider than the sensor it is cut from.
-    auto narrow = StreamScaling::derive(1000, 1000, 2000, 2000, 0.0, 0.0);
+    auto narrow = StreamScaling::derive(1000, 1000, 2000, 2000, kDfl4K, 0.0);
     REQUIRE(narrow.ok());
     REQUIRE_THAT(narrow.value().scale, Catch::Matchers::WithinAbs(0.5, 1e-12));
 
     // Sizes are still validated first: no prior rescues a zero stream.
-    REQUIRE_FALSE(StreamScaling::derive(0, 1920, 3840, 3840, 0.0, 0.0).ok());
-    REQUIRE_FALSE(StreamScaling::derive(1920, 1920, 0, 3840, 0.0, 0.0).ok());
+    REQUIRE_FALSE(StreamScaling::derive(0, 1920, 3840, 3840, kDfl4K, 0.0).ok());
+    REQUIRE_FALSE(StreamScaling::derive(1920, 1920, 0, 3840, kDfl4K, 0.0).ok());
 }
 
 TEST_CASE("StreamScaling: a proxy never takes its parent's focal", "[geom][scaling]") {

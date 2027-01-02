@@ -41,7 +41,11 @@ add_executable(osv_premiere_common_tests
   common/test_pixelcopy_bands.cpp
   common/test_frame_row_check.cpp # the importer's self-check of a delivered frame's rows
   common/test_user_defaults.cpp   # [WP-DEFAULTS] the per-user Source Settings defaults file
+  common/test_protector_guard.cpp # the lens-protector verdicts an older build cached
+  # The importer's guard itself: it needs the common layer and no Adobe header.
+  "${CMAKE_SOURCE_DIR}/plugins/importer/ProtectorGuard.cpp"
 )
+target_include_directories(osv_premiere_common_tests PRIVATE "${CMAKE_SOURCE_DIR}/plugins/importer")
 
 target_link_libraries(osv_premiere_common_tests PRIVATE
   osv_warnings

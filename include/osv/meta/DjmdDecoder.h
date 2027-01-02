@@ -50,7 +50,10 @@ public:
                                                          std::optional<DjmdSchema> schema = std::nullopt);
 
     /// Decode a StreamMeta message body (field 2 payload), including all 24
-    /// PanoDewarpParams slots, numbered as `schema` numbers it.
+    /// PanoDewarpParams slots, numbered as `schema` numbers it.  On an
+    /// Osmo 360 II the lens extrinsics come from the records' Euler angles:
+    /// its cam_extri_q is relative to the master lens
+    /// (DewarpParams::camExtriQFromEuler).
     [[nodiscard]] static Result<StreamMeta> decodeStreamMeta(ByteSpan body,
                                                              std::vector<std::string>* warnings = nullptr,
                                                              DjmdSchema schema = DjmdSchema::Osmo360);
