@@ -54,11 +54,13 @@
 #include <cwctype>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace osv::ofx::source {
 
@@ -122,6 +124,65 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     return s;
 }
 
+/// A clip not asked for a frame this long is not on screen: a transition or a
+/// picture-in-picture asks for both of its clips every frame.
+constexpr std::chrono::milliseconds kIdleClip{2000};
+
+/// Free the decoders of clips nobody is looking at, longest idle first, until
+/// `enough()`.  Every generator of every timeline the host has open keeps its
+/// engine alive, so without this each clip visited holds 1 GB or more of VRAM
+/// until the card is full.  An idle clip only pays a decoder open (~100 ms)
+/// when it is shown again.
+///
+/// Called from inside another clip's render, with that clip's lock held:
+/// other clips are only ever try_locked, and one that is busy is not idle.
+///
+/// @param asking  The clip that needs the room.  It was stamped as used a
+///                moment ago, so its age alone would keep it off the list;
+///                it is left out by name all the same, because try_lock on a
+///                mutex this thread already holds is undefined, and a render
+///                that took two seconds to get here must not reach it.
+/// @param enough  True once there is room; asked before every release.
+void releaseIdleDecoders(const ImporterInstance* asking, const std::function<bool()>& enough) {
+    if (!enough) {
+        return;
+    }
+    /// A candidate and when it was last asked.  The stamp is read once: other
+    /// threads go on stamping their clips, and a sort whose keys change under
+    /// it is undefined.
+    struct Idle {
+        std::chrono::steady_clock::time_point lastUse;
+        std::shared_ptr<ImporterInstance> clip;
+    };
+    std::vector<Idle> idle;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        for (const auto& entry : g_cache) {
+            std::shared_ptr<ImporterInstance> clip = entry.second.lock();
+            if (!clip || clip.get() == asking) {
+                continue;
+            }
+            const auto lastUse = clip->lastUse();
+            if (now - lastUse >= kIdleClip) {
+                idle.push_back(Idle{lastUse, std::move(clip)});
+            }
+        }
+    }
+    std::sort(idle.begin(), idle.end(), [](const Idle& a, const Idle& b) { return a.lastUse < b.lastUse; });
+    for (const Idle& entry : idle) {
+        if (enough()) {
+            return;
+        }
+        const std::shared_ptr<ImporterInstance>& clip = entry.clip;
+        std::unique_lock<std::mutex> clipLock(clip->lock(), std::try_to_lock);
+        if (clipLock.owns_lock() && clip->releaseDecodersLocked()) {
+            PluginLog::info("ofx source: '{}' is idle; its GPU decoder made room for another clip",
+                            clip->path().filename().string());
+        }
+    }
+}
+
 /// The engine for `path` with `prefs`, opened and ready to render; null with
 /// `error` set when the file cannot be opened as an Osmo 360 clip.
 [[nodiscard]] std::shared_ptr<ImporterInstance> acquireClip(const std::filesystem::path& path, const PrefsBlob& prefs,
@@ -150,6 +211,13 @@ std::map<ClipKey, std::weak_ptr<ImporterInstance>> g_cache;
     // Not one of Premiere's instances: its settings are not published to the
     // (Premiere-only) direct path registry.
     clip->setEngineOwned(true);
+    // When this clip needs a decoder on a full card, the clips nobody looks at
+    // make room.  The plain pointer is safe: the clip owns the hook and is the
+    // only one that ever calls it (a shared_ptr here would keep it for good).
+    clip->setDecoderRoomHook([asking = clip.get()](const std::function<bool()>& enough) {
+        releaseIdleDecoders(asking, enough);
+    });
+    clip->markUsed();
     // Seeded BEFORE open(), because open() builds the lens rig from the
     // calibration in force - exactly how the importer seeds a new clip.
     clip->seedStartingPrefs(prefs, std::string());
@@ -829,6 +897,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     // engine's own GPU renderer does to it.
     cuda::CurrentContextGuard cudaGuard;
     std::lock_guard<std::mutex> clipLock(engine->lock());
+    engine->markUsed();
 
     if (mode == kOutputEquirect) {
         // ---- the whole sphere, straight at the frame's size -----------------

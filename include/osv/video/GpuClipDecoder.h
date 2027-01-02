@@ -84,7 +84,8 @@ struct GpuDecoderOptions {
     /// decoders were created).  The cache holds floor(budget / slotBytes)
     /// frame pairs (52.7 MiB each for the 3000 x 3000 streams; never more
     /// than the clip has frames) and never allocates past that; a budget
-    /// smaller than one frame pair fails open() with InvalidArgument.
+    /// smaller than one frame pair fails open() with InvalidArgument - or with
+    /// Gpu when it was the automatic one, i.e. the device is full right now.
     /// NVDEC's own decode surfaces are not part of this budget: ~790 MiB for
     /// both 3000 x 3000 lenses at 3 decoder threads (see decoderThreads).
     std::size_t vramBudgetBytes = 0;
@@ -276,12 +277,12 @@ public:
     /// is left in the cache and the decoder positioned on frame 1, so the
     /// first landing inside the first GOP continues instead of restarting.
     /// Errors: InvalidArgument (empty path, missing track ids, the LRF
-    /// side-by-side proxy, options out of range, a budget smaller than one
-    /// frame pair, a context that is not valid), Unsupported (no CUDA driver
+    /// side-by-side proxy, options out of range, a given budget smaller than
+    /// one frame pair, a context that is not valid), Unsupported (no CUDA driver
     /// or device, NVDEC cannot decode the streams, a build without CUDA, a
     /// stream that is not 10-bit 4:2:0), Io / NotFound / Malformed /
     /// Decoder (from the container parser and libavcodec), Gpu (a driver
-    /// call failed).
+    /// call failed, or too little free VRAM for the automatic budget).
     [[nodiscard]] static Result<std::unique_ptr<GpuClipDecoder>> open(const std::filesystem::path& path,
                                                                       const meta::FormatInfo& format,
                                                                       const GpuDecoderOptions& options = {});

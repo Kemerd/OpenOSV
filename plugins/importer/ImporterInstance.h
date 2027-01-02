@@ -65,6 +65,7 @@
 #include "osv/render/RenderParamsBuilder.h"
 #include "osv/render/SceneLight.h"
 #include "osv/video/ClipTimeline.h"
+#include "osv/video/DecodeRetry.h"
 #include "osv/video/DualStreamReader.h"
 #include "osv/video/GpuClipDecoder.h"
 
@@ -695,6 +696,35 @@ public:
     void setEngineOwned(bool owned) noexcept { m_engineOwned = owned; }
     [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned; }
 
+    // ---- sharing the card between a host's many clips ----------------------
+    // Premiere quiets the clips it is not reading; an OpenFX host never says
+    // so, and every generator keeps its engine - and its NVDEC decoders and
+    // frame cache, 1 GB or more - for as long as its timeline exists.
+
+    /// Called by renderFrameToDevice() when it needs a GPU decoder and the
+    /// card is short of memory: free what other clips hold, until `enough()`.
+    /// Runs with THIS clip's lock() held, so it may only try_lock others.
+    ///
+    /// For hosts whose clips are not in Engine.h's live-instance table (the
+    /// OpenFX plug-in).  Do not install it on an instance Premiere opened: the
+    /// hook may drop the last reference to another clip, whose destructor
+    /// takes that table's dispatchMutex, and that lock comes BEFORE any
+    /// clip's own (the LOCK ORDER note in Engine.cpp).
+    using DecoderRoomHook = std::function<void(const std::function<bool()>& enough)>;
+    void setDecoderRoomHook(DecoderRoomHook hook) { m_decoderRoomHook = std::move(hook); }
+
+    /// Note that the host just asked this clip for a frame.
+    void markUsed() noexcept { m_lastUse.store(std::chrono::steady_clock::now(), std::memory_order_relaxed); }
+    /// When it last did (the epoch for a clip never asked).
+    [[nodiscard]] std::chrono::steady_clock::time_point lastUse() const noexcept {
+        return m_lastUse.load(std::memory_order_relaxed);
+    }
+
+    /// Give back the video decoders and their frame caches; the next frame
+    /// reopens them.  The file, the analyses and the settings stay.  True when
+    /// there was a GPU decoder to release.  Caller holds lock().
+    bool releaseDecodersLocked() noexcept;
+
     /// Record or query the opaque host prefs buffer address (`info->prefs` in
     /// `imGetInfo8`) associated with this clip instance.  Stored as an integer
     /// token only (never dereferenced) so `OsvEngine_PublishSourceSettings`
@@ -1155,6 +1185,8 @@ private:
     /// opened afterwards is software.  Deliberately NOT reset by
     /// releaseHeavy() - a quiet / unquiet does not make a GPU that could not
     /// decode this stream able to, and retrying would pay the failure again.
+    /// Cleared only when renderFrameToDevice() gets the clip back on NVDEC,
+    /// which proves the hardware can (m_gpuDecodeRetry).
     bool m_hwDecodeFailed = false;
 
     // ---- heavy, dropped by releaseHeavy() ---------------------------------
@@ -1559,9 +1591,16 @@ private:
     enum class GpuFrameState : std::uint8_t {
         Untried,   ///< Not attempted yet.
         Active,    ///< Serving frames.
-        Disabled,  ///< Refused for good (reason logged once): the host path serves every frame.
+        Disabled,  ///< Refused (reason logged once): the host path serves every frame.  For good,
+                   ///< unless renderFrameToDevice() has a retry pending (m_gpuDecodeRetry).
     };
     GpuFrameState m_gpuFrameState = GpuFrameState::Untried;
+    /// When renderFrameToDevice() may try NVDEC again after a passing failure.
+    video::DecodeRetry m_gpuDecodeRetry;
+    /// See setDecoderRoomHook().
+    DecoderRoomHook m_decoderRoomHook;
+    /// See markUsed().
+    std::atomic<std::chrono::steady_clock::time_point> m_lastUse{};
     /// Consecutive GPU-path failures; three switch the clip to the host path.
     std::uint32_t m_gpuFrameFailures = 0;
     /// Key of this path's decoder in m_gpuDecoders (the retained primary
