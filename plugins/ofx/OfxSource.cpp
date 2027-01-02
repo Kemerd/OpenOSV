@@ -898,6 +898,14 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     cuda::CurrentContextGuard cudaGuard;
     std::lock_guard<std::mutex> clipLock(engine->lock());
     engine->markUsed();
+    // And again on the way out, whichever return the render takes: a clip is
+    // idle from the end of its last frame.  Counted from the start, two clips
+    // of one transition whose frames take seconds would each find the other
+    // idle, and close its decoder, on every frame.
+    struct UseStamp {
+        ImporterInstance& clip;
+        ~UseStamp() { clip.markUsed(); }
+    } useStamp{*engine};
 
     if (mode == kOutputEquirect) {
         // ---- the whole sphere, straight at the frame's size -----------------

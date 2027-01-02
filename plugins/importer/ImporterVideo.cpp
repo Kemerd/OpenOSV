@@ -1512,6 +1512,7 @@ csSDK_int32 handleGetSourceVideo(imStdParms* stdParms, imSourceVideoRec* rec) {
         // may stay held.)
         engineWatchIdleClips();
     }
+    instance->markUsed();  // idle from here on, not from when a long render began
 
     // ---- self-check of the delivered rows -----------------------------------
     // Every frame path writes every row or fails the frame (handled above),

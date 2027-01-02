@@ -699,9 +699,10 @@ public:
     [[nodiscard]] bool engineOwned() const noexcept { return m_engineOwned.load(std::memory_order_relaxed); }
 
     // ---- sharing the card between a host's many clips ----------------------
-    // Premiere quiets the clips it is not reading; an OpenFX host never says
-    // so, and every generator keeps its engine - and its NVDEC decoders and
-    // frame cache, 1 GB or more - for as long as its timeline exists.
+    // Premiere quiets a clip it has stopped reading, if not always soon; an
+    // OpenFX host never says so, and every generator keeps its engine - and
+    // its NVDEC decoders and frame cache, 1 GB or more - for as long as its
+    // timeline exists.
 
     /// Called when this clip needs a GPU decoder and the card is short of
     /// memory: free what other clips hold, until `enough()`.
