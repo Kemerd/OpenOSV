@@ -9,7 +9,7 @@
   effects load and run on an M5 in Resolve Free 21.2.1
   ([#18](https://github.com/Kemerd/OpenOSV/issues/18)). The second report
   found live 8K playback too slow to cut with: see [Speed](#speed) for what
-  helps. Nobody on the project has a Mac, so those two reports are the whole
+  to try. Nobody on the project has a Mac, so those two reports are the whole
   picture.
 
 Both effects pass their tests against a strict mock OpenFX host that loads
@@ -169,13 +169,18 @@ frames the view from it on the CPU. That is Premiere's default path too. For
 smoother playback, try one of these:
 
 - **cut on the camera's proxy.** Pick the `.LRF` instead of the `.OSV` in
-  **OSV File**: same shot, a fraction of the pixels. Keep the two files side
-  by side and the `.LRF` runs on the `.OSV`'s timeline, so your cuts, keyframes
-  and **Start Frame** stay where you put them. **Switch back to the `.OSV`
-  before you deliver.** Resolve doesn't tell a plug-in which render is the
-  final one, so nothing will stop you exporting the proxy;
+  **OSV File**: same shot, a fraction of the pixels. Cuts and keyframes stay
+  where you put them. **Start Frame** doesn't: it counts the frames of the file
+  you picked, and the `.LRF` often has fewer. A 59.94 fps clip's `.LRF` runs at
+  29.97, so Start Frame 600 on the `.OSV` is 300 on the `.LRF`. The **Clip** line
+  shows each file's rate. **Switch back to the `.OSV` before you deliver**, and
+  put its Start Frame back too. Resolve doesn't tell a plug-in which render is
+  the final one, so nothing will stop you exporting the proxy;
 - set **Sphere Size** to 4K or 2K while cutting;
-- use Resolve's render cache;
+- use Resolve's render cache. In one report (Resolve Free on a Mac,
+  [#18](https://github.com/Kemerd/OpenOSV/issues/18)) **Smart** never cached the
+  generator: it took **Playback > Render Cache > User**, then **Render Cache
+  Color Output** on the clip;
 - turn off **Seam Search** in Stitching.
 
 Don't count on **Playback > Timeline Proxy Resolution**. In one report

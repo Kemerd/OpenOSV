@@ -2966,7 +2966,7 @@ The full list is in `CHANGELOG.md`, in each zip and in the repository.
 * **Unsigned binaries.** SmartScreen warns on first run: **More info @ARROW@ Run anyway**. Windows 11's Smart App Control, when it is on, blocks unsigned apps it doesn't recognise, and has no such button: Microsoft offers no exception for a single app. Turning it off lowers protection for the whole PC, and on some PCs turning it back on means resetting Windows.
 * **CUDA covers Turing and newer** (GTX 16 / RTX 20 and later). On an older NVIDIA card, set **Render Device** to OpenCL in Source Settings; that setup is untested.
 * **No neural optical flow in the download.** Its runtime is 1.4 GB, so Auto uses the classical flow, which is the one the stitch is tuned on. Building from source with ONNX Runtime adds it back.
-* **Windows x64 downloads.** Premiere Pro, a DaVinci Resolve preview (OpenFX, first run in Resolve 21 on Windows) and VEGAS Pro, experimental (OpenFX plus an extension; tested live in VEGAS Pro 17). macOS (Apple Silicon) builds from source and on CI, but is untested in Premiere and Resolve: see `docs/BUILDING_MAC.md`. No Final Cut plug-in; `osvtool` renders for any other editor.
+* **Windows x64 downloads.** Premiere Pro, a DaVinci Resolve preview (OpenFX, first run in Resolve 21 on Windows) and VEGAS Pro, experimental (OpenFX plus an extension; tested live in VEGAS Pro 17). macOS (Apple Silicon) builds from source and on CI: users have it running in Resolve, nobody has tried it in Premiere. See `docs/BUILDING_MAC.md`. No Final Cut plug-in; `osvtool` renders for any other editor.
 * Tested on Premiere Pro 2026 with Osmo 360 footage.
 
 ## Checksums
