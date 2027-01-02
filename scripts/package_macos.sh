@@ -184,6 +184,12 @@ OFX_BUNDLE="$BUILD_DIR/plugins/ofx/OpenOSV.ofx.bundle"
 if [ -f "$OFX_BUNDLE/Contents/MacOS/OpenOSV.ofx" ]; then
     mkdir -p "$STAGE/plugins"
     ditto "$OFX_BUNDLE" "$STAGE/plugins/OpenOSV.ofx.bundle"
+    # Anything added to the bundle after it was signed breaks its seal.
+    # install_ofx.sh re-signs and would hide that; somebody who drags the
+    # bundle into place by hand gets the broken one.  So it is checked here,
+    # on the very copy that goes into the zip.
+    codesign --verify --deep --strict "$STAGE/plugins/OpenOSV.ofx.bundle" ||
+        fail "the signature of OpenOSV.ofx.bundle does not verify: something changed it after the build signed it"
     cp "$ROOT_DIR/scripts/install_ofx.sh" "$STAGE/scripts/install_ofx.sh"
     chmod +x "$STAGE/scripts/install_ofx.sh"
     cp "$ROOT_DIR/docs/RESOLVE.md" "$STAGE/docs/RESOLVE.md"

@@ -331,8 +331,13 @@ endif()
 # -----------------------------------------------------------------------------
 #  5. The rest of the bundle: the licence of the vendored OpenFX headers
 #     travels with the binary built from them.
+#
+#     PRE_LINK, not POST_BUILD: on macOS osv_add_mac_bundle() signs the bundle
+#     in a POST_BUILD step registered above, and the signature lists every
+#     file in Contents/Resources.  A licence copied after that is a file the
+#     seal does not know, and `codesign --verify` calls the bundle broken.
 # -----------------------------------------------------------------------------
-add_custom_command(TARGET OpenOSV POST_BUILD
+add_custom_command(TARGET OpenOSV PRE_LINK
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${OSV_OFX_BUNDLE_DIR}/Contents/Resources"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
           "${CMAKE_CURRENT_SOURCE_DIR}/openfx/LICENSE.md"
