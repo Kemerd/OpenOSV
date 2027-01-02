@@ -1357,9 +1357,13 @@ std::optional<ImporterInstance::GpuDecodeRefusal> ImporterInstance::gpuDecodeRef
 ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, bool retrying,
                                                                  bool cardFull) noexcept {
     m_gpuFrameState = GpuFrameState::Disabled;
-    if (mayPass && cardFull && !retrying) {
-        // The card's moment, not the clip's fault.  A retry is different: it
-        // started because there was room, so its failure counts.
+    if (mayPass && cardFull) {
+        // The card's moment, not the clip's fault, so it is never counted.  A
+        // retry that came this far had the stand-in's memory and it was not
+        // enough: until a recovery, only room beside the stand-in will do.
+        if (retrying) {
+            m_standInGaveBack = 0;
+        }
         m_gpuDecodeRetry.waitForRoom(std::chrono::steady_clock::now());
     } else if (mayPass) {
         m_gpuDecodeRetry.failed(std::chrono::steady_clock::now());

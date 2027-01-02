@@ -45,8 +45,8 @@ public:
 
     /// The clip has just been refused a decoder because the card was full.
     /// That says nothing about the clip, so it is not an attempt either: look
-    /// again soon, however often it happens.  (A try made when there WAS room
-    /// and that failed all the same is failed()'s.)
+    /// again soon, however often it happens.  (A try that fails on a card with
+    /// room is failed()'s.)
     void waitForRoom(Clock::time_point now) noexcept {
         endSpell(now);
         m_next = now + kFirstWait;

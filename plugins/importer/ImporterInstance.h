@@ -1656,8 +1656,8 @@ private:
         const char* tail = "";  ///< What happens next, appended to the line.
     };
     /// Set Disabled and plan (or rule out) another try.  `cardFull`: the card
-    /// was short of memory when the decoder was refused; on a first open that
-    /// is waited out and not counted as a failure.
+    /// was short of memory when the decoder was refused, which is waited out
+    /// and never counted as a failure.
     [[nodiscard]] RefusalNote disableGpuDecode(bool mayPass, bool retrying, bool cardFull) noexcept;
     /// A retry is due: true, with the state back at Untried, when the card has
     /// room for one; otherwise it is put off without counting as an attempt.
