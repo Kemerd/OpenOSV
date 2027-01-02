@@ -524,7 +524,9 @@ public:
     /// GPU path cannot serve the clip: no CUDA renderer (prefs choose CPU /
     /// OpenCL, or no NVIDIA GPU), a stream NVDEC does not take (the LRF
     /// proxy, 8-bit), OPENOSV_IMPORTER_NO_GPU_DECODE=1, or a GPU failure on
-    /// this frame (three in a row switch the clip to the host path for good).
+    /// this frame (three in a row switch the clip to the host path).  A clip
+    /// that lost the GPU path to something that passes - a full card, above
+    /// all - gets it back once there is room (video::DecodeRetry).
     ///
     /// The caller MUST hold lock() for the whole call.  `draft`, `purpose`
     /// and `outputTransfer` mean exactly what they mean for renderFrame().
@@ -701,8 +703,8 @@ public:
     // so, and every generator keeps its engine - and its NVDEC decoders and
     // frame cache, 1 GB or more - for as long as its timeline exists.
 
-    /// Called by renderFrameToDevice() when it needs a GPU decoder and the
-    /// card is short of memory: free what other clips hold, until `enough()`.
+    /// Called when this clip needs a GPU decoder and the card is short of
+    /// memory: free what other clips hold, until `enough()`.
     /// Runs with THIS clip's lock() held, so it may only try_lock others.
     ///
     /// For hosts whose clips are not in Engine.h's live-instance table (the
@@ -1185,8 +1187,8 @@ private:
     /// opened afterwards is software.  Deliberately NOT reset by
     /// releaseHeavy() - a quiet / unquiet does not make a GPU that could not
     /// decode this stream able to, and retrying would pay the failure again.
-    /// Cleared only when renderFrameToDevice() gets the clip back on NVDEC,
-    /// which proves the hardware can (m_gpuDecodeRetry).
+    /// Cleared only when a retry gets the clip back on NVDEC, which proves the
+    /// hardware can (noteGpuDecodeRecovered).
     bool m_hwDecodeFailed = false;
 
     // ---- heavy, dropped by releaseHeavy() ---------------------------------
@@ -1592,11 +1594,45 @@ private:
         Untried,   ///< Not attempted yet.
         Active,    ///< Serving frames.
         Disabled,  ///< Refused (reason logged once): the host path serves every frame.  For good,
-                   ///< unless renderFrameToDevice() has a retry pending (m_gpuDecodeRetry).
+                   ///< unless a retry is pending (m_gpuDecodeRetry).
     };
     GpuFrameState m_gpuFrameState = GpuFrameState::Untried;
-    /// When renderFrameToDevice() may try NVDEC again after a passing failure.
+    /// When NVDEC may be tried again after a passing failure.
     video::DecodeRetry m_gpuDecodeRetry;
+
+    // ---- the rules renderFrameOnGpu() and renderFrameToDevice() share -------
+    // Both serve a clip through the same state machine, so both refuse, wait
+    // and come back in the same way.  Caller holds m_mutex; the ones that ask
+    // the card need the renderer's context current.  (CUDA builds only.)
+
+    /// Why a clip does not go to NVDEC.
+    struct GpuDecodeRefusal {
+        std::string reason;
+        bool mayPass = false;  ///< True when a later try may succeed.
+    };
+    /// The refusals that need no driver; empty when NVDEC may be tried.
+    /// `retrying` lifts the host decoder's own hardware verdict, which a full
+    /// card causes too.
+    [[nodiscard]] std::optional<GpuDecodeRefusal> gpuDecodeRefusal(bool retrying) const;
+    /// How the caller's log line about a refusal reads.
+    struct RefusalNote {
+        bool news = true;       ///< False for a retry that changed nothing.
+        const char* tail = "";  ///< What happens next, appended to the line.
+    };
+    /// Set Disabled and plan (or rule out) another try.
+    [[nodiscard]] RefusalNote disableGpuDecode(bool mayPass, bool retrying) noexcept;
+    /// A retry is due: true, with the state back at Untried, when the card has
+    /// room for one; otherwise it is put off without counting as an attempt.
+    [[nodiscard]] bool startGpuDecodeRetry();
+    /// Ask other clips for memory before a decoder is opened on a short card.
+    void makeDecoderRoom();
+    /// The clip is back on NVDEC.  Call BEFORE the new decoder is stored: the
+    /// decoders that stood in for it are released.
+    void noteGpuDecodeRecovered() noexcept;
+
+    /// directFrame() is waiting for room on the card for its decoder (logged
+    /// once per change).
+    bool m_directWaitsForRoom = false;
     /// See setDecoderRoomHook().
     DecoderRoomHook m_decoderRoomHook;
     /// See markUsed().

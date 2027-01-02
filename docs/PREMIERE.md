@@ -399,6 +399,11 @@ the builder chain renderFrame always had):
   path does not take: CPU / OpenCL render device, no NVIDIA GPU, a stream
   NVDEC refuses (the LRF proxy), `OPENOSV_IMPORTER_NO_GPU_DECODE=1` (escape
   hatch; the tests use it to compare the paths), three GPU failures in a row.
+  A clip that came here because the card was full (or after those failures)
+  tries the GPU path again once 2 GiB are free: after 2 s, then at growing
+  intervals up to 30 s, and not at all after six real failures
+  (`video::DecodeRetry`). The effect's direct path does not wait for a clock:
+  it looks at the free memory on every frame.
 
 With the analyses off the two paths are byte-identical (32f, 16u and 8u,
 tested at 6000 x 3000).  With one on they differ by that analysis' float

@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <cstdint>
 
 using osv::video::GpuClipDecoder;
 
@@ -65,4 +66,32 @@ TEST_CASE("a small card keeps the slots decode-ahead needs", "[video][budget]") 
         CHECK(GpuClipDecoder::automaticCapBytes(4 * kGiB, slot) == GpuClipDecoder::kDefaultBudgetCapBytes);
     }
     CHECK(GpuClipDecoder::automaticBudgetBytes(3 * kGiB, 0, 4 * kGiB) == 0);
+}
+
+TEST_CASE("the room a decoder needs is the least it could ever open with", "[video][budget]") {
+    // 790 MiB of surfaces and five frame pairs at 6K; 8K in proportion.
+    CHECK(GpuClipDecoder::openBytes(3000, 3000) >> 20 == 1053);
+    CHECK(GpuClipDecoder::openBytes(3840, 3840) >> 20 == 1716);
+
+    struct Lens {
+        std::uint32_t side;
+        std::size_t slot;
+    };
+    for (const Lens lens : {Lens{3000, kSlot6k}, Lens{3840, kSlot8k}}) {
+        INFO("lens " << lens.side);
+        const std::size_t need = GpuClipDecoder::openBytes(lens.side, lens.side);
+        const double area = static_cast<double>(lens.side) * lens.side / 9.0e6;
+        const auto surfaces = static_cast<std::size_t>(static_cast<double>(GpuClipDecoder::kDecodeSurfaceBytes6k) * area);
+        // A little under it, the memory left beside the surfaces held no
+        // frame pair, so the open failed before this rule existed too.  (As
+        // far as the surfaces are what they are taken for: 6K is measured,
+        // 8K is scaled from it.)
+        const std::size_t left = need - surfaces;
+        CHECK(GpuClipDecoder::automaticBudgetBytes(left - 8 * kMiB, lens.slot) < lens.slot);
+        CHECK(GpuClipDecoder::automaticBudgetBytes(left + 8 * kMiB, lens.slot) >= lens.slot);
+    }
+
+    // No size, no verdict.
+    CHECK(GpuClipDecoder::openBytes(0, 3000) == 0);
+    CHECK(GpuClipDecoder::openBytes(3000, 0) == 0);
 }

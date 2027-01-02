@@ -292,6 +292,37 @@ public:
     [[nodiscard]] static std::size_t automaticBudgetBytes(std::size_t freeBytes, std::size_t slotBytes,
                                                           std::size_t totalBytes = 0) noexcept;
 
+    /// NVDEC's own surfaces for both lenses at 3000 x 3000 and the default
+    /// decoder threads (measured, see GpuDecoderOptions::decoderThreads).
+    static constexpr std::size_t kDecodeSurfaceBytes6k = std::size_t{790} << 20;
+
+    /// @brief Free memory open() needs with the automatic budget, about.
+    ///
+    /// NVDEC's surfaces, scaled from the measured 3000 x 3000 figure by the
+    /// lens area, and five cache slots: with less than that left after the
+    /// decoders exist, a fifth of it does not hold a single frame pair and
+    /// open() has always failed.  About 1.0 GiB at 6K and 1.7 GiB at 8K.
+    ///
+    /// @param lensWidth   Width of one lens stream, pixels.
+    /// @param lensHeight  Height of one lens stream, pixels.
+    /// @return Bytes; 0 when a dimension is 0 (not known).
+    [[nodiscard]] static std::size_t openBytes(std::uint32_t lensWidth, std::uint32_t lensHeight) noexcept;
+
+    /// @brief Does the device of the CURRENT context have room for a decoder
+    ///        of `format` right now?
+    ///
+    /// One driver query, a few microseconds, where a decoder that does not
+    /// fit costs tens of milliseconds to find out - and may then be reported
+    /// as one the card does not have (libavcodec falls back to software when
+    /// it cannot allocate its surfaces).  open() asks before it creates
+    /// anything; a caller that wants to wait for room can ask every frame.
+    ///
+    /// @param format  The clip (its lens size is all that is read).
+    /// @return Ok when there is room or the answer is not known (no driver, no
+    ///         context, no size: then the open itself decides); else Gpu, a
+    ///         reason that passes, with the numbers.
+    [[nodiscard]] static Status roomToOpen(const meta::FormatInfo& format) noexcept;
+
     /// Largest forward step between two requests that still counts as
     /// playing forward (a 59.94 clip in a 29.97 sequence steps by 2).
     static constexpr std::uint32_t kMaxSequentialStep = 4;

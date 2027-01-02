@@ -118,6 +118,21 @@ std::size_t GpuClipDecoder::automaticBudgetBytes(std::size_t freeBytes, std::siz
     return budget;
 }
 
+// What an open needs (see the header).  Also plain arithmetic.
+std::size_t GpuClipDecoder::openBytes(std::uint32_t lensWidth, std::uint32_t lensHeight) noexcept {
+    if (lensWidth == 0 || lensHeight == 0) {
+        return 0;
+    }
+    // The surfaces grow with the picture.
+    const double area = static_cast<double>(lensWidth) * static_cast<double>(lensHeight);
+    const double surfaces = static_cast<double>(kDecodeSurfaceBytes6k) * (area / (3000.0 * 3000.0));
+    // One slot: both lenses, luma and interleaved chroma, two bytes a sample,
+    // in rows the driver pads to 512 bytes.
+    const double row = std::ceil(static_cast<double>(lensWidth) * 2.0 / 512.0) * 512.0;
+    const double slot = row * static_cast<double>(lensHeight) * 3.0;
+    return static_cast<std::size_t>(surfaces + slot / kDefaultBudgetFreeShare);
+}
+
 #if defined(OSV_VIDEO_HAVE_CUDA)
 
 // =============================================================================
@@ -1531,6 +1546,26 @@ bool GpuClipDecoder::available(std::string* reason) noexcept {
     }
 }
 
+Status GpuClipDecoder::roomToOpen(const meta::FormatInfo& format) noexcept {
+    try {
+        const std::size_t need = openBytes(format.lensW(), format.lensH());
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        // Nobody to ask, or no answer: that says nothing about the room.
+        if (need == 0 || !driverPresent() || cuMemGetInfo(&freeBytes, &totalBytes) != CUDA_SUCCESS ||
+            freeBytes >= need) {
+            return okStatus();
+        }
+        return failStatus(ErrorCode::Gpu, "the card is full: " + std::to_string(freeBytes >> 20) + " of " +
+                                              std::to_string(totalBytes >> 20) +
+                                              " MiB are free and this clip's decoder needs about " +
+                                              std::to_string(need >> 20));
+    } catch (...) {
+        // Only building the text can throw, and then there was no room.
+        return failStatus(ErrorCode::Gpu, "the card is full");
+    }
+}
+
 Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesystem::path& path,
                                                              const meta::FormatInfo& format,
                                                              const GpuDecoderOptions& options) {
@@ -1635,6 +1670,18 @@ Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesyst
         }
         // A CUdevice handle is the device ordinal.
         s.deviceOrdinal = static_cast<int>(s.device);
+
+        // ---- room ----------------------------------------------------------------
+        // Asked before a single surface is allocated: a card that is full now
+        // is a passing condition, and must not come back as "this card cannot
+        // decode the stream".  A caller who set a budget decided for himself.
+        if (options.vramBudgetBytes == 0) {
+            ScopedContext ctx(s.context);
+            if (!ctx.ok()) {
+                return cuError("cuCtxPushCurrent", ctx.result());
+            }
+            OSV_TRY(roomToOpen(format));
+        }
 
         // ---- streams -------------------------------------------------------------
         if (options.cuStream) {
@@ -2309,6 +2356,8 @@ bool GpuClipDecoder::available(std::string* reason) noexcept {
     }
     return false;
 }
+
+Status GpuClipDecoder::roomToOpen(const meta::FormatInfo& /*format*/) noexcept { return okStatus(); }
 
 Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesystem::path& /*path*/,
                                                              const meta::FormatInfo& /*format*/,
