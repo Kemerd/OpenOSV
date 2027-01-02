@@ -51,6 +51,10 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>  // WIFEXITED / WEXITSTATUS, for runCommandLine()
+#endif
+
 #if defined(OSV_VIDEO_HAVE_CUDA)
 #include <cuda.h>  // the GPU decoder test downloads its cached frames
 #endif
@@ -64,6 +68,38 @@ namespace {
 // -----------------------------------------------------------------------------
 //  Helpers
 // -----------------------------------------------------------------------------
+
+#if defined(OSV_TOOL_PATH)
+/// Where output nobody reads goes, in the shell's own spelling.  sh would
+/// take `nul` for a file name and leave one behind.
+#if defined(_WIN32)
+constexpr const char* kNullDevice = "nul";
+#else
+constexpr const char* kNullDevice = "/dev/null";
+#endif
+
+/**
+ * @brief Run one shell command line and return the program's exit code.
+ *
+ * The line is written the way sh and cmd.exe both read it: every path in
+ * double quotes, `>` and `2>&1` as usual.  The two differences are handled
+ * here.  cmd.exe strips one pair of quotes when a line starts with one, so it
+ * gets an extra pair around everything; sh would look for a program with that
+ * whole line as its name.  And POSIX system() returns a wait status, with the
+ * exit code packed inside it.
+ *
+ * @param line  The command line, program path first.
+ * @return      The exit code, or -1 when the command did not run to an exit.
+ */
+int runCommandLine(const std::string& line) {
+#if defined(_WIN32)
+    return std::system(("\"" + line + "\"").c_str());
+#else
+    const int status = std::system(line.c_str());
+    return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+#endif
 
 /// The layout of the native sample clip as FormatDetector would report it,
 /// spelled out so these tests do not depend on the meta module's detector.
@@ -2299,11 +2335,8 @@ TEST_CASE("osvtool extract --hevc / --audio / --imu / --frame run end to end", "
     if (!std::filesystem::exists(tool, ec)) {
         SKIP("osvtool not built at " << tool.string());
     }
-    // Windows cmd needs the whole command line wrapped in an extra pair of
-    // quotes when the program path itself is quoted.
     auto run = [&](const std::string& args) {
-        const std::string cmd = "\"\"" + tool.string() + "\" extract \"" + osvtest::sampleOsv().string() + "\" " + args + "\"";
-        return std::system(cmd.c_str());
+        return runCommandLine("\"" + tool.string() + "\" extract \"" + osvtest::sampleOsv().string() + "\" " + args);
     };
     const std::filesystem::path hevc = osvtest::tempDir() / "cli_track.hevc";
     const std::filesystem::path aac = osvtest::tempDir() / "cli_audio.aac";
@@ -2326,9 +2359,8 @@ TEST_CASE("osvtool extract --hevc / --audio / --imu / --frame run end to end", "
     // Usage errors exit 1, missing input exits 2.
     REQUIRE(run("--hevc \"" + hevc.string() + "\" --audio \"" + aac.string() + "\"") == 1);
     REQUIRE(run("--frame 0 --lens 0 --out \"" + (osvtest::tempDir() / "cli_frame.png").string() + "\"") == 1);
-    const std::string missing = "\"\"" + tool.string() + "\" extract \"" +
-                                (osvtest::tempDir() / "missing.OSV").string() + "\" --audio \"" + aac.string() + "\"\"";
-    REQUIRE(std::system(missing.c_str()) == 2);
+    REQUIRE(runCommandLine("\"" + tool.string() + "\" extract \"" + (osvtest::tempDir() / "missing.OSV").string() +
+                           "\" --audio \"" + aac.string() + "\"") == 2);
 }
 #endif
 
@@ -2599,10 +2631,9 @@ TEST_CASE("osvtool decode-replay replays a logged request order and holds the fr
     }
     const std::filesystem::path report = osvtest::tempDir() / "lostref_replay.txt";
     const std::filesystem::path csv = osvtest::tempDir() / "lostref_replay.csv";
-    const std::string cmd = "\"\"" + tool.string() + "\" -q decode-replay \"" + lostIdrFixture().string() +
-                            "\" --trace \"" + trace.string() + "\" --tracks 1,2 --threads 2 --csv \"" + csv.string() +
-                            "\" > \"" + report.string() + "\" 2>&1\"";
-    const int code = std::system(cmd.c_str());
+    const int code = runCommandLine("\"" + tool.string() + "\" -q decode-replay \"" + lostIdrFixture().string() +
+                                    "\" --trace \"" + trace.string() + "\" --tracks 1,2 --threads 2 --csv \"" +
+                                    csv.string() + "\" > \"" + report.string() + "\" 2>&1");
     std::ifstream in(report);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     INFO(text);
@@ -2619,11 +2650,10 @@ TEST_CASE("osvtool decode-replay replays a logged request order and holds the fr
     REQUIRE(std::getline(rows, header));
     CHECK(header.rfind("entry,trace,line,pid,tid,track,frame,logged", 0) == 0);
     // Usage errors exit 1: no trace, a bad level.
-    CHECK(std::system(("\"\"" + tool.string() + "\" decode-replay \"" + lostIdrFixture().string() + "\"\"").c_str()) ==
-          1);
-    CHECK(std::system(("\"\"" + tool.string() + "\" -q decode-replay \"" + lostIdrFixture().string() + "\" --trace \"" +
-                       trace.string() + "\" --tracks 1,2 --level frames > nul 2>&1\"")
-                          .c_str()) == 1);
+    CHECK(runCommandLine("\"" + tool.string() + "\" decode-replay \"" + lostIdrFixture().string() + "\"") == 1);
+    CHECK(runCommandLine("\"" + tool.string() + "\" -q decode-replay \"" + lostIdrFixture().string() +
+                         "\" --trace \"" + trace.string() + "\" --tracks 1,2 --level frames > " + kNullDevice +
+                         " 2>&1") == 1);
 }
 #endif
 
