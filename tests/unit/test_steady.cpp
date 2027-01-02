@@ -1171,7 +1171,15 @@ TEST_CASE("on the sample clip the steady correction keeps each frame's alignment
     const render::ClipFrameSource fromMap = [&](std::uint32_t f) -> Result<video::FramePair> {
         return decoded.at(f);
     };
-    auto a = render::measureClipSteady(clip.value().rig, blend, frames, fromMap, params, pool);
+    // Each sample's own mesh, kept as it is published: what the per-bucket
+    // schedule renders its bucket with, and so what the clip field is held
+    // against below.
+    std::map<std::uint32_t, std::shared_ptr<const render::ParallaxWarpGrid>> own;
+    const render::ClipSampleGridFn onSample = [&own](std::uint32_t f,
+                                                     std::shared_ptr<const render::ParallaxWarpGrid> g) {
+        own.emplace(f, std::move(g));
+    };
+    auto a = render::measureClipSteady(clip.value().rig, blend, frames, fromMap, params, pool, onSample);
     (void)reader.value().read(64);  // move the reader somewhere else first
     (void)reader.value().read(3);
     const render::ClipFrameSource fromReader = [&](std::uint32_t f) { return reader.value().read(f); };
@@ -1188,21 +1196,17 @@ TEST_CASE("on the sample clip the steady correction keeps each frame's alignment
     INFO(render::describeSteadyDecision(a.value().decision));
     CHECK(a.value().decision.steady);  // a rigid mount: Auto holds it still
 
-    // Each sample's own grid - what the per-bucket schedule would render its
-    // bucket with.
-    std::map<std::uint32_t, render::ParallaxWarpGrid> own;
+    // Every sample solved a mesh of its own (acceptedGrids said 9 above).
     for (const std::uint32_t f : frames) {
-        auto g = render::buildParallaxWarp(clip.value().rig, decoded.at(f), blend, params.parallax, nullptr, pool);
-        REQUIRE(g.ok());
-        own.emplace(f, std::move(g).value());
+        REQUIRE(own.count(f) == 1u);
+        REQUIRE(own.at(f) != nullptr);
     }
 
-    // Frames 0 / 32 / 64: the clip grid aligns the ground and the wing as
-    // well as each frame's own grid (research harness: ground 0.9036 vs
-    // 0.9045, wing 0.313 vs 0.314), rendered through the kernel here.
+    // Frames 0 / 32 / 64: the clip field aligns the ground and the wing as
+    // well as each frame's own mesh, rendered through the kernel here.
     const render::WarpGridView clipView = viewOf(*a.value().grid);
     for (const std::uint32_t f : {0u, 32u, 64u}) {
-        const render::WarpGridView ownView = viewOf(own.at(f));
+        const render::WarpGridView ownView = viewOf(*own.at(f));
         const video::FramePair& pair = decoded.at(f);
         const double groundOwn = regionNcc(clip.value().rig, pair, blend, &ownView, 1110, 1700, pool);
         const double groundClip = regionNcc(clip.value().rig, pair, blend, &clipView, 1110, 1700, pool);
@@ -1214,15 +1218,25 @@ TEST_CASE("on the sample clip the steady correction keeps each frame's alignment
         CHECK(wingClip > wingOwn - 0.03);
     }
 
-    // What the per-bucket schedule moves: consecutive sample grids differ by
-    // many pixels at the nacelle (the glide spreads it over 8 frames); the
-    // clip grid is one grid for every frame, so nothing is left to move.
+    // What the per-bucket schedule moves: consecutive samples' meshes differ
+    // by many pixels at the nacelle (the glide spreads it over 8 frames); the
+    // clip field is one mesh for every frame, so nothing is left to move.
     double worstPx = 0.0;
+    std::size_t cells = 0;
     for (std::size_t k = 1; k < frames.size(); ++k) {
-        const render::ParallaxWarpGrid& g0 = own.at(frames[k - 1]);
-        const render::ParallaxWarpGrid& g1 = own.at(frames[k]);
+        const render::ParallaxWarpGrid& g0 = *own.at(frames[k - 1]);
+        const render::ParallaxWarpGrid& g1 = *own.at(frames[k]);
         REQUIRE(g0.uv.size() == g1.uv.size());
-        for (std::uint32_t r = params.parallax.decayRows; r + params.parallax.decayRows < g0.h; ++r) {
+        REQUIRE(g0.h > 1u);
+        for (std::uint32_t r = 0; r < g0.h; ++r) {
+            // The measured band only, not the fade to zero beyond it.  By
+            // latitude: a mesh has 13 rows in all, so the old grid's count of
+            // fade rows (decayRows, 8 a side) would skip every one of them.
+            const double span = static_cast<double>(g0.latMaxRad) - g0.latMinRad;
+            const double lat = rad2deg(g0.latMinRad + span * r / (g0.h - 1u));
+            if (std::fabs(lat) > params.parallax.band.bandHalfDeg + 1e-3) {
+                continue;
+            }
             for (std::uint32_t c = 0; c < g0.w; ++c) {
                 const double lon = c * 360.0 / g0.w - 180.0;
                 if (lon < 150.5 || lon > 178.7) {
@@ -1232,9 +1246,11 @@ TEST_CASE("on the sample clip the steady correction keeps each frame's alignment
                 const double du = static_cast<double>(g1.uv[i]) - g0.uv[i];
                 const double dv = static_cast<double>(g1.uv[i + 1]) - g0.uv[i + 1];
                 worstPx = std::max(worstPx, rad2deg(std::hypot(du, dv)) * 6000.0 / 360.0);
+                ++cells;
             }
         }
     }
-    INFO("largest bucket-to-bucket change of the wing grid: " << worstPx << " px at 6K");
+    INFO("largest bucket-to-bucket change of the wing mesh: " << worstPx << " px at 6K over " << cells << " cells");
+    REQUIRE(cells > 0u);  // no cells would read as nothing moving
     CHECK(worstPx > 4.0);
 }
