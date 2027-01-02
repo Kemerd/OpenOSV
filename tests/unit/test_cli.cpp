@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "SynthOsmo360II.h"
 #include "TestSample.h"
 
 #include "osv/io/ImageWriter.h"
@@ -137,6 +138,48 @@ TEST_CASE("osvtool usage errors and version", "[cli]") {
     REQUIRE(asciiOnly(ver.output));
     const RunResult missing = runTool("probe " + quoted(osvtest::tempDir() / "does-not-exist.OSV"));
     REQUIRE(missing.exitCode == 2);
+}
+
+TEST_CASE("osvtool probe of an Osmo 360 II says what it holds and no more", "[cli][probe]") {
+    if (std::string(kToolPath).empty() || !std::filesystem::exists(kToolPath)) {
+        SKIP("osvtool not built");
+    }
+    namespace ii = osvtest::osmo360ii;
+    const auto probe = [](const char* proto, const char* fileName) {
+        const std::filesystem::path file = osvtest::tempDir() / fileName;
+        const std::vector<std::uint8_t> bytes = ii::clip(proto, {ii::kFirstAttitude, ii::kFirstAttitude});
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            REQUIRE(out.good());
+        }
+        return runTool("probe " + quoted(file));
+    };
+    const RunResult r = probe(osv::meta::kOsmo360IIProtoFile, "osmo360ii.OSV");
+    INFO(r.output);
+    REQUIRE(asciiOnly(r.output));
+    const auto has = [&r](const char* text) { return r.output.find(text) != std::string::npos; };
+    CHECK(has("2 frames, Osmo 360 II schema"));
+    CHECK_FALSE(has("Avata 360"));
+    // The extrinsic: built from the angles although a quaternion was written,
+    // and the written one still on the page.
+    CHECK(has("BUILT FROM EULER (cam_extri_q (1.00000, 0.00000, 0.00000, 0.00000) is relative to the master lens)"));
+    CHECK_FALSE(has("no cam_extri_q"));
+    // The two values that say how the IMU sits and when a frame was taken.
+    CHECK(has("cam_imu_extri_q=(0.50000, 0.50000, -0.50000, 0.50000)"));
+    CHECK(has("lro 0 (not recorded), sensor readout unknown"));
+    // Used, not proven: the report claims no footage check that never was.
+    CHECK(has("the Osmo 360 II reading is NOT verified on footage: the plug-ins stabilise and level with it"));
+    CHECK_FALSE(has("is verified on footage"));
+    CHECK(has("(-1,+0,+0) (+0,-1,+0) (+0,+0,+1)"));
+
+    // The Avata 360 is levelled on the same terms, and its report says the same.
+    const RunResult avata = probe(osv::meta::kAvata360ProtoFile, "avata360.OSV");
+    INFO(avata.output);
+    CHECK(avata.output.find("the Avata 360 reading is NOT verified on footage: the plug-ins stabilise and level") !=
+          std::string::npos);
+    CHECK(avata.output.find("is verified on footage") == std::string::npos);
+    CHECK(avata.output.find("written (cam_extri_q)") != std::string::npos);
 }
 
 TEST_CASE("osvtool lut writes a cube", "[cli]") {
