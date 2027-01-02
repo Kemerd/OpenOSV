@@ -150,8 +150,8 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
         r.hevcEncoders = pickEncoderOrder(parseVideoEncoders(list.output));
 
         const EncoderCache& cache = settings.encoderCache;
-        if (cache.ffmpegPath == ffmpegUtf8 && cache.ffmpegSize == size && cache.ffmpegTime == time) {
-            // The same ffmpeg as last time: its answer stands.
+        if (cache.answersFor(ffmpegUtf8, size, time)) {
+            // The same ffmpeg and the same test as last time: its answer stands.
             r.caps.autoCodec = cache.codec;
             r.encoderFromCache = true;
         } else {
@@ -177,6 +177,7 @@ ToolchainReport probeToolchain(const GuiSettings& settings) {
         r.encoderCache.ffmpegSize = size;
         r.encoderCache.ffmpegTime = time;
         r.encoderCache.codec = r.caps.autoCodec;
+        r.encoderCache.testVersion = kEncoderTestVersion;
         r.notes.push_back(r.caps.autoCodec.empty()
                               ? "No HEVC encoder worked; osvtool will pick its own."
                               : "Auto encoder: " + r.caps.autoCodec + (r.encoderFromCache ? " (remembered)" : ""));

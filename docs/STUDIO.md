@@ -96,7 +96,7 @@ a **Locate** button.
 **Auto** picks the encoder by trying them: one tiny 10-bit test encode each
 with `hevc_nvenc`, `hevc_amf`, `hevc_qsv`, `hevc_videotoolbox`, then
 `libx265`, with the options osvtool uses, and the first that works wins.
-The answer is remembered until the ffmpeg file changes.
+The answer is remembered until the ffmpeg file, or the test itself, changes.
 
 **Quality** is one slider whatever the encoder. NVIDIA gets it as `-cq`, AMD
 as a constant QP, Intel as `-global_quality` and x265 as `-crf`. Apple counts

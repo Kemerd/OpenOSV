@@ -577,7 +577,7 @@ TEST_CASE("gui: settings survive a JSON round trip", "[gui]") {
     s.batchPreview = true;
     s.advancedOpen = true;
     s.window = WindowState{100, -20, 1500, 900, true};
-    s.encoderCache = EncoderCache{"C:\\ffmpeg\\bin\\ffmpeg.exe", 123456789ull, -42, "hevc_nvenc"};
+    s.encoderCache = EncoderCache{"C:\\ffmpeg\\bin\\ffmpeg.exe", 123456789ull, -42, "hevc_nvenc", kEncoderTestVersion};
     s.lastCommandLine = "osvtool render \"a b.OSV\" --all --out x.mp4";
 
     const std::string text = settingsToJsonText(s);
@@ -586,6 +586,23 @@ TEST_CASE("gui: settings survive a JSON round trip", "[gui]") {
     std::string error;
     REQUIRE(settingsFromJsonText(text, back, &error));
     REQUIRE(back == s);
+}
+
+TEST_CASE("gui: a remembered encoder is tested again when the test itself has changed", "[gui]") {
+    const EncoderCache now{"ffmpeg.exe", 10, 20, "hevc_qsv", kEncoderTestVersion};
+    REQUIRE(now.answersFor("ffmpeg.exe", 10, 20));
+    // Another ffmpeg, or the same one updated.
+    REQUIRE_FALSE(now.answersFor("other.exe", 10, 20));
+    REQUIRE_FALSE(now.answersFor("ffmpeg.exe", 11, 20));
+    REQUIRE_FALSE(now.answersFor("ffmpeg.exe", 10, 21));
+
+    // A file written before the test had a version: its Quick Sync passed with
+    // an option Quick Sync ignores, which proves nothing about today's.
+    GuiSettings old;
+    REQUIRE(settingsFromJsonText(
+        R"({"encoderCache": {"ffmpeg": "ffmpeg.exe", "size": 10, "time": 20, "codec": "hevc_qsv"}})", old, nullptr));
+    REQUIRE(old.encoderCache.codec == "hevc_qsv");
+    REQUIRE_FALSE(old.encoderCache.answersFor("ffmpeg.exe", 10, 20));
 }
 
 TEST_CASE("gui: a hand-edited settings file is made safe", "[gui]") {

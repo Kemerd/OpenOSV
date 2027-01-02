@@ -143,6 +143,8 @@ enum class ShellStyle {
 /// The ffmpeg arguments of a tiny test encode with `codec`, mirroring the
 /// options osvtool's pipe writer uses for it (10-bit 4:2:0, the quality
 /// option of its family) so "it works here" means "it works in a render".
+/// Changing what an encoder is asked for?  Raise kEncoderTestVersion
+/// (Settings.h) with it, or a remembered answer outlives the old options.
 [[nodiscard]] std::vector<std::string> testEncodeArgs(const std::string& codec, int crf);
 
 }  // namespace osvgui
