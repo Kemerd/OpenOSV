@@ -1020,6 +1020,11 @@ constexpr DWORD kSweepStopWaitMs = 2000;
     video::VramClip view;
     view.current = current;
     view.idle = idleFor(clip, now);
+    const ImporterInstance::UsePause pause = clip.lastPause();
+    if (pause.resumedAt != SweepClock::time_point{}) {
+        view.pausedAt = std::chrono::duration_cast<std::chrono::milliseconds>(now - pause.pausedAt);
+        view.resumed = std::chrono::duration_cast<std::chrono::milliseconds>(now - pause.resumedAt);
+    }
     if (current || view.idle < std::min(rules.idleUnderPressure, rules.idleRelease)) {
         return view;  // settled without a lock or a driver call
     }

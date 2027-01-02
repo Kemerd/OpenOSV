@@ -716,11 +716,30 @@ public:
     using DecoderRoomHook = std::function<void(const std::function<bool()>& enough)>;
     void setDecoderRoomHook(DecoderRoomHook hook) { m_decoderRoomHook = std::move(hook); }
 
+    /// Requests this far apart belong to two spells of use (lastPause()); the
+    /// same two seconds after which a clip counts as idle on a short card.
+    static constexpr std::chrono::milliseconds kUsePause{2000};
     /// Note that the host just asked this clip for a frame.
-    void markUsed() noexcept { m_lastUse.store(std::chrono::steady_clock::now(), std::memory_order_relaxed); }
+    void markUsed() noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        const auto last = m_lastUse.exchange(now, std::memory_order_relaxed);
+        if (last != std::chrono::steady_clock::time_point{} && now - last >= kUsePause) {
+            m_pausedAt.store(last, std::memory_order_relaxed);
+            m_resumedAt.store(now, std::memory_order_relaxed);
+        }
+    }
     /// When it last did (the epoch for a clip never asked).
     [[nodiscard]] std::chrono::steady_clock::time_point lastUse() const noexcept {
         return m_lastUse.load(std::memory_order_relaxed);
+    }
+    /// The latest pause in the requests: its last request before and its first
+    /// after.  Both the epoch for a clip that never paused.
+    struct UsePause {
+        std::chrono::steady_clock::time_point pausedAt;
+        std::chrono::steady_clock::time_point resumedAt;
+    };
+    [[nodiscard]] UsePause lastPause() const noexcept {
+        return {m_pausedAt.load(std::memory_order_relaxed), m_resumedAt.load(std::memory_order_relaxed)};
     }
 
     /// Give back the video decoders and their frame caches; the next frame
@@ -1634,13 +1653,20 @@ private:
         bool news = true;       ///< False for a retry that changed nothing.
         const char* tail = "";  ///< What happens next, appended to the line.
     };
-    /// Set Disabled and plan (or rule out) another try.
-    [[nodiscard]] RefusalNote disableGpuDecode(bool mayPass, bool retrying) noexcept;
+    /// Set Disabled and plan (or rule out) another try.  `cardFull`: the card
+    /// was short of memory when the decoder was refused; on a first open that
+    /// is waited out and not counted as a failure.
+    [[nodiscard]] RefusalNote disableGpuDecode(bool mayPass, bool retrying, bool cardFull) noexcept;
     /// A retry is due: true, with the state back at Untried, when the card has
     /// room for one; otherwise it is put off without counting as an attempt.
+    /// The host decoder standing in counts as room, and goes when it is needed.
     [[nodiscard]] bool startGpuDecodeRetry();
     /// Ask other clips for memory before a decoder is opened on a short card.
-    void makeDecoderRoom();
+    /// `ownBytes` is what this clip can free by itself.
+    void makeDecoderRoom(std::size_t ownBytes = 0);
+    /// Video memory the hardware reader standing in for NVDEC holds, about; 0
+    /// when there is none or it is known to live on another adapter.
+    [[nodiscard]] std::size_t standInVideoBytes() const noexcept;
     /// The clip is back on NVDEC.  Call BEFORE the new decoder is stored: the
     /// decoders that stood in for it are released.
     void noteGpuDecodeRecovered() noexcept;
@@ -1652,6 +1678,12 @@ private:
     DecoderRoomHook m_decoderRoomHook;
     /// See markUsed().
     std::atomic<std::chrono::steady_clock::time_point> m_lastUse{};
+    /// See lastPause().
+    std::atomic<std::chrono::steady_clock::time_point> m_pausedAt{};
+    std::atomic<std::chrono::steady_clock::time_point> m_resumedAt{};
+    /// Closing the stand-in reader gave the CUDA card nothing back: it decodes
+    /// on another adapter (a laptop's integrated one).
+    bool m_standInElsewhere = false;
     /// Consecutive GPU-path failures; three switch the clip to the host path.
     std::uint32_t m_gpuFrameFailures = 0;
     /// Key of this path's decoder in m_gpuDecoders (the retained primary

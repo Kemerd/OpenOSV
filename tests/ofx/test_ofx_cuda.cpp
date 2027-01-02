@@ -919,6 +919,14 @@ struct VramFiller {
             blocks.push_back(p);
         }
     }
+    /// Free blocks until about `target` MiB are free.
+    void giveBack(std::size_t target) {
+        REQUIRE(cuCtxSetCurrent(host.context) == CUDA_SUCCESS);
+        while (!blocks.empty() && freeMiB() < target) {
+            REQUIRE(cuMemFree(blocks.back()) == CUDA_SUCCESS);
+            blocks.pop_back();
+        }
+    }
     void release() {
         if (!blocks.empty() && cuCtxSetCurrent(host.context) == CUDA_SUCCESS) {
             for (const CUdeviceptr p : blocks) {
@@ -984,6 +992,40 @@ TEST_CASE("a full card costs a clip its GPU decoder only while it is full", "[.v
 
     // The memory is back, and so is the GPU decoder - with the same picture.
     filler.release();
+    waitOutTheClocks();
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    CHECK(logCount(kOnGpu) == gpuBefore + 1);
+    CHECK(psnr(rig.output, onHost, rig.frame) >= 60.0);
+}
+
+TEST_CASE("the host decoder standing in does not keep the GPU decoder out", "[.vram][ofx][source][cuda][ofxgpu]") {
+    REQUIRE(Fixture::get().ready);
+    const std::string clip = sampleClipPath();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    if (!std::getenv("OSV_TEST_VERBOSE")) {
+        SKIP("set OSV_TEST_VERBOSE=1: this test reads the module's log");
+    }
+    VramFiller filler;
+    if (!filler.host.context) {
+        SKIP(filler.host.failure);
+    }
+    const GpuSwitch on("1");
+    const int gpuBefore = logCount(kOnGpu);
+    const int hostBefore = logCount(kOnHost);
+
+    filler.leaveFree(900);
+    GeneratorRig rig(960, 540);
+    aimAtSample(rig, clip, osv::ofx::source::kOutputReframed);
+    REQUIRE(rig.render(5.0, true) == kOfxStatOK);
+    const HostImage onHost = rig.output;
+    REQUIRE(logCount(kOnHost) == hostBefore + 1);
+
+    // The card gets some room back, but under the 2 GiB a retry asks for:
+    // what is missing is the clip's own D3D11VA reader.
+    filler.giveBack(1400);
+    INFO("free beside the stand-in: " << VramFiller::freeMiB() << " MiB");
     waitOutTheClocks();
     REQUIRE(rig.render(5.0, true) == kOfxStatOK);
     CHECK(logCount(kOnGpu) == gpuBefore + 1);

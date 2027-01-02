@@ -53,6 +53,46 @@ TEST_CASE("waiting for memory never uses up the attempts", "[video][retry]") {
     CHECK(retry.due(now + 2s));
 }
 
+TEST_CASE("a full card never costs a clip its retries, however often it is full", "[video][retry]") {
+    // Two clips on a card with room for one: at every cut the next one finds
+    // it full, waits, and gets its decoder back a few seconds later.
+    DecodeRetry retry;
+    auto now = t0;
+    for (int cut = 0; cut < 4 * DecodeRetry::kMaxFailures; ++cut) {
+        INFO("cut " << cut);
+        retry.waitForRoom(now);
+        REQUIRE(retry.pending());
+        REQUIRE_FALSE(retry.due(now + 2s - 1ms));
+        REQUIRE(retry.due(now + 2s));
+        now += 2s;
+        retry.recovered(now);
+        REQUIRE_FALSE(retry.pending());
+        now += 3s;
+    }
+    CHECK(retry.failures() == 0);
+
+    // Real failures count as before, and waiting between them hides none.
+    for (int i = 1; i < DecodeRetry::kMaxFailures; ++i) {
+        retry.failed(now);
+        REQUIRE(retry.failures() == i);
+        retry.recovered(now + 1s);
+        retry.waitForRoom(now + 2s);
+        now += 3s;
+    }
+    retry.failed(now);
+    CHECK_FALSE(retry.pending());
+}
+
+TEST_CASE("time spent waiting for room is no healthy spell", "[video][retry]") {
+    DecodeRetry retry;
+    retry.failed(t0);
+    retry.recovered(t0 + 2s);
+    // Three seconds on the GPU, then two minutes on the host.
+    retry.waitForRoom(t0 + 5s);
+    retry.failed(t0 + 125s);
+    CHECK(retry.failures() == 2);
+}
+
 TEST_CASE("a healthy spell starts afresh, a short one does not", "[video][retry]") {
     DecodeRetry retry;
     retry.failed(t0);

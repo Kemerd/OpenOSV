@@ -57,6 +57,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -336,6 +337,11 @@ void ensureGpuAnalyses() noexcept {
     return true;
 }
 
+/// Threads of a hardware reader, and the surfaces per lens it then holds (the
+/// table below has the measurements).
+constexpr int kHardwareDecoderThreads = 4;
+constexpr std::size_t kHardwareReaderSurfaces = 24;
+
 /// The options the importer opens its reader with on one back-end.
 ///
 /// Measured on the sample clip (osv_decoder_open_bench, D3D11VA, both lenses;
@@ -367,8 +373,6 @@ void ensureGpuAnalyses() noexcept {
 ///     Software keeps libavcodec's own count: there, frame threads are the
 ///     whole speed.
 [[nodiscard]] video::DecoderOptions importerReaderOptions(video::HwAccel hw, bool containerSamples) noexcept {
-    // Hardware decoder threads (see the table above).
-    constexpr int kHardwareDecoderThreads = 4;
     video::DecoderOptions opt;
     opt.hw = hw;
     opt.threads = (hw == video::HwAccel::None) ? 0 : kHardwareDecoderThreads;
@@ -1314,6 +1318,9 @@ namespace {
 constexpr std::size_t kDecoderRoomBytes = std::size_t{3} << 30;
 /// Free VRAM below which a clip on the host does not try NVDEC again yet.
 constexpr std::size_t kDecoderRetryBytes = std::size_t{2} << 30;
+/// How long the stand-in reader's memory may take to come back once it is
+/// closed.  The driver frees D3D11 surfaces a little after their last user.
+constexpr std::chrono::milliseconds kStandInReleaseWait{100};
 
 /// @brief May a failed open of the GPU decoder succeed later?
 ///
@@ -1346,9 +1353,15 @@ std::optional<ImporterInstance::GpuDecodeRefusal> ImporterInstance::gpuDecodeRef
     return std::nullopt;
 }
 
-ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, bool retrying) noexcept {
+ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, bool retrying,
+                                                                 bool cardFull) noexcept {
     m_gpuFrameState = GpuFrameState::Disabled;
-    if (mayPass) {
+    if (mayPass && cardFull && !retrying) {
+        // The card's moment, not the clip's fault.  A retry is different: it
+        // started because there was room, so its failure counts - which also
+        // bounds how often the stand-in reader is closed for one.
+        m_gpuDecodeRetry.waitForRoom(std::chrono::steady_clock::now());
+    } else if (mayPass) {
         m_gpuDecodeRetry.failed(std::chrono::steady_clock::now());
     } else {
         m_gpuDecodeRetry.giveUp();
@@ -1359,14 +1372,24 @@ ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, b
     return RefusalNote{!(retrying && pending), pending ? "; NVDEC will be tried again" : ""};
 }
 
-void ImporterInstance::makeDecoderRoom() {
-    if (currentDeviceFreeMemory() >= kDecoderRoomBytes) {
+std::size_t ImporterInstance::standInVideoBytes() const noexcept {
+    const video::HevcStreamDecoder* d = m_reader ? m_reader->decoder(0) : nullptr;
+    if (!d || d->activeHw() == video::HwAccel::None || m_standInElsewhere) {
+        return 0;
+    }
+    // P010, both lenses: one and a half samples of two bytes per pixel.
+    return std::size_t{m_format.lensW()} * m_format.lensH() * 3 * kHardwareReaderSurfaces * 2;
+}
+
+void ImporterInstance::makeDecoderRoom(std::size_t ownBytes) {
+    const auto enough = [ownBytes] { return currentDeviceFreeMemory() + ownBytes >= kDecoderRoomBytes; };
+    if (enough()) {
         return;
     }
     // Decoders parked by clips that were put down first: nobody uses those.
     video::GpuDecoderPool::instance().trim();
     if (m_decoderRoomHook) {
-        m_decoderRoomHook([] { return currentDeviceFreeMemory() >= kDecoderRoomBytes; });
+        m_decoderRoomHook(enough);
     }
 }
 
@@ -1375,10 +1398,34 @@ bool ImporterInstance::startGpuDecodeRetry() {
     if (!m_gpuDecodeRetry.due(now)) {
         return false;
     }
-    makeDecoderRoom();
-    if (currentDeviceFreeMemory() < kDecoderRetryBytes) {
+    // The hardware reader that stood in so far is as big as the decoder that
+    // is to replace it.  Left out of the sum, it would keep an 8 GB card
+    // "full" for as long as the clip is on screen.
+    const std::size_t standIn = standInVideoBytes();
+    makeDecoderRoom(standIn);
+    const std::size_t freeBytes = currentDeviceFreeMemory();
+    if (freeBytes + standIn < kDecoderRetryBytes) {
         m_gpuDecodeRetry.postpone(now);
         return false;
+    }
+    if (freeBytes < kDecoderRetryBytes) {
+        // Its memory is needed, so it goes first.  Should NVDEC refuse after
+        // all, the host path opens a new one for this very frame.
+        m_deviceHostPair = video::FramePair{};
+        m_deviceHostPairIndex = kNoHostPair;
+        m_reader.reset();
+        const std::size_t expected = freeBytes + standIn / 2;
+        while (currentDeviceFreeMemory() < expected &&
+               std::chrono::steady_clock::now() - now < kStandInReleaseWait) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (currentDeviceFreeMemory() < expected) {
+            // Nothing came back, so it was on another adapter.  From here on
+            // only the card's own free memory counts for this clip.
+            m_standInElsewhere = true;
+            m_gpuDecodeRetry.postpone(now);
+            return false;
+        }
     }
     m_gpuFrameState = GpuFrameState::Untried;
     return true;
@@ -4970,8 +5017,8 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
     // Disabled on the way in means such a try is due (renderFrameToHost's gate).
     const bool retryDue = m_gpuFrameState == GpuFrameState::Disabled;
     bool retrying = false;
-    const auto disable = [this, &retrying](const std::string& reason, bool mayPass = false) {
-        const RefusalNote note = disableGpuDecode(mayPass, retrying);
+    const auto disable = [this, &retrying](const std::string& reason, bool mayPass = false, bool cardFull = false) {
+        const RefusalNote note = disableGpuDecode(mayPass, retrying, cardFull);
         PluginLog::logf(note.news ? PluginLog::Level::Info : PluginLog::Level::Debug,
                         "video: '{}' keeps the host frame path ({}){}", m_path.filename().string(), reason, note.tail);
         return false;
@@ -5049,7 +5096,9 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
         // kernel in place (CudaRenderer's zero-copy branch).
         options.cuContext = nullptr;
         options.cudaDevice = cuda->deviceIndex();
-        makeDecoderRoom();
+        if (!retrying) {
+            makeDecoderRoom();  // a retry has done so already
+        }
         const bool cardFull = currentDeviceFreeMemory() < kDecoderRetryBytes;
         const auto t0 = std::chrono::steady_clock::now();
         // A warm decoder parked by this clip's quiet (or by another instance
@@ -5063,7 +5112,7 @@ Result<bool> ImporterInstance::renderFrameOnGpu(std::uint32_t index, const Outpu
             // frame would pay the ~50 ms open each time, so the next try
             // waits for its time and for room on the card.
             return disable("NVDEC decoder unavailable: " + opened.error().message,
-                           openFailureMayPass(opened.error().code, cardFull));
+                           openFailureMayPass(opened.error().code, cardFull), cardFull);
         }
         if (!opened.value() || opened.value()->cuContext() != m_gpuReadback->context()) {
             return disable("the NVDEC decoder did not open in the renderer's context");
@@ -5258,8 +5307,8 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
     // (a card that was full for a moment).  Then NVDEC is tried again, on
     // DecodeRetry's clock and once there is memory.
     bool retrying = false;
-    const auto keepHostDecode = [this, &retrying](const std::string& reason, bool mayPass) {
-        const RefusalNote note = disableGpuDecode(mayPass, retrying);
+    const auto keepHostDecode = [this, &retrying](const std::string& reason, bool mayPass, bool cardFull = false) {
+        const RefusalNote note = disableGpuDecode(mayPass, retrying, cardFull);
         PluginLog::logf(note.news ? PluginLog::Level::Info : PluginLog::Level::Debug,
                         "video: '{}' GPU frames decode on the host and upload ({}){}", m_path.filename().string(),
                         reason, note.tail);
@@ -5285,7 +5334,9 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
             // stitch kernel in place.
             options.cuContext = nullptr;
             options.cudaDevice = cuda->deviceIndex();
-            makeDecoderRoom();
+            if (!retrying) {
+                makeDecoderRoom();  // a retry has done so already
+            }
             const bool cardFull = currentDeviceFreeMemory() < kDecoderRetryBytes;
             bool warm = false;
             const auto t0 = std::chrono::steady_clock::now();
@@ -5293,7 +5344,7 @@ Result<bool> ImporterInstance::renderFrameToDevice(std::uint32_t index, const Ou
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (!opened.ok()) {
                 keepHostDecode("NVDEC decoder unavailable: " + opened.error().message,
-                               openFailureMayPass(opened.error().code, cardFull));
+                               openFailureMayPass(opened.error().code, cardFull), cardFull);
             } else if (!opened.value() || opened.value()->cuContext() != context) {
                 keepHostDecode("the NVDEC decoder did not open in the renderer's context", false);
             } else {

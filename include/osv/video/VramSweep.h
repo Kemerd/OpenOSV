@@ -24,6 +24,10 @@
 //     left standing asks for no frames.  What was asked for last is what it
 //     stands on, so those clips drop cached frames but keep their decoders
 //     until the minute is up.
+//   * The first request after such a pause comes from ONE of the clips in the
+//     picture.  The others get theirs a moment later, so for two seconds the
+//     clips that were asked together with it before the pause count as on
+//     screen too.
 
 #pragma once
 
@@ -41,6 +45,10 @@ namespace osv::video {
 struct VramClip {
     /// Time since the host last asked it for a frame.
     std::chrono::milliseconds idle{0};
+    /// Time since its requests began again after a pause, and since the last
+    /// one before that pause.  Empty for a clip that never paused.
+    std::optional<std::chrono::milliseconds> resumed;
+    std::optional<std::chrono::milliseconds> pausedAt;
     /// The clip a frame is being made of right now.
     bool current = false;
     /// It holds GPU decoders that may be closed.
@@ -116,7 +124,17 @@ struct VramStep {
     for (const VramClip& clip : clips) {
         newest = std::min(newest, clip.current ? std::chrono::milliseconds{0} : clip.idle);
     }
-    const auto onScreen = [&](std::size_t i) { return clips[i].idle - newest < rules.idleUnderPressure; };
+    // After a pause the picture comes back one clip at a time: a clip that was
+    // asked together with one that has only just resumed is still part of it.
+    const auto wasShownWith = [&](const VramClip& clip, const VramClip& other) {
+        return other.resumed && other.pausedAt && *other.resumed < rules.idleUnderPressure &&
+               std::chrono::abs(clip.idle - *other.pausedAt) < rules.idleUnderPressure;
+    };
+    const auto onScreen = [&](std::size_t i) {
+        return clips[i].idle - newest < rules.idleUnderPressure ||
+               std::any_of(clips.begin(), clips.end(),
+                           [&](const VramClip& other) { return wasShownWith(clips[i], other); });
+    };
 
     std::vector<VramStep> plan;
     // ---- idle for good: closed whatever the card has left --------------------

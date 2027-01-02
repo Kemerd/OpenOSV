@@ -103,7 +103,8 @@ What its recorded clips hold (firmware 01.00.02 to 01.00.06, library
   populated slot of the sample clip to better than 0.03 degrees, so the decoder
   builds the quaternion by that relation when a record has the angles and no
   usable quaternion (`DewarpParams::camExtriQFromEuler`; `osvtool probe` says
-  so once per stream). A quaternion the camera wrote is never replaced.
+  so once per stream). A quaternion the camera wrote is never replaced, except
+  on the Osmo 360 II (below), whose `cam_extri_q` is not body to lens.
 * **The lens records sit in `native_refine_far` (3/4).** `native_refine` (1/2)
   carries a temperature and the angles but no intrinsics, and `native`
   (11/12) is a placeholder, so the native choice falls back through 3/4 (DJI's

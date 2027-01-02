@@ -105,6 +105,39 @@ TEST_CASE("what a standing playhead shows keeps its decoders for a minute", "[vi
     CHECK(text(planVramSweep(std::vector<VramClip>{clip(12s, kShort), empty})) == "T0 R0");
 }
 
+TEST_CASE("after a pause the picture comes back one clip at a time", "[video][idle]") {
+    // The playhead stood on a transition for ten seconds and a control moves:
+    // the first half is being rendered, the second gets its request next.
+    VramClip first = rendering();
+    first.resumed = 0ms;
+    first.pausedAt = 10s;
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(10s, kShort)})) == "T1");
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(11999ms, kShort)})) == "T1");
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(8001ms, kShort)})) == "T1");
+
+    // The timer may look between the two requests, when nothing is rendered.
+    VramClip between = clip(100ms, kShort);
+    between.resumed = 100ms;
+    between.pausedAt = 10100ms;
+    CHECK(text(planVramSweep(std::vector<VramClip>{between, clip(10s, kShort)})) == "T1");
+
+    // Two seconds on, a clip that got no request is not in the picture.
+    first.resumed = 2s;
+    first.pausedAt = 12s;
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(12s, kShort)})) == "T1 R1");
+
+    // A jump to a clip last seen long before, or never: the old one goes at
+    // once, so that the new one has its room.
+    first.resumed = 0ms;
+    first.pausedAt = 50s;
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(10s, kShort)})) == "T1 R1");
+    CHECK(text(planVramSweep(std::vector<VramClip>{rendering(), clip(10s, kShort)})) == "T1 R1");
+
+    // It never saves a clip from its minute.
+    first.pausedAt = 60s;
+    CHECK(text(planVramSweep(std::vector<VramClip>{first, clip(60s, kShort)})) == "R1!");
+}
+
 TEST_CASE("the floor is exact, and each clip answers for its own card", "[video][idle]") {
     const VramSweepRules rules;
     CHECK(vramShort(clip(3s, rules.floorBytes - 1), rules));

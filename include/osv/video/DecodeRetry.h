@@ -34,17 +34,22 @@ public:
 
     /// The GPU decoder failed for a reason that may pass.
     void failed(Clock::time_point now) noexcept {
-        if (m_recoveredAt && now - *m_recoveredAt >= kHealthySpell) {
-            m_failures = 0;
-            m_wait = kFirstWait;
-        }
-        m_recoveredAt.reset();
+        endSpell(now);
         if (++m_failures >= kMaxFailures) {
             m_next.reset();
             return;
         }
         m_next = now + m_wait;
         m_wait = std::min(m_wait * 2, kLongestWait);
+    }
+
+    /// The clip has just been refused a decoder because the card was full.
+    /// That says nothing about the clip, so it is not an attempt either: look
+    /// again soon, however often it happens.  (A try made when there WAS room
+    /// and that failed all the same is failed()'s.)
+    void waitForRoom(Clock::time_point now) noexcept {
+        endSpell(now);
+        m_next = now + kFirstWait;
     }
 
     /// The memory is still short: look again soon.  Not an attempt, so it
@@ -72,6 +77,15 @@ public:
     [[nodiscard]] int failures() const noexcept { return m_failures; }
 
 private:
+    /// The time on the GPU decoder is over; a long one wipes the slate.
+    void endSpell(Clock::time_point now) noexcept {
+        if (m_recoveredAt && now - *m_recoveredAt >= kHealthySpell) {
+            m_failures = 0;
+            m_wait = kFirstWait;
+        }
+        m_recoveredAt.reset();
+    }
+
     std::optional<Clock::time_point> m_next;
     std::optional<Clock::time_point> m_recoveredAt;
     std::chrono::milliseconds m_wait = kFirstWait;
