@@ -337,10 +337,8 @@ void ensureGpuAnalyses() noexcept {
     return true;
 }
 
-/// Threads of a hardware reader, and the surfaces per lens it then holds (the
-/// table below has the measurements).
+/// Threads of a hardware reader (the table below has the measurements).
 constexpr int kHardwareDecoderThreads = 4;
-constexpr std::size_t kHardwareReaderSurfaces = 24;
 
 /// The options the importer opens its reader with on one back-end.
 ///
@@ -1318,6 +1316,9 @@ namespace {
 constexpr std::size_t kDecoderRoomBytes = std::size_t{3} << 30;
 /// Free VRAM below which a clip on the host does not try NVDEC again yet.
 constexpr std::size_t kDecoderRetryBytes = std::size_t{2} << 30;
+/// Surfaces per lens a hardware reader holds with kHardwareDecoderThreads (the
+/// table above importerReaderOptions()).
+constexpr std::size_t kHardwareReaderSurfaces = 24;
 /// How long the stand-in reader's memory may take to come back once it is
 /// closed.  The driver frees D3D11 surfaces a little after their last user.
 constexpr std::chrono::milliseconds kStandInReleaseWait{100};
@@ -1358,8 +1359,7 @@ ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, b
     m_gpuFrameState = GpuFrameState::Disabled;
     if (mayPass && cardFull && !retrying) {
         // The card's moment, not the clip's fault.  A retry is different: it
-        // started because there was room, so its failure counts - which also
-        // bounds how often the stand-in reader is closed for one.
+        // started because there was room, so its failure counts.
         m_gpuDecodeRetry.waitForRoom(std::chrono::steady_clock::now());
     } else if (mayPass) {
         m_gpuDecodeRetry.failed(std::chrono::steady_clock::now());
@@ -1374,11 +1374,14 @@ ImporterInstance::RefusalNote ImporterInstance::disableGpuDecode(bool mayPass, b
 
 std::size_t ImporterInstance::standInVideoBytes() const noexcept {
     const video::HevcStreamDecoder* d = m_reader ? m_reader->decoder(0) : nullptr;
-    if (!d || d->activeHw() == video::HwAccel::None || m_standInElsewhere) {
+    if (!d || d->activeHw() == video::HwAccel::None) {
         return 0;
     }
-    // P010, both lenses: one and a half samples of two bytes per pixel.
-    return std::size_t{m_format.lensW()} * m_format.lensH() * 3 * kHardwareReaderSurfaces * 2;
+    // P010, both lenses: one and a half samples of two bytes per pixel.  What
+    // closing one really gave back, once that is known, counts for more.
+    const std::size_t estimate =
+        std::size_t{m_format.lensW()} * m_format.lensH() * 3 * kHardwareReaderSurfaces * 2;
+    return std::min(estimate, m_standInGaveBack.value_or(estimate));
 }
 
 void ImporterInstance::makeDecoderRoom(std::size_t ownBytes) {
@@ -1414,15 +1417,19 @@ bool ImporterInstance::startGpuDecodeRetry() {
         m_deviceHostPair = video::FramePair{};
         m_deviceHostPairIndex = kNoHostPair;
         m_reader.reset();
-        const std::size_t expected = freeBytes + standIn / 2;
-        while (currentDeviceFreeMemory() < expected &&
-               std::chrono::steady_clock::now() - now < kStandInReleaseWait) {
+        // Timed from here: making room above may have taken a while itself.
+        const auto closedAt = std::chrono::steady_clock::now();
+        while (currentDeviceFreeMemory() < kDecoderRetryBytes &&
+               std::chrono::steady_clock::now() - closedAt < kStandInReleaseWait) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        if (currentDeviceFreeMemory() < expected) {
-            // Nothing came back, so it was on another adapter.  From here on
-            // only the card's own free memory counts for this clip.
-            m_standInElsewhere = true;
+        if (!video::GpuClipDecoder::roomToOpen(m_format).ok()) {
+            // It gave back less than it was taken for: part of it had been
+            // pushed out of a full card, or it decodes on another adapter (a
+            // laptop's integrated one) and gave nothing.  The next sum uses
+            // the measured figure, so it is not closed again for too little.
+            const std::size_t nowFree = currentDeviceFreeMemory();
+            m_standInGaveBack = nowFree > freeBytes ? nowFree - freeBytes : 0;
             m_gpuDecodeRetry.postpone(now);
             return false;
         }
@@ -1436,6 +1443,7 @@ void ImporterInstance::noteGpuDecodeRecovered() noexcept {
     // with it.  One more failure - not three - sends the clip back to the host.
     (void)releaseDecodersLocked();
     m_hwDecodeFailed = false;
+    m_standInGaveBack.reset();
     m_gpuFrameFailures = 2;
     m_gpuDecodeRetry.recovered(std::chrono::steady_clock::now());
 }

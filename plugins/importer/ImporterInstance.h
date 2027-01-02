@@ -716,9 +716,11 @@ public:
     using DecoderRoomHook = std::function<void(const std::function<bool()>& enough)>;
     void setDecoderRoomHook(DecoderRoomHook hook) { m_decoderRoomHook = std::move(hook); }
 
-    /// Requests this far apart belong to two spells of use (lastPause()); the
-    /// same two seconds after which a clip counts as idle on a short card.
-    static constexpr std::chrono::milliseconds kUsePause{2000};
+    /// Requests this far apart belong to two spells of use (lastPause()).
+    /// Well under the two seconds after which a clip counts as idle on a short
+    /// card: two clips of one picture are stamped a moment apart, and a pause
+    /// that makes one of them idle has to show on the other.
+    static constexpr std::chrono::milliseconds kUsePause{1000};
     /// Note that the host just asked this clip for a frame.
     void markUsed() noexcept {
         const auto now = std::chrono::steady_clock::now();
@@ -1664,8 +1666,8 @@ private:
     /// Ask other clips for memory before a decoder is opened on a short card.
     /// `ownBytes` is what this clip can free by itself.
     void makeDecoderRoom(std::size_t ownBytes = 0);
-    /// Video memory the hardware reader standing in for NVDEC holds, about; 0
-    /// when there is none or it is known to live on another adapter.
+    /// Video memory the hardware reader standing in for NVDEC would give back,
+    /// about; 0 when there is none.
     [[nodiscard]] std::size_t standInVideoBytes() const noexcept;
     /// The clip is back on NVDEC.  Call BEFORE the new decoder is stored: the
     /// decoders that stood in for it are released.
@@ -1681,9 +1683,9 @@ private:
     /// See lastPause().
     std::atomic<std::chrono::steady_clock::time_point> m_pausedAt{};
     std::atomic<std::chrono::steady_clock::time_point> m_resumedAt{};
-    /// Closing the stand-in reader gave the CUDA card nothing back: it decodes
-    /// on another adapter (a laptop's integrated one).
-    bool m_standInElsewhere = false;
+    /// What closing the stand-in reader gave the card back when that was too
+    /// little for a decoder; empty until it happens, and after a recovery.
+    std::optional<std::size_t> m_standInGaveBack;
     /// Consecutive GPU-path failures; three switch the clip to the host path.
     std::uint32_t m_gpuFrameFailures = 0;
     /// Key of this path's decoder in m_gpuDecoders (the retained primary
