@@ -1578,6 +1578,8 @@ prSuiteError createInstance(PrGPUFilterInstance* io) noexcept {
                              inst->source.ok ? "bound" : "NOT bound",
                              inst->source.ok ? std::string("OSV clip") : inst->source.reason, colourReason,
                              inst->directTransfer);
+            // Evidence for a field log: is this sequence showing proxies?
+            osv::reframe::direct::noteProxyFlag(inst->sequence, inst->sequenceVersion, inst->timelineId);
         }
 #endif
 

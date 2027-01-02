@@ -220,6 +220,43 @@ void noteMediaEvidence(const SourceBinding& b) noexcept {
     }
 }
 
+/// @brief Log the clip's attached proxy when it is the first seen for the
+///        clip, or differs from the last one.
+///
+/// A clip that never had one is no news; one whose proxy was detached is.
+/// Called for every media source, also one the direct path does not take: a
+/// host that swaps the proxy in as the source itself shows up here too.
+/// @param sourceUtf8  The media node's own file.
+/// @param clipId      The media node's ClipID (two track items of one file
+///                    are two clips).
+/// @param proxyUtf8   The proxy's file; empty for none.
+void noteProxyEvidence(const std::string& sourceUtf8, const std::string& clipId,
+                       const std::string& proxyUtf8) noexcept {
+    try {
+        // Never destroyed, like EvidenceMemory (static-destructor order).
+        static std::mutex* const mutex = new std::mutex();
+        static auto* const byClip = new std::map<std::string, std::string>();
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            const std::string key = sourceUtf8 + "|" + clipId;
+            const auto it = byClip->find(key);
+            if (it == byClip->end() ? proxyUtf8.empty() : it->second == proxyUtf8) {
+                return;  // Nothing new: the common case.
+            }
+            if (it == byClip->end() && byClip->size() >= 1024) {
+                byClip->clear();
+            }
+            (*byClip)[key] = proxyUtf8;
+        }
+        // File names only, as every other line of this log.
+        const auto name = [](const std::string& path) { return path.substr(path.find_last_of("\\/") + 1); };
+        PluginLog::info("reframe/direct: '{}' (clip id {}) has {}", name(sourceUtf8), clipId,
+                        proxyUtf8.empty() ? std::string("no proxy any more") : "the proxy '" + name(proxyUtf8) + "'");
+    } catch (...) {
+        // Evidence only; never worth a failed CreateInstance.
+    }
+}
+
 /// UTF-8 to UTF-16 for a path.
 [[nodiscard]] std::wstring widen(const std::string& utf8) {
     if (utf8.empty()) {
@@ -383,7 +420,8 @@ SourceBinding resolveSource(const PrSDKVideoSegmentSuite* segment, int segmentVe
         props.keys[0] = kVideoSegmentProperty_Media_InstanceString;
         props.keys[1] = kVideoSegmentProperty_Media_ModState;
         props.keys[2] = kVideoSegmentProperty_Media_ClipID;
-        props.count = 3;
+        props.keys[3] = kVideoSegmentProperty_Media_ProxyInstanceString;  // for the log only
+        props.count = 4;
         const bool gotPath = isMedia && nodeProperties(*segment, media, props) && props.found[0];
         const std::string pathUtf8 = gotPath ? props.values[0] : std::string();
         if (isMedia) {
@@ -391,6 +429,7 @@ SourceBinding resolveSource(const PrSDKVideoSegmentSuite* segment, int segmentVe
             b.mediaHash.assign(hash.mGUID, strnlen(hash.mGUID, sizeof(hash.mGUID)));
             b.modState = props.found[1] ? props.values[1] : std::string("<none>");
             b.clipId = props.found[2] ? props.values[2] : std::string("<none>");
+            b.proxyPath = props.found[3] ? props.values[3] : std::string();
         }
         segment->ReleaseVideoNodeID(media);
         if (!isMedia) {
@@ -404,6 +443,9 @@ SourceBinding resolveSource(const PrSDKVideoSegmentSuite* segment, int segmentVe
             return b;
         }
         b.path = widen(pathUtf8);
+        // Before the verdict below: which file a clip with a proxy is shown
+        // from matters most when the source is not the .OSV.
+        noteProxyEvidence(pathUtf8, b.clipId, b.proxyPath);
         // The engine decodes dual-fisheye .OSV clips (the .LRF proxy is a
         // single side-by-side 8-bit stream the NVDEC decoder does not take).
         if (b.path.empty() || !hasExtension(b.path, L".osv")) {
@@ -429,6 +471,37 @@ void releaseSource(const PrSDKVideoSegmentSuite* segment, SourceBinding& binding
     }
     binding.ownerNode = 0;
     binding.ok = false;
+}
+
+void noteProxyFlag(const PrSDKSequenceInfoSuite* sequence, int sequenceVersion, PrTimelineID timeline) noexcept {
+    try {
+        // Asked only of the current table, as GetWorkingColorSpace is: an
+        // older host's shorter one must not be read past its end.
+        prBool flag = kPrFalse;
+        if (!sequence || sequenceVersion < 9 || !sequence->GetProxyFlag ||
+            sequence->GetProxyFlag(timeline, &flag) != suiteError_NoError) {
+            return;
+        }
+        const bool on = flag != kPrFalse;
+        // Never destroyed, like EvidenceMemory (static-destructor order).
+        static std::mutex* const mutex = new std::mutex();
+        static auto* const bySequence = new std::map<PrTimelineID, bool>();
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            const auto it = bySequence->find(timeline);
+            if (it != bySequence->end() && it->second == on) {
+                return;  // Nothing new: the common case.
+            }
+            if (it == bySequence->end() && bySequence->size() >= 1024) {
+                bySequence->clear();
+            }
+            (*bySequence)[timeline] = on;
+        }
+        PluginLog::info("reframe/direct: sequence {} has proxies switched {}", static_cast<long long>(timeline),
+                        on ? "on" : "off");
+    } catch (...) {
+        // Evidence only.
+    }
 }
 
 int workingTransfer(const PrSDKSequenceInfoSuite* sequence, int sequenceVersion, SPBasicSuite* basic,

@@ -86,6 +86,10 @@ struct SourceBinding {
     std::string mediaHash;      ///< GetNodeInfo's hash of the media node (a GUID string).
     std::string modState;       ///< "MediaNode::MediaModState".
     std::string clipId;         ///< "MediaNode::ClipID" (compare with the importer id the importer logs).
+    /// "MediaNode::ProxyMediaInstanceString": the proxy attached to the clip,
+    /// UTF-8; empty when it has none or the host does not say.  For the log
+    /// only - nothing is rendered differently because of it.
+    std::string proxyPath;
 };
 
 /// Walk effect node -> owner clip node -> input media node and read the
@@ -104,6 +108,16 @@ void releaseSource(const PrSDKVideoSegmentSuite* segment, SourceBinding& binding
 /// charge).  `reason` receives a one-line description either way.
 [[nodiscard]] int workingTransfer(const PrSDKSequenceInfoSuite* sequence, int sequenceVersion, SPBasicSuite* basic,
                                   PrTimelineID timeline, std::string& reason) noexcept;
+
+/// @brief Log whether the sequence is switched to proxies, once per change.
+///
+/// Together with the proxy path resolveSource() logs, this is what tells from
+/// a user's log which file a picture on the Program monitor was made from.
+/// Evidence only: no behaviour hangs on it.  Never throws.
+/// @param sequence         The host's Sequence Info Suite, or null.
+/// @param sequenceVersion  The version it was acquired at.
+/// @param timeline         The sequence the effect instance belongs to.
+void noteProxyFlag(const PrSDKSequenceInfoSuite* sequence, int sequenceVersion, PrTimelineID timeline) noexcept;
 
 /// One frame through the direct path.
 struct DirectRequest {
