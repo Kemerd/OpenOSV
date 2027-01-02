@@ -182,22 +182,35 @@ only if the seam doubles straight lines. The one exception is **Sphere Size** (P
 
 ### Audio
 
-A generator has no audio. Take the clip's track out with the command-line
-tool and put it under the generator. A `.wav` is decoded with the encoder's
-priming removed, so it starts exactly on the generator's first frame, as the
-audio does in Premiere:
+A generator has no audio, so the sound goes on the timeline as a file of its
+own:
+
+1. In OpenOSV Source, click **Save Audio...**. It suggests the clip's name and
+   folder.
+2. Drag the file onto an audio track, starting on the generator's first frame,
+   or with **Start Frame** if you moved it.
+3. Select both and choose **Clip > Link Clips**, so they move together.
+
+**It saves an `.m4a` by default**, for these reasons:
+
+- **Nothing is lost.** It's the sound the camera recorded, copied rather than
+  converted.
+- **It's in sync.** Some AAC files start with a few milliseconds of padding,
+  which can make a copy play late. The Osmo 360 clips we checked have none, and
+  if a clip does declare some, the copy keeps that note for the player.
+- **It's small and quick.** It takes about 2.4 MB a minute and about a second to
+  save, even from a long clip.
+
+Choose **WAV** in the same window if a program won't open the `.m4a`. It's the
+same sound with the same timing, decoded to 32-bit float, so it's about ten times
+larger and sounds no better. Resolve waits while it's written, which can take
+several seconds for a long clip.
+
+From the command line, the file's ending picks the format:
 
 ```powershell
-osvtool extract CAM_0001.OSV --audio CAM_0001.wav
-# Or the camera's AAC track as it is; if your Resolve refuses a raw .aac,
-# remux it (no re-encode):
-osvtool extract CAM_0001.OSV --audio CAM_0001.aac
-ffmpeg -i CAM_0001.aac -c copy CAM_0001.m4a
+osvtool extract CAM_0001.OSV --audio CAM_0001.m4a
 ```
-
-Line the audio up with the generator's first frame, or with **Start Frame**
-if you moved it. Then select both and choose **Clip > Link Clips**, so they
-move together.
 
 ### One timeline per clip
 
@@ -350,6 +363,8 @@ Not checked inside Resolve yet:
 - **Colour management.** How a colour-managed project interprets a
   generator's output. See [Colour](#colour).
 - **Playback speed inside Resolve.**
+- **Save Audio on macOS.** The panel hasn't been built or tried. On Windows the
+  button works in Resolve.
 - **macOS, by the project.** The bundle builds and passes its tests on a Mac,
   and one user has it working in Resolve on an M4. On a Mac the stitch
   runs on the GPU (Metal, through the clip engine). OpenOSV 360 Reframe renders
@@ -366,11 +381,12 @@ Not checked inside Resolve yet:
 | `plugins/ofx/OfxReframe.*`, `OfxRender.*`, `OfxCuda.*`, `OfxOpenCl.*`, `OfxReframeKernel.cu` | The filter, its CPU loop and its CUDA and OpenCL launches |
 | `plugins/ofx/OfxInteract.*` | The viewer controls, over `plugins/reframe/ReframeUi.*`, which Premiere's use too |
 | `plugins/ofx/OfxGpuView.*`, `OfxGpuPipeline.*` | The generator's own GPU path |
-| `plugins/ofx/OfxSource.*`, `OfxSourceParams.*`, `OfxFileDialog.*` | The generator, its stitch controls, the Choose File dialog |
+| `plugins/ofx/OfxSource.*`, `OfxSourceParams.*`, `OfxFileDialog.*` | The generator, its stitch controls, the Choose File and Save Audio dialogs |
+| `plugins/importer/AudioExport.*` | Saves a clip's sound as `.m4a` or `.wav`, for Save Audio and `osvtool` |
 | `plugins/importer/EngineNoDirect.cpp` | The clip engine's answer when there is no direct GPU path, which an OpenFX host never has |
 | `plugins/ofx/openfx/` | OpenFX 1.5.1 headers, vendored (BSD-3-Clause) |
 | `tests/ofx/` | The mock OpenFX host and the tests |
-| `plugins/ofx/OfxFileDialogMac.mm` | The macOS Choose File panel |
+| `plugins/ofx/OfxFileDialogMac.mm` | The macOS Choose File and Save Audio panels |
 | `scripts/install_ofx.ps1`, `scripts/install_ofx.sh` | Install / uninstall (Windows / macOS) |
 
 The module compiles the Premiere plug-ins' host-independent sources, but no

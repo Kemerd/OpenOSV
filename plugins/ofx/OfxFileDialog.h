@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The OpenOSV Contributors
 //
-// OfxFileDialog.h - the "Choose .OSV File..." button's file dialog.
+// OfxFileDialog.h - the file dialogs behind "Choose .OSV File..." and
+// "Save Audio...".
 //
 // DaVinci Resolve shows an OpenFX file-path parameter as a plain text field
 // with no Browse button, so pasting a path would be the only way in.  The
@@ -32,6 +33,14 @@ namespace osv::ofx {
 /// where the panel is application-modal.
 [[nodiscard]] std::optional<std::string> chooseOsvFile(const std::string& startPath,
                                                        void* ownerWindow = nullptr) noexcept;
+
+/// Show a modal Save dialog for the sound of the clip at `clipPath`: beside
+/// the clip, under its name, as .m4a unless the user picks .wav.  Asks before
+/// replacing a file.  Returns the chosen path as UTF-8, or std::nullopt when
+/// the user cancelled or the dialog could not be shown.  Same thread and
+/// owner rules as chooseOsvFile().
+[[nodiscard]] std::optional<std::string> chooseAudioFile(const std::string& clipPath,
+                                                         void* ownerWindow = nullptr) noexcept;
 
 /// Trim what users paste into a path field: surrounding whitespace, and the
 /// quotes Windows Explorer's "Copy as path" puts around every path.

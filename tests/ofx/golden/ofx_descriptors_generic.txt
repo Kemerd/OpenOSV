@@ -681,6 +681,13 @@ plugin org.openosv.OSVSource
       OfxPropLabel : string = ["Clip"]
       OfxPropName : string = ["clipInfo"]
       OfxPropType : string = ["OfxTypeParameter"]
+    param saveAudio (OfxParamTypePushButton)
+      OfxParamPropHint : string = ["Saves the clip's sound as a file to put under the generator: the camera's own audio as .m4a, or a .wav."]
+      OfxParamPropScriptName : string = ["saveAudio"]
+      OfxParamPropType : string = ["OfxParamTypePushButton"]
+      OfxPropLabel : string = ["Save Audio..."]
+      OfxPropName : string = ["saveAudio"]
+      OfxPropType : string = ["OfxTypeParameter"]
     param output (OfxParamTypeChoice)
       OfxParamPropAnimates : int = [0]
       OfxParamPropChoiceOption : string = ["Reframed view", "360 equirect"]

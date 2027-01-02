@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The OpenOSV Contributors
 //
-// OfxFileDialog.cpp - the Windows Open dialog behind "Choose .OSV File...",
-// and the path clean-up both platforms share.  The macOS panel is in
+// OfxFileDialog.cpp - the Windows dialogs behind "Choose .OSV File..." and
+// "Save Audio...", and the path clean-up both platforms share.  The macOS
+// panels are in
 // OfxFileDialogMac.mm.  The dialog's owner is the host's own window when the
 // host names one (VEGAS Pro's "OfxPropVegasHostHWnd"), else the active
 // window (DaVinci Resolve).
@@ -23,6 +24,8 @@
 #include <windows.h>
 
 #include <commdlg.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include <filesystem>
 #include <vector>
@@ -65,6 +68,40 @@ namespace {
                           nullptr, nullptr);
     return utf8;
 }
+
+/// The window a dialog belongs to: the one the host names, while it is still
+/// a live window, else the active one.  The dialog then stays on top of the
+/// host and blocks it like any modal dialog.
+[[nodiscard]] HWND dialogOwner(void* ownerWindow) {
+    HWND owner = static_cast<HWND>(ownerWindow);
+    if (owner && !::IsWindow(owner)) {
+        PluginLog::warn("ofx source: the host's window handle is not a window; the active window owns the "
+                        "dialog instead");
+        owner = nullptr;
+    }
+    if (!owner) {
+        owner = ::GetActiveWindow() ? ::GetActiveWindow() : ::GetForegroundWindow();
+    }
+    return owner;
+}
+
+/// COM on this thread for the life of the object.  A host's UI thread usually
+/// has it already, possibly in another mode: both are fine to use, and only
+/// our own successful call is undone.
+class ComScope {
+public:
+    ComScope() noexcept : m_result(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+    ~ComScope() {
+        if (SUCCEEDED(m_result)) {
+            ::CoUninitialize();
+        }
+    }
+    ComScope(const ComScope&) = delete;
+    ComScope& operator=(const ComScope&) = delete;
+
+private:
+    HRESULT m_result;
+};
 
 }  // namespace
 #endif  // _WIN32
@@ -115,19 +152,7 @@ std::optional<std::string> chooseOsvFile(const std::string& startPath, void* own
 
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
-        // The host's window owns the dialog, so it stays on top of the host
-        // and blocks it like any modal dialog: the one the host names, when
-        // it is still a live window, else the active one.
-        HWND owner = static_cast<HWND>(ownerWindow);
-        if (owner && !::IsWindow(owner)) {
-            PluginLog::warn("ofx source: the host's window handle is not a window; the active window owns the "
-                            "Open dialog instead");
-            owner = nullptr;
-        }
-        if (!owner) {
-            owner = ::GetActiveWindow() ? ::GetActiveWindow() : ::GetForegroundWindow();
-        }
-        ofn.hwndOwner = owner;
+        ofn.hwndOwner = dialogOwner(ownerWindow);
         ofn.lpstrFilter = kFilter;
         ofn.nFilterIndex = 1;
         ofn.lpstrFile = buffer.data();
@@ -150,6 +175,66 @@ std::optional<std::string> chooseOsvFile(const std::string& startPath, void* own
         return chosen;
     } catch (...) {
         PluginLog::warn("ofx source: exception while showing the Open dialog");
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> chooseAudioFile(const std::string& clipPath, void* ownerWindow) noexcept {
+    try {
+        const ComScope com;
+        // Released before `com` is, as COM requires: declared after it.
+        Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
+        HRESULT hr = ::CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+        if (FAILED(hr)) {
+            PluginLog::warn("ofx source: the Save dialog could not be created (0x{:08X})", static_cast<unsigned>(hr));
+            return std::nullopt;
+        }
+
+        // M4A first, so it is the default.  The name carries no extension:
+        // with a default extension set, the dialog adds the chosen type's.
+        static const COMDLG_FILTERSPEC kTypes[] = {
+            {L"M4A - the camera's own audio, copied (*.m4a)", L"*.m4a"},
+            {L"WAV - decoded to 32-bit float, about 10 times larger (*.wav)", L"*.wav"},
+        };
+        const std::filesystem::path clip(widen(cleanPath(clipPath)));
+        dialog->SetFileTypes(static_cast<UINT>(std::size(kTypes)), kTypes);
+        dialog->SetFileTypeIndex(1);
+        dialog->SetDefaultExtension(L"m4a");
+        dialog->SetTitle(L"Save the clip's audio");
+        dialog->SetFileName(clip.stem().c_str());
+        FILEOPENDIALOGOPTIONS options = 0;
+        if (SUCCEEDED(dialog->GetOptions(&options))) {
+            dialog->SetOptions(options | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM |
+                               FOS_NOCHANGEDIR);
+        }
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if (clip.has_parent_path() &&
+            SUCCEEDED(::SHCreateItemFromParsingName(clip.parent_path().c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+            dialog->SetFolder(folder.Get());
+        }
+
+        hr = dialog->Show(dialogOwner(ownerWindow));
+        if (FAILED(hr)) {
+            if (hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                PluginLog::warn("ofx source: the Save dialog failed (0x{:08X})", static_cast<unsigned>(hr));
+            }
+            return std::nullopt;
+        }
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        PWSTR text = nullptr;
+        if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &text)) || !text) {
+            PluginLog::warn("ofx source: the Save dialog returned no file path");
+            return std::nullopt;
+        }
+        const std::wstring chosen(text);
+        ::CoTaskMemFree(text);
+        std::string utf8 = narrow(chosen);
+        if (utf8.empty()) {
+            return std::nullopt;
+        }
+        return utf8;
+    } catch (...) {
+        PluginLog::warn("ofx source: exception while showing the Save dialog");
         return std::nullopt;
     }
 }

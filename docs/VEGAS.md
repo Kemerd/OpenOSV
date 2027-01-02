@@ -159,8 +159,8 @@ media is to be confirmed**, so this page makes no promise about them yet.
 ## Audio
 
 A generator has no audio, so **Import OSV...** extracts the clip's track to a
-32-bit float WAV, with the codec's priming removed so it lines up with the
-picture the way it does in Premiere, and groups it with the video. By hand:
+32-bit float WAV that starts on the clip's first frame, and groups it with the
+video. By hand:
 
 ```powershell
 osvtool extract CAM_0001.OSV --audio CAM_0001.wav

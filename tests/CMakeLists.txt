@@ -233,6 +233,7 @@ if(TARGET osvtool)
     cli/test_scene_light_stage.cpp   # the importer's Scene Light stage: request identity, answer cache
     cli/test_flare_stage.cpp  # [WP-FLARE] the scene-brightness gate and the stage's answers
     "${_osv_cli_importer}/ImporterAudio.cpp"
+    "${_osv_cli_importer}/AudioExport.cpp"
     "${_osv_cli_importer}/SceneLightStage.cpp"
     "${_osv_cli_importer}/FlareStage.cpp"
     "${_osv_cli_log}")

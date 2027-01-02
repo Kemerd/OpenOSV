@@ -114,6 +114,10 @@ set(_osv_ofx_sources
   "${_osv_ofx_importer}/FlareStage.cpp"
   "${_osv_ofx_importer}/ProtectorGuard.cpp"
   "${_osv_ofx_importer}/ImporterAudio.cpp"
+  "${_osv_ofx_importer}/AudioExport.cpp"
+  # Save Audio's .wav writer alone: linking osv_io would bring libpng, libtiff
+  # and OpenEXR into the bundle.
+  "${CMAKE_SOURCE_DIR}/src/osv/io/WavWriter.cpp"
   "${_osv_ofx_importer}/ImporterGpuFrame.cpp"
   # The Engine.h answers for a build with no direct-path ENGINE - which this
   # module is on every platform: the OsvEngine_* ABI serves Open 360 Reframe
@@ -139,7 +143,7 @@ if(WIN32)
 else()
   list(APPEND _osv_ofx_sources
     "${_osv_ofx_common}/PluginLogPosix.cpp"
-    # The Choose .OSV File panel (NSOpenPanel).
+    # The Choose .OSV File and Save Audio panels.
     OfxFileDialogMac.mm)
 endif()
 
@@ -205,7 +209,7 @@ target_link_libraries(OpenOSV PRIVATE
   osv_ffmpeg            # the clip engine decodes its own audio track
 )
 if(WIN32)
-  target_link_libraries(OpenOSV PRIVATE comdlg32)  # the Choose .OSV File dialog
+  target_link_libraries(OpenOSV PRIVATE comdlg32 ole32)  # the Choose .OSV File and Save Audio dialogs
 endif()
 
 if(_osv_ofx_fatbin_cpp)

@@ -41,6 +41,7 @@ target_sources(osvtool PRIVATE
   "${_osvtool_importer}/FlareStage.cpp"
   "${_osvtool_importer}/ProtectorGuard.cpp"
   "${_osvtool_importer}/ImporterAudio.cpp"
+  "${_osvtool_importer}/AudioExport.cpp"
   "${_osvtool_importer}/ImporterGpuFrame.cpp"
   # No direct GPU path outside Premiere (the Open 360 Reframe effect's).
   "${_osvtool_importer}/EngineNoDirect.cpp"

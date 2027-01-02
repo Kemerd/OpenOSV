@@ -186,7 +186,8 @@ TEST_CASE("the generator's context: output clip, clip controls, camera, stitch",
     CHECK(ctx->clipOrder == std::vector<std::string>{kOfxImageEffectOutputClipName});
 
     std::vector<std::string> expected = {osv::ofx::source::kFile, osv::ofx::source::kChooseFile,
-                                         osv::ofx::source::kClipInfo, osv::ofx::source::kOutput,
+                                         osv::ofx::source::kClipInfo, osv::ofx::source::kSaveAudio,
+                                         osv::ofx::source::kOutput,
                                          osv::ofx::source::kStartFrame};
     expected.insert(expected.end(), std::begin(osv::ofx::camera::kAllParams), std::end(osv::ofx::camera::kAllParams));
     expected.insert(expected.end(), std::begin(osv::ofx::source_params::kAllParams),
@@ -200,6 +201,10 @@ TEST_CASE("the generator's context: output clip, clip controls, camera, stitch",
     const Param* button = ctx->params.find(osv::ofx::source::kChooseFile);
     REQUIRE(button);
     CHECK(button->type == kOfxParamTypePushButton);
+    const Param* audio = ctx->params.find(osv::ofx::source::kSaveAudio);
+    REQUIRE(audio);
+    CHECK(audio->type == kOfxParamTypePushButton);
+    CHECK(audio->props.getString(kOfxPropLabel) == "Save Audio...");
     const Param* info = ctx->params.find(osv::ofx::source::kClipInfo);
     REQUIRE(info);
     CHECK(info->props.getString(kOfxParamPropStringMode) == kOfxParamStringIsLabel);

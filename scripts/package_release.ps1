@@ -1754,9 +1754,8 @@ Colour Output defaults to Rec. 709, what a new Resolve project expects.
 BT.2100 PQ / HLG are for HDR projects; D-Log M is for grading it yourself,
 with the LUTs in LUTs\ (its README.txt says which one to use).
 
-A generator has no audio. Take the clip's own track out and put it under
-the generator:
-    cli\osvtool.exe extract CAM_0001.OSV --audio CAM_0001.aac
+A generator has no audio. Click "Save Audio..." in the Inspector and put
+the file it saves under the generator, starting on its first frame.
 
 The full guide: @GUIDE@
 

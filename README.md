@@ -18,6 +18,7 @@ control, read the
 | **Frames sent to the encoder** | 16-bit RGB, through `ffmpeg.exe` | NVIDIA: straight from video memory to NVENC. AMD: packed to 10-bit on the GPU, then `ffmpeg.exe` |
 | **Seam measurement** | Every 8th frame waits for it | Measured ahead while the current frames render, on NVIDIA and AMD with hardware decoding |
 | **Aiming in Resolve** | Inspector sliders | Drag the picture in the viewer to pan, tilt, roll and zoom, or use the sliders |
+| **A clip's sound in Resolve** | Extracted with a command-line tool | A **Save Audio** button, or the command line |
 | **OpenOSV Source in Resolve on AMD** | Stitches the whole sphere, then frames the view on the CPU | Stitches only the view you see, on the GPU |
 | **OpenOSV 360 Reframe in Resolve on AMD** | CPU | GPU, through OpenCL |
 | **More than one GPU** | You can pick the OpenCL card | The discrete card by default, or pick the rendering and encoding GPUs yourself |

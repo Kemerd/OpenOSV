@@ -192,6 +192,33 @@ TEST_CASE("a generator with no file renders transparent black and says nothing",
 //  format from; DaVinci Resolve labels its output OfxImageComponentNone until
 //  the generator states one in its clip preferences.
 // ---------------------------------------------------------------------------
+TEST_CASE("Save Audio with no clip chosen asks for one", "[ofx][source]") {
+    Fixture& f = Fixture::get();
+    REQUIRE(f.ready);
+    SourceRig rig(320, 180);
+    const std::size_t before = MockHost::instance().messages.size();
+    CHECK(f.source.instanceChanged(*rig.effect, src::kSaveAudio, kOfxChangeUserEdited, 0.0) == kOfxStatOK);
+    REQUIRE(MockHost::instance().messages.size() == before + 1);
+    CHECK(MockHost::instance().messages.back().find("Choose an .OSV file") != std::string::npos);
+}
+
+// Hidden: it opens the real Save dialog, which somebody has to answer.
+TEST_CASE("Save Audio writes the file the dialog names", "[ofx][source][.dialog]") {
+    const std::string clip = sampleClip();
+    if (clip.empty()) {
+        SKIP("no sample clip");
+    }
+    Fixture& f = Fixture::get();
+    REQUIRE(f.ready);
+    SourceRig rig(320, 180);
+    rig.param(src::kFile).s = clip;
+    const std::size_t before = MockHost::instance().messages.size();
+    CHECK(f.source.instanceChanged(*rig.effect, src::kSaveAudio, kOfxChangeUserEdited, 0.0) == kOfxStatOK);
+    REQUIRE(MockHost::instance().messages.size() == before + 1);
+    INFO(MockHost::instance().messages.back());
+    CHECK(MockHost::instance().messages.back().find("Saved ") != std::string::npos);
+}
+
 TEST_CASE("the generator states float RGBA output in its clip preferences", "[ofx][source]") {
     REQUIRE(Fixture::get().ready);
     SourceRig rig(320, 180);

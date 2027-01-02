@@ -37,6 +37,7 @@
 #include "OfxRender.h"
 #include "OfxSourceParams.h"
 
+#include "AudioExport.h"
 #include "DirectRender.h"
 #include "HostContext.h"
 #include "ImporterInstance.h"
@@ -387,6 +388,35 @@ void refreshClipInfo(OfxImageEffectHandle effect, OfxTime time) {
     writeString(params, kClipInfo, clip ? describeClip(*clip).c_str() : problem.c_str());
 }
 
+/// The Save Audio button: ask for a name, then write the clip's sound there.
+/// A generator can't hand the host any, so the file goes on the timeline
+/// beside it.
+void saveAudio(OfxImageEffectHandle effect, OfxTime time) {
+    const std::string clipText = cleanPath(stringAt(effectParams(effect), kFile, time));
+    if (clipText.empty()) {
+        postMessage(effect, kOfxMessageError, "Choose an .OSV file first.");
+        return;
+    }
+    const std::optional<std::string> chosen =
+        chooseAudioFile(clipText, getPointer(hostProperties(), kPropVegasHostHWnd));
+    if (!chosen) {
+        return;  // cancelled
+    }
+    const std::filesystem::path out = pathFromUtf8(*chosen);
+    const Result<premiere::AudioExportInfo> saved = premiere::saveClipAudio(pathFromUtf8(clipText), out);
+    if (!saved.ok()) {
+        const std::string problem = std::format("The audio was not saved: {}.", saved.error().message);
+        PluginLog::warn("ofx source: {}", problem);
+        postMessage(effect, kOfxMessageError, problem);
+        return;
+    }
+    PluginLog::info("ofx source: saved {:.2f} s of audio as {}", saved.value().seconds,
+                    saved.value().wav ? "WAV" : "M4A");
+    postMessage(effect, kOfxMessageMessage,
+                std::format("Saved {}. Put it on an audio track, starting on the clip's first frame.",
+                            chosen->substr(chosen->find_last_of("/\\") + 1)));
+}
+
 // ===========================================================================
 //  Describe
 // ===========================================================================
@@ -487,6 +517,15 @@ OfxStatus describeInContext(OfxImageEffectHandle effect) noexcept {
     defineString(params, kClipInfo,
                  {"Clip", "The chosen clip's length and format. Trim the generator to this length.", nullptr, false},
                  kOfxParamStringIsLabel, "No clip chosen.");
+    // VEGAS's Import OSV brings the sound in with the clip.
+    if (profile != HostProfile::Vegas && ps && ps->paramDefine &&
+        ps->paramDefine(params, kOfxParamTypePushButton, kSaveAudio, &button) == kOfxStatOK && button) {
+        setString(button, kOfxPropLabel, "Save Audio...");
+        setString(button, kOfxParamPropHint,
+                  "Saves the clip's sound as a file to put under the generator: the camera's own audio as .m4a, or "
+                  "a .wav.");
+        setString(button, kOfxParamPropScriptName, kSaveAudio);
+    }
     defineChoice(params, kOutput,
                  {"Output",
                   "Reframed view points the camera below into the sphere. 360 equirect outputs the whole sphere "
@@ -577,6 +616,10 @@ OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHandle inAr
             // the read-out is refreshed here as well.
             refreshClipInfo(effect, time);
         }
+        return kOfxStatOK;
+    }
+    if (name == kSaveAudio) {
+        saveAudio(effect, time);
         return kOfxStatOK;
     }
     if (camera::instanceChanged(params, name.c_str(), time, camera::projectSize(effect),

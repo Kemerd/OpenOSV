@@ -14,6 +14,7 @@
 #include "TestSample.h"
 #include "WavTestUtil.h"
 
+#include "AudioExport.h"
 #include "ImporterAudio.h"
 
 #include <algorithm>
@@ -304,6 +305,85 @@ TEST_CASE("osvtool extract --audio .wav is the AudioDecoder's output, bit for bi
         }
     }
     CHECK(headIdentical);
+}
+
+TEST_CASE("osvtool extract --audio .m4a is the clip's own sound, starting where the clip does", "[cli][io][sample]") {
+    OSV_REQUIRE_SAMPLE();
+    REQUIRE_TOOL();
+
+    const auto m4a = scratch("extract_audio", ".m4a");
+    std::filesystem::remove(m4a);
+    const Run r = runTool("extract " + quoted(osvtest::sampleOsv()) + " --audio " + quoted(m4a));
+    INFO(r.out);
+    INFO(r.err);
+    REQUIRE(r.exitCode == 0);
+    CHECK_FALSE(std::filesystem::exists(std::filesystem::path(m4a.string() + ".partial")));
+
+    // An MPEG-4 file, not ADTS under another name.
+    const std::string bytes = readFileBytes(m4a);
+    REQUIRE(bytes.size() > 12);
+    CHECK(bytes.substr(4, 4) == "ftyp");
+
+    // Decoded, it is the clip's own track, sample for sample from sample 0:
+    // the copy can be neither late nor early.
+    auto clip = osv::premiere::AudioDecoder::open(osvtest::sampleOsv());
+    auto copy = osv::premiere::AudioDecoder::open(m4a);
+    REQUIRE(clip.ok());
+    REQUIRE(copy.ok());
+    REQUIRE(copy.value().channels() == clip.value().channels());
+    CHECK(copy.value().sampleRate() == clip.value().sampleRate());
+    const std::int64_t total = clip.value().durationSamples();
+    CHECK(copy.value().durationSamples() == total);
+    constexpr std::uint32_t kBlock = 4096;
+    const auto channels = static_cast<std::size_t>(clip.value().channels());
+    std::vector<std::vector<float>> a(channels, std::vector<float>(kBlock));
+    std::vector<std::vector<float>> b(channels, std::vector<float>(kBlock));
+    std::vector<float*> pa(channels);
+    std::vector<float*> pb(channels);
+    for (std::size_t c = 0; c < channels; ++c) {
+        pa[c] = a[c].data();
+        pb[c] = b[c].data();
+    }
+    bool identical = true;
+    bool heard = false;
+    for (std::int64_t done = 0; done < total; done += kBlock) {
+        const auto want = static_cast<std::uint32_t>(std::min<std::int64_t>(kBlock, total - done));
+        REQUIRE(clip.value().readSequential(want, pa.data()).ok());
+        REQUIRE(copy.value().readSequential(want, pb.data()).ok());
+        for (std::size_t c = 0; c < channels; ++c) {
+            identical = identical && std::memcmp(pa[c], pb[c], want * sizeof(float)) == 0;
+            heard = heard || std::any_of(pa[c], pa[c] + want, [](float v) { return v != 0.0f; });
+        }
+    }
+    CHECK(identical);
+    CHECK(heard);  // silence would match anything
+}
+
+TEST_CASE("audio is saved only under an audio file's name", "[cli][io]") {
+    // The Save dialog starts beside the recording: a mistyped name must not
+    // be able to replace it.
+    CHECK(osv::premiere::isAudioExportPath("a.m4a"));
+    CHECK(osv::premiere::isAudioExportPath("a.M4A"));
+    CHECK(osv::premiere::isAudioExportPath("a.Wav"));
+    CHECK_FALSE(osv::premiere::isAudioExportPath("a.OSV"));
+    CHECK_FALSE(osv::premiere::isAudioExportPath("a"));
+
+    const auto recording = scratch("extract_audio_guard", ".OSV");
+    {
+        std::ofstream f(recording, std::ios::binary | std::ios::trunc);
+        f << "the recording";
+    }
+    const auto saved = osv::premiere::saveClipAudio(recording, recording);
+    REQUIRE_FALSE(saved.ok());
+    CHECK(saved.error().code == osv::ErrorCode::InvalidArgument);
+    CHECK(readFileBytes(recording) == "the recording");
+
+    // A clip that cannot be opened leaves nothing behind.
+    const auto out = scratch("extract_audio_guard", ".m4a");
+    std::filesystem::remove(out);
+    CHECK_FALSE(osv::premiere::saveClipAudio(recording, out).ok());
+    CHECK_FALSE(std::filesystem::exists(out));
+    CHECK_FALSE(std::filesystem::exists(std::filesystem::path(out.string() + ".partial")));
 }
 
 TEST_CASE("osvtool extract --audio .aac keeps writing ADTS", "[cli][io][sample]") {
