@@ -898,6 +898,36 @@ TEST_CASE("Spherical: --out writes a tagged copy and leaves the input alone", "[
     CHECK(fileHolds(copy, readFile(output)));
 }
 
+TEST_CASE("Spherical: a video is tagged whatever its folder is called", "[spherical][path]") {
+    // Accents, which a Western Windows code page holds, and Japanese, which it
+    // does not.  The tags used to land in the second kind and the log line
+    // after them threw, so a finished export was reported as a failed one.
+    const fs::path root = scratch("folder_names");
+    std::error_code ec;
+    for (const fs::path& folder :
+         {root / u8"P\u00e4\u00e4kanava \u00e9t\u00e9", root / u8"\u65c5\u884c\u306e\u52d5\u753b"}) {
+        fs::create_directories(folder, ec);
+        REQUIRE(fs::is_directory(folder, ec));
+        const fs::path file = folder / "export.mp4";
+        writeFile(file, buildSynthetic(SynthOptions{}));
+
+        // In place, as a render does it; then again, when nothing is left to do.
+        const Result<io::SphericalInjectReport> first = io::injectSphericalMetadata(file);
+        INFO((first.ok() ? std::string("tagged") : first.error().toString()));
+        REQUIRE(first.ok());
+        CHECK(first.value().changed);
+        CHECK_FALSE(tempLeftBehind(file));
+        requireWellFormedTags(file);
+        const Result<io::SphericalInjectReport> again = io::injectSphericalMetadata(file);
+        REQUIRE(again.ok());
+        CHECK_FALSE(again.value().changed);
+
+        // A file that is not there is an Io error that names it, not a throw.
+        CHECK(io::injectSphericalMetadata(folder / "missing.mp4").code() == ErrorCode::Io);
+    }
+    fs::remove_all(root, ec);
+}
+
 TEST_CASE("Spherical: malformed, truncated and unsupported files are refused, nothing written", "[spherical]") {
     // Every case: the call fails with the expected code, the file is byte
     // for byte what it was, and no temporary file is left behind.

@@ -732,6 +732,11 @@ TEST_CASE("OsvFile opens a clip whatever its folder is called", "[container][pat
                                    std::filesystem::copy_options::overwrite_existing);
         CHECK(OsvFile::open(bad).code() == OsvFile::open(osvtest::fixtureDir() / "fx_truncated_moov.mp4").code());
         CHECK_FALSE(OsvFile::open(bad).ok());
+
+        // ---- nothing to open ------------------------------------------------------
+        // The message names the path, so building it must not throw either.
+        CHECK(OsvFile::open(folder / "missing.mp4").code() == ErrorCode::Io);
+        CHECK(OsvFile::open(folder).code() == ErrorCode::Io);
     }
     std::filesystem::remove_all(root, ec);
 }

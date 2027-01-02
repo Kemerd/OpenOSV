@@ -9,35 +9,11 @@
 #include "osv/container/OsvFile.h"
 
 #include "osv/core/Log.h"
+#include "osv/core/PathText.h"
 
-#include <string>
 #include <utility>
 
 namespace osv {
-
-namespace {
-
-/**
- * @brief A path as UTF-8 text for a log line.
- *
- * path::string() goes through the ANSI code page on Windows and THROWS on a
- * character it has no room for, a Japanese folder name on a Western PC for
- * one.  The argument of a log call is built whether or not the line is
- * written, so that exception used to end a perfectly good open().
- *
- * @param path  Any path.
- * @return      Its UTF-8 form; "?" when even that cannot be built.
- */
-[[nodiscard]] std::string pathText(const std::filesystem::path& path) noexcept {
-    try {
-        const std::u8string text = path.u8string();
-        return std::string(text.begin(), text.end());
-    } catch (...) {
-        return "?";
-    }
-}
-
-}  // namespace
 
 // -----------------------------------------------------------------------------
 //  Opening

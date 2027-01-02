@@ -27,6 +27,7 @@
 #include "osv/core/ByteSpan.h"
 #include "osv/core/Fourcc.h"
 #include "osv/core/Log.h"
+#include "osv/core/PathText.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -848,7 +849,7 @@ Status writeRewritten(std::ifstream& in, std::uint64_t fileSize, const OffsetFra
                       const std::filesystem::path& temp) {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out) {
-        return failStatus(ErrorCode::Io, "cannot create " + temp.string());
+        return failStatus(ErrorCode::Io, "cannot create " + pathText(temp));
     }
     Bytes buffer(kCopyChunkBytes);
     OSV_TRY(copyRange(in, out, 0, frame.moovStart, buffer));
@@ -860,7 +861,7 @@ Status writeRewritten(std::ifstream& in, std::uint64_t fileSize, const OffsetFra
     out.flush();
     out.close();
     if (!out) {
-        return failStatus(ErrorCode::Io, "closing " + temp.string() + " failed (disk full?)");
+        return failStatus(ErrorCode::Io, "closing " + pathText(temp) + " failed (disk full?)");
     }
     return okStatus();
 }
@@ -872,7 +873,7 @@ Status replaceFile(const std::filesystem::path& temp, const std::filesystem::pat
     // MOVEFILE_WRITE_THROUGH: return only once the rename is on disk.
     if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD code = GetLastError();
-        return failStatus(ErrorCode::Io, "cannot replace " + target.string() + ": " +
+        return failStatus(ErrorCode::Io, "cannot replace " + pathText(target) + ": " +
                                              std::system_category().message(static_cast<int>(code)) +
                                              " (is it open in another program?)");
     }
@@ -882,7 +883,7 @@ Status replaceFile(const std::filesystem::path& temp, const std::filesystem::pat
     std::error_code ec;
     std::filesystem::rename(temp, target, ec);
     if (ec) {
-        return failStatus(ErrorCode::Io, "cannot replace " + target.string() + ": " + ec.message());
+        return failStatus(ErrorCode::Io, "cannot replace " + pathText(target) + ": " + ec.message());
     }
     return okStatus();
 #endif
@@ -893,7 +894,7 @@ void removeQuietly(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
     if (ec) {
-        log::warn("spherical metadata: could not remove {}: {}", log::safe(path.string()), ec.message());
+        log::warn("spherical metadata: could not remove {}: {}", log::safe(pathText(path)), ec.message());
     }
 }
 
@@ -905,7 +906,7 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(input, ec) || ec) {
-        return Error{ErrorCode::Io, "file not found: " + input.string()};
+        return Error{ErrorCode::Io, "file not found: " + pathText(input)};
     }
     // In place when no output is given or it names the input itself.
     bool inPlace = output.empty();
@@ -916,13 +917,13 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
     const std::filesystem::path target = inPlace ? input : output;
     const std::uint64_t fileSize = std::filesystem::file_size(input, ec);
     if (ec) {
-        return Error{ErrorCode::Io, "cannot read the size of " + input.string() + ": " + ec.message()};
+        return Error{ErrorCode::Io, "cannot read the size of " + pathText(input) + ": " + ec.message()};
     }
 
     // ---- 1. top level -------------------------------------------------------------
     std::ifstream in(input, std::ios::binary);
     if (!in) {
-        return Error{ErrorCode::Io, "cannot open " + input.string()};
+        return Error{ErrorCode::Io, "cannot open " + pathText(input)};
     }
     OSV_TRY_ASSIGN(const std::vector<TopBox> top, scanTopLevel(in, fileSize));
     const TopBox* moovBox = nullptr;
@@ -976,7 +977,7 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
 
     // ---- already tagged, in place: nothing to write ------------------------------------
     if (!report.changed && inPlace) {
-        log::debug("spherical metadata: {} already carries the tags", log::safe(input.string()));
+        log::debug("spherical metadata: {} already carries the tags", log::safe(pathText(input)));
         return report;
     }
 
@@ -1025,7 +1026,7 @@ Result<SphericalInjectReport> inject(const std::filesystem::path& input, const s
         return replaced.error();
     }
     log::debug("spherical metadata: {} tagged (track {}, {} entr{}, moov {:+} bytes, {} chunk offsets moved)",
-               log::safe(target.string()), report.videoTrackId, report.sampleEntriesTagged,
+               log::safe(pathText(target)), report.videoTrackId, report.sampleEntriesTagged,
                report.sampleEntriesTagged == 1 ? "y" : "ies", report.moovGrowth, report.chunkOffsetsShifted);
     return report;
 }
