@@ -76,7 +76,9 @@ tests `tests/unit/test_gpu_decoder.cpp`.
   plus interleaved CbCr, one pitch - exactly what `DeviceFrameRef` and
   `fillDevicePlane()` describe.
 * Cache policy: keyed by frame index; capacity from a VRAM budget (default:
-  min(1.5 GB, 20 % of free VRAM), overridable). A random access to frame k
+  min(1.5 GB, 20 % of free VRAM), overridable; a card with less than 11 GB in
+  all gets an eighth of itself instead of the 1.5 GB, and at least the ten
+  slots decode-ahead needs). A random access to frame k
   decodes from the previous sync sample and **keeps every frame it decoded on
   the way**, so stepping backwards/forwards inside that GOP is a cache hit.
   Eviction: least recently used, never a leased slot.

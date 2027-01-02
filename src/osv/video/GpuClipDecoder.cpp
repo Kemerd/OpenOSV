@@ -85,15 +85,31 @@ const char* leaseSourceName(LeaseSource source) noexcept {
     return "unknown";
 }
 
-// The automatic frame-cache budget (see the header).  Pure arithmetic, so it
-// is the same function in a build without CUDA and can be tested on any host.
-std::size_t GpuClipDecoder::automaticBudgetBytes(std::size_t freeBytes, std::size_t slotBytes) noexcept {
+// The automatic frame-cache budget and its cap (see the header).  Pure
+// arithmetic, so they are the same functions in a build without CUDA and can
+// be tested on any host.
+std::size_t GpuClipDecoder::automaticCapBytes(std::size_t totalBytes, std::size_t slotBytes) noexcept {
+    // A card with room - or one that does not say how big it is - keeps the
+    // full cap to the byte.
+    if (totalBytes == 0 || totalBytes >= kFullCapDeviceBytes) {
+        return kDefaultBudgetCapBytes;
+    }
+    // An eighth of a small one, but the slots decode-ahead lives on in any
+    // case.  A slot too large for ten of them to fit under the full cap gets
+    // the full cap, as it always did.
+    const std::size_t aheadBytes =
+        slotBytes > kDefaultBudgetCapBytes / kDecodeAheadSlots ? kDefaultBudgetCapBytes : kDecodeAheadSlots * slotBytes;
+    return std::min(kDefaultBudgetCapBytes, std::max(totalBytes / 8u, aheadBytes));
+}
+
+std::size_t GpuClipDecoder::automaticBudgetBytes(std::size_t freeBytes, std::size_t slotBytes,
+                                                 std::size_t totalBytes) noexcept {
     if (slotBytes == 0) {
         return 0;
     }
     // A fifth of what is free, never more than the cap.
     const double share = static_cast<double>(freeBytes) * kDefaultBudgetFreeShare;
-    std::size_t budget = std::min(kDefaultBudgetCapBytes, static_cast<std::size_t>(share));
+    std::size_t budget = std::min(automaticCapBytes(totalBytes, slotBytes), static_cast<std::size_t>(share));
     // The comfortable minimum, whenever it fits in half of the free memory.
     const std::size_t comfortBytes = kComfortSlots * slotBytes;
     if (budget < comfortBytes && freeBytes >= 2u * comfortBytes) {
@@ -891,7 +907,7 @@ struct GpuClipDecoder::Impl {
                 return okStatus();
             }
         }
-        const std::size_t budgetNow = GpuClipDecoder::automaticBudgetBytes(freeBytes + held, s.slotBytes);
+        const std::size_t budgetNow = GpuClipDecoder::automaticBudgetBytes(freeBytes + held, s.slotBytes, totalBytes);
         if (held + s.slotBytes <= budgetNow) {
             return okStatus();
         }
@@ -1755,7 +1771,7 @@ Result<std::unique_ptr<GpuClipDecoder>> GpuClipDecoder::open(const std::filesyst
             if (s.automaticBudget) {
                 // The share / cap / comfort rule; the cache asks it again
                 // each time it grows (growthAffordable).
-                budget = automaticBudgetBytes(freeBytes, s.slotBytes);
+                budget = automaticBudgetBytes(freeBytes, s.slotBytes, totalBytes);
             }
             s.budgetBytes = budget;
             std::size_t capacity = s.slotBytes > 0 ? budget / s.slotBytes : 0;

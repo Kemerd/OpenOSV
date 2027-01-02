@@ -81,7 +81,9 @@ struct GpuDecoderOptions {
 
     /// VRAM the frame cache may occupy, in bytes.  0 = automatic:
     /// min(1.5 GiB, 20 % of the device's free VRAM measured after the NVDEC
-    /// decoders were created).  The cache holds floor(budget / slotBytes)
+    /// decoders were created), with a lower cap than 1.5 GiB on a card with
+    /// less than 11 GiB in all (GpuClipDecoder::automaticCapBytes).  The
+    /// cache holds floor(budget / slotBytes)
     /// frame pairs (52.7 MiB each for the 3000 x 3000 streams; never more
     /// than the clip has frames) and never allocates past that; a budget
     /// smaller than one frame pair fails open() with InvalidArgument - or with
@@ -235,6 +237,13 @@ public:
     /// The automatic budget's absolute cap (1.5 GiB).
     static constexpr std::size_t kDefaultBudgetCapBytes = std::size_t{1536} << 20;
 
+    /// A card with this much memory in all (11 GiB) gets the absolute cap.
+    static constexpr std::size_t kFullCapDeviceBytes = std::size_t{11} << 30;
+
+    /// Cache slots that decode-ahead at its default window needs: eight frames
+    /// ahead plus the two the host holds while playing (open()'s rule).
+    static constexpr std::size_t kDecodeAheadSlots = 10;
+
     /// The automatic budget's share of the free VRAM (20 %).
     static constexpr double kDefaultBudgetFreeShare = 0.20;
 
@@ -244,11 +253,26 @@ public:
     /// decoded again between the mesh, carve, gain and photometric passes.
     static constexpr std::size_t kComfortSlots = 4;
 
+    /// @brief The automatic budget's cap on a card with `totalBytes` in all.
+    ///
+    /// kDefaultBudgetCapBytes on a card of kFullCapDeviceBytes or more.  On a
+    /// smaller one an eighth of the card: the host's own frames, its effects
+    /// and an encoder share it, and what is free when a clip is opened says
+    /// little about what they will ask for a minute later.  Never less than
+    /// kDecodeAheadSlots slots, so playback keeps its full window (8 GB: 12
+    /// pairs at 8K, 19 at 6K, against 18 and 29 on a large card).
+    ///
+    /// @param totalBytes  The device's memory in bytes; 0 = not known, which
+    ///                    is treated as a large card.
+    /// @param slotBytes   Size of one cache slot, a frame pair (bytes).
+    /// @return The cap in bytes.
+    [[nodiscard]] static std::size_t automaticCapBytes(std::size_t totalBytes, std::size_t slotBytes) noexcept;
+
     /// @brief The automatic frame-cache budget for a device with `freeBytes` free.
     ///
     /// kDefaultBudgetFreeShare of the free memory, at most
-    /// kDefaultBudgetCapBytes, and raised to kComfortSlots slots whenever
-    /// those fit in half of what is free.
+    /// automaticCapBytes(), and raised to kComfortSlots slots whenever those
+    /// fit in half of what is free.
     ///
     /// The rule is asked twice.  open() asks it for the capacity, with the
     /// free memory left after the NVDEC decoders exist.  The cache then grows
@@ -261,10 +285,12 @@ public:
     /// (The first three slots - one Exact render's working set - are still
     /// taken while the device has twice a slot free: see growthAffordable.)
     ///
-    /// @param freeBytes  Free device memory the cache may count on (bytes).
-    /// @param slotBytes  Size of one cache slot, a frame pair (bytes).
+    /// @param freeBytes   Free device memory the cache may count on (bytes).
+    /// @param slotBytes   Size of one cache slot, a frame pair (bytes).
+    /// @param totalBytes  The device's memory in all (bytes); 0 = not known.
     /// @return The budget in bytes; 0 for a zero slot size.
-    [[nodiscard]] static std::size_t automaticBudgetBytes(std::size_t freeBytes, std::size_t slotBytes) noexcept;
+    [[nodiscard]] static std::size_t automaticBudgetBytes(std::size_t freeBytes, std::size_t slotBytes,
+                                                          std::size_t totalBytes = 0) noexcept;
 
     /// Largest forward step between two requests that still counts as
     /// playing forward (a 59.94 clip in a 29.97 sequence steps by 2).
